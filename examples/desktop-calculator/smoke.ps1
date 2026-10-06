@@ -26,7 +26,7 @@ $process = Start-Process -FilePath $binary -PassThru -WindowStyle Hidden
 try {
     $window = [IntPtr]::Zero
     for ($attempt = 0; $attempt -lt 50; $attempt++) {
-        $window = [CalculatorWindow]::FindWindow('MapanareDesktopSpike', 'Mapanare Calculator')
+        $window = [CalculatorWindow]::FindWindow('MapanareDesktopWindow', 'Mapanare Calculator')
         if ($window -ne [IntPtr]::Zero) { break }
         if ($process.HasExited) { throw "Calculator exited with code $($process.ExitCode)" }
         Start-Sleep -Milliseconds 100

@@ -1,0 +1,27 @@
+// A second app using the same desktop::window module and native host.
+import desktop::window { open, label, button, set_text, next_event }
+
+fn main():
+    if open("Mapanare Counter", 290, 190) == 0:
+        return
+
+    label(100, "0", 20, 18, 240, 55)
+    button(1, "+", 20, 92, 70, 48)
+    button(2, "-", 110, 92, 70, 48)
+    button(3, "Reset", 200, 92, 70, 48)
+
+    let mut count: Int = 0
+    let mut running: Bool = true
+    while running:
+        let event: Int = next_event()
+        if event < 0:
+            running = false
+        if event == 1:
+            count = count + 1
+            set_text(100, str(count))
+        if event == 2:
+            count = count - 1
+            set_text(100, str(count))
+        if event == 3:
+            count = 0
+            set_text(100, "0")

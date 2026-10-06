@@ -1,0 +1,23 @@
+// One-window desktop controls backed by runtime/desktop/host_win32.c.
+// Control IDs must be distinct and between 0 and 255.
+
+extern "C" fn mn_window_open(title: String, width: Int, height: Int) -> Int
+extern "C" fn mn_window_add_label(id: Int, text: String, x: Int, y: Int, width: Int, height: Int) -> Int
+extern "C" fn mn_window_add_button(id: Int, text: String, x: Int, y: Int, width: Int, height: Int) -> Int
+extern "C" fn mn_window_set_text(id: Int, text: String) -> Int
+extern "C" fn mn_window_next_event() -> Int
+
+pub fn open(title: String, width: Int, height: Int) -> Int:
+    return mn_window_open(title, width, height)
+
+pub fn label(id: Int, text: String, x: Int, y: Int, width: Int, height: Int) -> Int:
+    return mn_window_add_label(id, text, x, y, width, height)
+
+pub fn button(id: Int, text: String, x: Int, y: Int, width: Int, height: Int) -> Int:
+    return mn_window_add_button(id, text, x, y, width, height)
+
+pub fn set_text(id: Int, text: String) -> Int:
+    return mn_window_set_text(id, text)
+
+pub fn next_event() -> Int:
+    return mn_window_next_event()

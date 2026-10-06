@@ -311,6 +311,9 @@ fn resolve_import_file(segments: List<String>, source_dir: String) -> String:
             // Try CWD-relative (empty prefix)
             let cwd_result: String = try_resolve("", rel)
             if len(cwd_result) > 0: return cwd_result
+            // The shipped standard library is rooted at stdlib/.
+            let stdlib_result: String = try_resolve("stdlib/", rel)
+            if len(stdlib_result) > 0: return stdlib_result
             return ""
         let result: String = try_resolve(dir, rel)
         if len(result) > 0: return result

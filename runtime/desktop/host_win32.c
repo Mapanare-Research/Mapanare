@@ -1,9 +1,9 @@
-// Minimal reusable Win32 host for Mapanare-authored window layouts.
-// This is an integration spike; the final desktop SDK can replace the renderer.
+// Win32 host for the desktop::window Mapanare module.
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <stdint.h>
 #include <stdlib.h>
+#include <string.h>
 #include <limits.h>
 #include "mapanare_core.h"
 
@@ -33,6 +33,7 @@ static LRESULT CALLBACK window_proc(HWND hwnd, UINT message, WPARAM wparam, LPAR
     }
     if (message == WM_DESTROY) {
         window_handle = NULL;
+        memset(controls, 0, sizeof(controls));
         PostQuitMessage(0);
         return 0;
     }
@@ -46,7 +47,7 @@ int64_t mn_window_open(MnString title, int64_t width, int64_t height) {
     WNDCLASSW cls = {0};
     cls.lpfnWndProc = window_proc;
     cls.hInstance = instance;
-    cls.lpszClassName = L"MapanareDesktopSpike";
+    cls.lpszClassName = L"MapanareDesktopWindow";
     cls.hCursor = LoadCursorW(NULL, MAKEINTRESOURCEW(32512));
     cls.hbrBackground = (HBRUSH)(COLOR_WINDOW + 1);
     if (!RegisterClassW(&cls) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS)

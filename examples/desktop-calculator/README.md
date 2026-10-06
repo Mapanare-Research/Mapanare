@@ -1,6 +1,6 @@
 # Windows desktop calculator spike
 
-This is the first desktop application prototype for Mapanare. The window layout, button labels, event handling, and arithmetic live in `main.mn`. `host_win32.c` supplies a small Win32 window/control layer and sends button events back to Mapanare. No application-specific arithmetic is implemented in C.
+This is the first desktop application prototype for Mapanare. The window layout, button labels, event handling, and arithmetic live in `main.mn`. It imports the shared `desktop::window` module, backed by `runtime/desktop/host_win32.c`. No application-specific arithmetic is implemented in C. The same module and host also build the desktop counter example.
 
 The prototype currently performs integer addition, subtraction, multiplication, and division, plus clear. It detects division by zero. It does not yet implement decimals, keyboard input, overflow handling, accessibility, themes, persistence, or an installer. This is an interaction and FFI milestone, not a finished calculator or reusable desktop SDK.
 
@@ -13,7 +13,7 @@ From the repository root, with a Python environment containing Mapanare and an x
 ./build/desktop-calculator.exe
 ```
 
-`build.ps1` emits Windows LLVM IR through the Python bootstrap, links it with the Win32 host and Mapanare C runtime, and optionally runs `smoke.ps1`. The output is under the ignored `build/` directory. The smoke opens the app, sends button notifications, checks `7 + 8 = 15`, clear, division by zero, and clean shutdown. It runs with a hidden process window and uses Win32 messages, so it can run unattended.
+`build.ps1` calls the shared `scripts/build_desktop.ps1` path to emit Windows LLVM IR, link the Win32 host and Mapanare C runtime, and optionally run `smoke.ps1`. The output is under the ignored `build/` directory. The smoke opens the app, sends button notifications, checks `7 + 8 = 15`, clear, division by zero, and clean shutdown. It runs with a hidden process window and uses Win32 messages, so it can run unattended.
 
 With a freshly built Windows `mnc-stage1.exe`, the same build can use the self-hosted compiler:
 
