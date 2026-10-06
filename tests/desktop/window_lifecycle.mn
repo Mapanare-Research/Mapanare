@@ -1,0 +1,14 @@
+// Open and close many windows in one process to exercise host cleanup.
+import desktop::window { open, label, next_event }
+
+fn main():
+    let mut round: Int = 0
+    while round < 100:
+        if open("Mapanare Lifecycle", 240, 140) == 0:
+            return
+        label(100, str(round), 20, 20, 180, 40)
+        let mut running: Bool = true
+        while running:
+            if next_event() < 0:
+                running = false
+        round = round + 1
