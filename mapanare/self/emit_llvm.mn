@@ -580,7 +580,7 @@ fn i686_sarg_advance_state(st: EmitState, args_text: String, agg_ty: String) -> 
             let sarg_n: Int = s.counter
             s.counter = s.counter + 1
             let slot: String = "%sarg." + toString(sarg_n)
-            s = emit_line(s, "  " + slot + " = alloca " + agg_ty + ", align 4")
+            s.entry_prelude_lines.push("  " + slot + " = alloca " + agg_ty + ", align 4")
             s = emit_line(s, "  store " + agg_ty + " " + aval + ", ptr " + slot)
             i = k
         else:
@@ -644,7 +644,7 @@ fn emit_rt_call(st: EmitState, dn: String, ret_ty: String, fn_name: String, args
             let sret_n: Int = s.counter
             s.counter = s.counter + 1
             let sret_slot: String = "%sret." + toString(sret_n)
-            s = emit_line(s, "  " + sret_slot + " = alloca " + ret_ty + ", align 8")
+            s.entry_prelude_lines.push("  " + sret_slot + " = alloca " + ret_ty + ", align 8")
             let sret_arg: String = "ptr sret(" + ret_ty + ") " + sret_slot
             let mut combined: String = sret_arg
             if len(new_args) > 0:
@@ -676,7 +676,7 @@ fn emit_rt_call(st: EmitState, dn: String, ret_ty: String, fn_name: String, args
             let sret_n2: Int = s2.counter
             s2.counter = s2.counter + 1
             let sret_slot2: String = "%sret." + toString(sret_n2)
-            s2 = emit_line(s2, "  " + sret_slot2 + " = alloca " + ret_ty + ", align 8")
+            s2.entry_prelude_lines.push("  " + sret_slot2 + " = alloca " + ret_ty + ", align 8")
             let sret_arg2: String = "ptr sret(" + ret_ty + ") align 8 " + sret_slot2
             let mut combined2: String = sret_arg2
             if len(new_args2) > 0:
@@ -694,7 +694,7 @@ fn emit_rt_call(st: EmitState, dn: String, ret_ty: String, fn_name: String, args
         let sret_n_d: Int = s_d.counter
         s_d.counter = s_d.counter + 1
         let sret_slot_d: String = "%sret." + toString(sret_n_d)
-        s_d = emit_line(s_d, "  " + sret_slot_d + " = alloca " + ret_ty + ", align 8")
+        s_d.entry_prelude_lines.push("  " + sret_slot_d + " = alloca " + ret_ty + ", align 8")
         let sret_arg_d: String = "ptr sret(" + ret_ty + ") align 8 " + sret_slot_d
         let mut combined_d: String = sret_arg_d
         if len(args_text) > 0:
@@ -813,7 +813,7 @@ fn win64_sarg_advance_state(st: EmitState, args_text: String, agg_ty: String) ->
             let sarg_n: Int = s.counter
             s.counter = s.counter + 1
             let slot: String = "%sarg." + toString(sarg_n)
-            s = emit_line(s, "  " + slot + " = alloca " + agg_ty + ", align 8")
+            s.entry_prelude_lines.push("  " + slot + " = alloca " + agg_ty + ", align 8")
             s = emit_line(s, "  store " + agg_ty + " " + aval + ", ptr " + slot)
             i = k
         else:
@@ -3105,7 +3105,9 @@ fn emit_index_set(st: EmitState, obj: Value, idx: Value, val: Value) -> EmitStat
 // Alloca/Load/Store instructions
 // ---------------------------------------------------------------------------
 
-fn emit_alloca(st: EmitState, dest: Value, ty: MIRType) -> EmitState = emit_line(st, llvm_alloca(dest.name, resolve_type(st, ty)))
+fn emit_alloca(st: EmitState, dest: Value, ty: MIRType) -> EmitState:
+    st.entry_prelude_lines.push(llvm_alloca(dest.name, resolve_type(st, ty)))
+    return st
 
 fn emit_load(st: EmitState, dest: Value, ptr: Value) -> EmitState = emit_line(st, llvm_load(dest.name, resolve_type(st, dest.ty), ptr.name))
 

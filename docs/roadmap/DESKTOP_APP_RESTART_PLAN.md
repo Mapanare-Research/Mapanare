@@ -14,6 +14,8 @@ This is partial progress toward milestones 1 and 2. A fresh Win64 self-hosted co
 
 The self-hosted semantic checker now registers C extern declarations, and its LLVM emitter uses the target C ABI for those calls. Native semantic tests pass, calculator IR passes `llvm-as` under Linux, and fresh Win64 IR declares 16-byte `String` arguments as `ptr` and calls them through stored pointers. The fresh Windows executable passes the same GUI smoke as the Python-bootstrap build.
 
+A repeated-event test found a stack overflow in the self-hosted calculator after roughly 40,000 state changes: fixed-size `alloca` instructions were emitted inside its event loop. The bootstrap build completed 100,000 changes with flat private memory and handles. The self-hosted emitter now places MIR and C-call scratch allocations in the function entry block; a fresh default-stack Windows build also completed 100,000 changes with flat private memory and 87 handles after warm-up. This closes the measured loop-stack regression, not the one-hour or repeated-window-lifecycle gates.
+
 ## Current position
 
 | Area | Evidence at the assessed baseline | Implication |

@@ -36,6 +36,14 @@ Then link and test in PowerShell:
 
 The GNU-target compiler must be used for linking this GNU-target IR. Generated programs link against `runtime/native/mapanare_core.c`; users of the resulting executable do not need Python or the Mapanare compiler installed.
 
+Run the repeated-event check against either build:
+
+```powershell
+./examples/desktop-calculator/stress.ps1 -Executable ./build/desktop-calculator.exe
+```
+
+It performs 100,000 state changes by alternating Clear and 7, checks every display update, and records private memory and Windows handles after warm-up. It fails if private memory grows by more than 1 MiB or the handle count grows by more than four. It does not replace a one-hour soak or repeated window open/close testing.
+
 ## Portable preview bundle
 
 After building the executable, make a local ZIP:
@@ -50,7 +58,7 @@ This writes `build/mapanare-calculator-0.1.0-win-x64.zip` with the executable an
 - The previously available Windows `mnc-stage1.exe` identifies itself as 5.54.0 and crashed with status `0xC0000374` while emitting this example. A fresh Win64 compiler built from this branch emits valid IR, and its calculator executable passes the GUI smoke. The old binary's crash remains unexplained, so do not use it as evidence about the current compiler.
 - The Python emitter originally declared `extern "C"` String parameters as Win64 pointer arguments but called them as first-class `{ptr, i64}` values. The accompanying compiler fix routes extern calls through its existing target ABI path. The resulting IR assembles, links, and runs the GUI smoke; `tests/ffi/test_extern_win64_abi.py` covers both the ordinary Call and MIR ExternCall paths.
 - The self-hosted semantic checker now registers external function declarations, and the self-hosted LLVM emitter routes declared C calls through the same target-aware ABI path. A fresh Win64 compiler emits `ptr` arguments for `String` host calls and the resulting calculator passes the GUI smoke.
-- The host copies UTF-8 Mapanare strings into Windows UTF-16 controls during each call. This avoids retaining a pointer to a temporary Mapanare string. A long-running allocation and Windows handle soak is still needed, especially around `str(current)` in the button loop.
+- The host copies UTF-8 Mapanare strings into Windows UTF-16 controls during each call. This avoids retaining a pointer to a temporary Mapanare string. The self-hosted emitter initially placed fixed-size stack allocations inside the event loop: the default-stack executable overflowed shortly after 40,000 state changes and private memory rose with each cycle. Moving those slots to the function entry block made the same executable pass 100,000 changes with flat private memory and handles. A one-hour soak and repeated window open/close check remain outstanding.
 - The host is a platform proof. The proposed app SDK can put a webview renderer behind the same kind of Mapanare-facing event API, add layout/state components, and package applications without exposing native code to the app author.
 
 The complete sequence and release gates are in `docs/roadmap/DESKTOP_APP_RESTART_PLAN.md`.
