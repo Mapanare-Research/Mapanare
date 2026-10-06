@@ -19,7 +19,7 @@ fn main():
             set_text(100, "Clicked")
 ```
 
-`open`, `label`, `button`, and `set_text` return `1` on success and `0` on failure. `next_event` blocks until a button is clicked and returns that button's ID; it returns `-1` after the window closes. Control IDs must be unique integers from 0 through 255. Coordinates and sizes use pixels. Text is copied from UTF-8 Mapanare strings into Windows Unicode controls, so the host does not retain application string pointers.
+`open`, `label`, `button`, and `set_text` return `1` on success and `0` on failure. `next_event` blocks until a button is clicked or a key is typed. It returns the button ID for a click, `1024 + ASCII code` for printable ASCII keys, Backspace (`8`), Enter (`13`), or Escape (`27`), and `-1` after the window closes. `key_code(event)` returns that ASCII code or `-1` for a button or close event, so apps need not decode the offset themselves. Control IDs must be unique integers from 0 through 255. Coordinates and sizes use pixels. Text is copied from UTF-8 Mapanare strings into Windows Unicode controls, so the host does not retain application string pointers.
 
 Build from the repository root with a Windows-target compiler and a Windows GNU Clang toolchain:
 
@@ -30,4 +30,4 @@ Build from the repository root with a Windows-target compiler and a Windows GNU 
 
 Omit `-SelfHostedCompiler` to emit IR with the Python bootstrap. The script links the shared host and Mapanare C runtime and writes `build/<name>.exe`. The calculator and counter examples include app-specific `build.ps1 -RunSmoke` wrappers and automated GUI tests.
 
-This initial API supports one window at a time with labels and buttons. It has no keyboard input, text field, layout manager, theme, accessibility layer, or installer. The current host uses the process message queue and must run on the UI thread. Windows lifecycle repetition and a one-hour soak remain validation gates before treating it as a stable SDK.
+This initial API supports one window at a time with labels, buttons, and basic ASCII key events. It has no text field, Unicode text-input method support, layout manager, theme, accessibility layer, or installer. The current host uses the process message queue and must run on the UI thread. Windows lifecycle repetition and a one-hour soak remain validation gates before treating it as a stable SDK.

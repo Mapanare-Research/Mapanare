@@ -1,12 +1,13 @@
 Mapanare Calculator desktop preview
 
 Run desktop-calculator.exe on Windows. This preview performs integer addition,
-subtraction, multiplication, and division, and includes a Clear button.
+subtraction, multiplication, and division, and includes Clear and Back buttons.
+Digits, operators, Enter, Escape, and Backspace also work from the keyboard.
 Close the window to exit.
 
-This is an early prototype. It has no installer, decimals, keyboard input,
-overflow handling, or persistent settings. Do not rely on it for financial or
-other important calculations.
+This is an early prototype. It has no installer, decimals, checked overflow,
+or persistent settings. Do not rely on it for financial or other important
+calculations.
 
 Source and build instructions:
 https://github.com/Mapanare-Research/Mapanare

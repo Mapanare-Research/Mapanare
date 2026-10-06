@@ -19,6 +19,8 @@ public static class CalculatorWindow {
     public static extern int GetWindowText(IntPtr window, StringBuilder text, int capacity);
     [DllImport("user32.dll")]
     public static extern IntPtr SendMessage(IntPtr window, uint message, IntPtr wparam, IntPtr lparam);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    public static extern bool PostMessage(IntPtr window, uint message, IntPtr wparam, IntPtr lparam);
 }
 "@
 
@@ -52,6 +54,20 @@ try {
         Start-Sleep -Milliseconds 30
     }
 
+    function Press-Character([char]$character) {
+        if (-not [CalculatorWindow]::PostMessage($window, 0x0102, [IntPtr][int]$character, [IntPtr]::Zero)) {
+            throw "Could not post '$character'"
+        }
+        Start-Sleep -Milliseconds 30
+    }
+
+    function Press-Key([int]$key) {
+        if (-not [CalculatorWindow]::PostMessage($window, 0x0100, [IntPtr]$key, [IntPtr]::Zero)) {
+            throw "Could not post key $key"
+        }
+        Start-Sleep -Milliseconds 30
+    }
+
     if ((Read-Display) -ne '0') { throw 'Initial display is wrong' }
     Press-Button 7
     if ((Read-Display) -ne '7') { throw 'Digit input did not update the display' }
@@ -68,6 +84,26 @@ try {
     if ((Read-Display) -ne 'Cannot divide by zero') {
         throw "Division by zero gave '$(Read-Display)'"
     }
+    Press-Character 'c'
+    Press-Character '1'
+    Press-Character '2'
+    Press-Character '3'
+    if ((Read-Display) -ne '123') { throw 'Keyboard digits failed' }
+    Press-Key 8
+    if ((Read-Display) -ne '12') { throw 'Keyboard backspace failed' }
+    Press-Character '+'
+    Press-Character '8'
+    Press-Key 13
+    if ((Read-Display) -ne '20') { throw 'Keyboard calculation failed' }
+    Press-Key 27
+    if ((Read-Display) -ne '0') { throw 'Escape clear failed' }
+    Press-Key 55
+    if ((Read-Display) -ne '7') { throw 'Virtual-key digit translation failed' }
+    Press-Character 'c'
+    Press-Character '9'
+    Press-Character '8'
+    Press-Button 16
+    if ((Read-Display) -ne '9') { throw 'Back button failed' }
     [void][CalculatorWindow]::SendMessage($window, 0x0010, [IntPtr]::Zero, [IntPtr]::Zero)
     if (-not $process.WaitForExit(3000)) { throw 'Calculator did not exit after close' }
     if ($process.ExitCode -ne 0) { throw "Calculator exited with code $($process.ExitCode)" }

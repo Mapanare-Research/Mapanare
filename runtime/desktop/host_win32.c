@@ -109,6 +109,15 @@ int64_t mn_window_next_event(void) {
     MSG message;
     while (GetMessageW(&message, NULL, 0, 0) > 0) {
         if (message.message == WM_APP + 1) return (int64_t)message.wParam;
+        // Keep keyboard events outside the 0..255 control-ID range.
+        if (message.message == WM_KEYDOWN) {
+            if (message.wParam == VK_BACK) return 1024 + 8;
+            if (message.wParam == VK_RETURN) return 1024 + 13;
+            if (message.wParam == VK_ESCAPE) return 1024 + 27;
+        }
+        if (message.message == WM_CHAR &&
+            message.wParam >= 32 && message.wParam <= 126)
+            return 1024 + (int64_t)message.wParam;
         TranslateMessage(&message);
         DispatchMessageW(&message);
     }

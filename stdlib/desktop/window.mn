@@ -21,3 +21,8 @@ pub fn set_text(id: Int, text: String) -> Int:
 
 pub fn next_event() -> Int:
     return mn_window_next_event()
+
+pub fn key_code(event: Int) -> Int:
+    if event >= 1024:
+        return event - 1024
+    return -1

@@ -1,9 +1,9 @@
 // Calculator layout, state, and behavior use the shared desktop window module.
 
-import desktop::window { open, label, button, set_text, next_event }
+import desktop::window { open, label, button, set_text, next_event, key_code }
 
 fn main():
-    if open("Mapanare Calculator", 320, 380) == 0:
+    if open("Mapanare Calculator", 320, 430) == 0:
         return
 
     label(100, "0", 20, 20, 270, 48)
@@ -23,6 +23,7 @@ fn main():
     button(0, "0", 88, 260, 58, 48)
     button(14, "=", 156, 260, 58, 48)
     button(10, "+", 224, 260, 58, 48)
+    button(16, "Back", 20, 318, 262, 42)
 
     let mut current: Int = 0
     let mut left: Int = 0
@@ -30,7 +31,18 @@ fn main():
     let mut fresh: Bool = true
     let mut running: Bool = true
     while running:
-        let event: Int = next_event()
+        let mut event: Int = next_event()
+        let key: Int = key_code(event)
+        if key >= 0:
+            if key >= 48 && key <= 57:
+                event = key - 48
+            if key == 43: event = 10
+            if key == 45: event = 11
+            if key == 42: event = 12
+            if key == 47: event = 13
+            if key == 61 || key == 13: event = 14
+            if key == 8: event = 16
+            if key == 27 || key == 67 || key == 99: event = 15
         if event < 0:
             running = false
         if event >= 0 && event <= 9:
@@ -46,6 +58,13 @@ fn main():
             pending = -1
             fresh = true
             set_text(100, "0")
+        if event == 16:
+            if fresh:
+                current = 0
+            else:
+                current = current / 10
+            fresh = false
+            set_text(100, str(current))
         if event >= 10 && event <= 13:
             left = current
             pending = event
