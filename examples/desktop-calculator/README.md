@@ -30,6 +30,15 @@ Then link and test in PowerShell:
 
 The GNU-target compiler must be used for linking this GNU-target IR. Generated programs link against `runtime/native/mapanare_core.c`; users of the resulting executable do not need Python or the Mapanare compiler installed.
 
+## Portable preview bundle
+
+After building the executable, make a local ZIP:
+
+```powershell
+./examples/desktop-calculator/package.ps1 -Version 0.1.0
+```
+
+This writes `build/mapanare-calculator-0.1.0-win-x64.zip` with the executable and a short user README, and prints its SHA-256 hash. The packaged executable passed the GUI smoke after extraction into a separate directory. This is a portable preview; an installer, clean-machine validation, and long-running stability checks are still ahead.
 ## Findings and next steps
 
 - The previously available Windows `mnc-stage1.exe` identifies itself as 5.54.0 and crashed with status `0xC0000374` while emitting this example. A simple hello file emitted normally. Rebuild the current self-hosted compiler and reduce this example to a minimal crash reproducer before treating this as a current compiler regression.
