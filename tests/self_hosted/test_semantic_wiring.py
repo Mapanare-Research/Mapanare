@@ -22,14 +22,19 @@ def _needs_stage1():
         pytest.skip("mnc-stage1 not built")
 
 
-def _compile(source: str) -> subprocess.CompletedProcess[str]:
+def _compile(source: str, *, emit_llvm: bool = False) -> subprocess.CompletedProcess[str]:
     """Compile a source string through mnc-stage1 and return the result."""
     with tempfile.NamedTemporaryFile(mode="w", suffix=".mn", delete=False) as f:
         f.write(source)
         f.flush()
         try:
+            command = (
+                [MNC_STAGE1, "emit-llvm", f.name, "-o", os.devnull]
+                if emit_llvm
+                else [MNC_STAGE1, f.name]
+            )
             return subprocess.run(
-                [MNC_STAGE1, f.name],
+                command,
                 capture_output=True,
                 text=True,
                 timeout=30,
@@ -50,6 +55,14 @@ class TestAcceptsCorrectPrograms:
     def test_simple_let(self):
         result = _compile("fn main() {\n  let x: Int = 42\n  print(str(x))\n}\n")
         assert result.returncode == 0
+
+    def test_extern_function_call(self):
+        result = _compile(
+            'extern "C" fn host_add(left: Int, right: Int) -> Int\n'
+            "fn main() {\n  let result: Int = host_add(7, 8)\n}\n",
+            emit_llvm=True,
+        )
+        assert result.returncode == 0, result.stderr
 
     @pytest.mark.xfail(
         reason=(
@@ -141,6 +154,14 @@ class TestRejectsBrokenPrograms:
         result = _compile("fn main() {\n  foo()\n}\n")
         assert result.returncode == 1
         assert "Undefined function" in result.stderr
+
+    def test_extern_function_argument_count(self):
+        result = _compile(
+            'extern "C" fn host_add(left: Int, right: Int) -> Int\n'
+            "fn main() {\n  host_add(7)\n}\n"
+        )
+        assert result.returncode == 1
+        assert "argument count mismatch" in result.stderr
 
     def test_assign_to_immutable(self):
         result = _compile("fn main() {\n  let x: Int = 1\n  x = 2\n}\n")

@@ -1594,6 +1594,21 @@ fn register_definitions(st: SemState, program: Program) -> SemState:
 
 fn register_def(st: SemState, def: Definition) -> SemState:
     let dk: String = def_kind(def)
+    if dk == "extern_fn_def":
+        let name: String = def_extern_name(def)
+        let extern_params: List<Param> = def_extern_params(def)
+        let mut param_types: List<TypeInfo> = []
+        let mut ei: Int = 0
+        for _ in 0..200:
+            if ei >= len(extern_params):
+                let ret_type: TypeInfo = resolve_type_opt(def_extern_return_type(def))
+                let fn_type: TypeInfo = make_fn_type(param_types, ret_type)
+                let sym_extern: Symbol = new_symbol(name, "function", fn_type, false)
+                return define_in_scope(st, name, sym_extern)
+            let param: Param = extern_params[ei]
+            param_types.push(resolve_type_opt(param.type_annotation))
+            ei = ei + 1
+        return st
     // v4.78.0 (CARRY_FORWARD A10b): handle const_def early, before the
     // long if-chain, to work around a codegen issue where later branches
     // are unreachable in the compiled binary.
