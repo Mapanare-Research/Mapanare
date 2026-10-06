@@ -1,0 +1,40 @@
+# Windows desktop calculator spike
+
+This is the first desktop application prototype for Mapanare. The window layout, button labels, event handling, and arithmetic live in `main.mn`. `host_win32.c` supplies a small Win32 window/control layer and sends button events back to Mapanare. No application-specific arithmetic is implemented in C.
+
+The prototype currently performs integer addition, subtraction, multiplication, and division, plus clear. It detects division by zero. It does not yet implement decimals, keyboard input, overflow handling, accessibility, themes, persistence, or an installer. This is an interaction and FFI milestone, not a finished calculator or reusable desktop SDK.
+
+## Build and run on Windows
+
+From the repository root, with a Python environment containing Mapanare and an x86_64 Windows GNU Clang toolchain:
+
+```powershell
+./examples/desktop-calculator/build.ps1 -Clang "C:\path\to\llvm-mingw\bin\clang.exe" -RunSmoke
+./build/desktop-calculator.exe
+```
+
+`build.ps1` emits Windows LLVM IR through the Python bootstrap, links it with the Win32 host and Mapanare C runtime, and optionally runs `smoke.ps1`. The output is under the ignored `build/` directory. The smoke opens the app, sends button notifications, checks `7 + 8 = 15`, clear, division by zero, and clean shutdown. It runs with a hidden process window and uses Win32 messages, so it can run unattended.
+
+If Python is available only under WSL, emit the IR there first:
+
+```bash
+python -m mapanare emit-llvm examples/desktop-calculator/main.mn \
+  --target x86_64-windows-gnu -o build/desktop-calculator.ll
+```
+
+Then link and test in PowerShell:
+
+```powershell
+./examples/desktop-calculator/build.ps1 -SkipEmit -Clang "C:\path\to\llvm-mingw\bin\clang.exe" -RunSmoke
+```
+
+The GNU-target compiler must be used for linking this GNU-target IR. Generated programs link against `runtime/native/mapanare_core.c`; users of the resulting executable do not need Python or the Mapanare compiler installed.
+
+## Findings and next steps
+
+- The previously available Windows `mnc-stage1.exe` identifies itself as 5.54.0 and crashed with status `0xC0000374` while emitting this example. A simple hello file emitted normally. Rebuild the current self-hosted compiler and reduce this example to a minimal crash reproducer before treating this as a current compiler regression.
+- The Python emitter originally declared `extern "C"` String parameters as Win64 pointer arguments but called them as first-class `{ptr, i64}` values. The accompanying compiler fix routes extern calls through its existing target ABI path. The resulting IR assembles, links, and runs the GUI smoke; `tests/ffi/test_extern_win64_abi.py` covers both the ordinary Call and MIR ExternCall paths.
+- The host copies UTF-8 Mapanare strings into Windows UTF-16 controls during each call. This avoids retaining a pointer to a temporary Mapanare string. A long-running allocation and Windows handle soak is still needed, especially around `str(current)` in the button loop.
+- The host is a platform proof. The proposed app SDK can put a webview renderer behind the same kind of Mapanare-facing event API, add layout/state components, and package applications without exposing native code to the app author.
+
+The complete sequence and release gates are in `docs/roadmap/DESKTOP_APP_RESTART_PLAN.md`.

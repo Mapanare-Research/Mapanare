@@ -1,0 +1,74 @@
+// Windows desktop interaction spike. UI layout && calculator state live here.
+// The Win32 host provides windows, controls, && an event queue.
+
+extern "C" fn mn_window_open(title: String, width: Int, height: Int) -> Int
+extern "C" fn mn_window_add_label(id: Int, text: String, x: Int, y: Int, width: Int, height: Int) -> Int
+extern "C" fn mn_window_add_button(id: Int, text: String, x: Int, y: Int, width: Int, height: Int) -> Int
+extern "C" fn mn_window_set_text(id: Int, text: String) -> Int
+extern "C" fn mn_window_next_event() -> Int
+
+fn main():
+    if mn_window_open("Mapanare Calculator", 320, 380) == 0:
+        return
+
+    mn_window_add_label(100, "0", 20, 20, 270, 48)
+    mn_window_add_button(7, "7", 20, 86, 58, 48)
+    mn_window_add_button(8, "8", 88, 86, 58, 48)
+    mn_window_add_button(9, "9", 156, 86, 58, 48)
+    mn_window_add_button(13, "/", 224, 86, 58, 48)
+    mn_window_add_button(4, "4", 20, 144, 58, 48)
+    mn_window_add_button(5, "5", 88, 144, 58, 48)
+    mn_window_add_button(6, "6", 156, 144, 58, 48)
+    mn_window_add_button(12, "*", 224, 144, 58, 48)
+    mn_window_add_button(1, "1", 20, 202, 58, 48)
+    mn_window_add_button(2, "2", 88, 202, 58, 48)
+    mn_window_add_button(3, "3", 156, 202, 58, 48)
+    mn_window_add_button(11, "-", 224, 202, 58, 48)
+    mn_window_add_button(15, "C", 20, 260, 58, 48)
+    mn_window_add_button(0, "0", 88, 260, 58, 48)
+    mn_window_add_button(14, "=", 156, 260, 58, 48)
+    mn_window_add_button(10, "+", 224, 260, 58, 48)
+
+    let mut current: Int = 0
+    let mut left: Int = 0
+    let mut pending: Int = -1
+    let mut fresh: Bool = true
+    let mut running: Bool = true
+    while running:
+        let event: Int = mn_window_next_event()
+        if event < 0:
+            running = false
+        if event >= 0 && event <= 9:
+            if fresh:
+                current = event
+                fresh = false
+            else:
+                current = current * 10 + event
+            mn_window_set_text(100, str(current))
+        if event == 15:
+            current = 0
+            left = 0
+            pending = -1
+            fresh = true
+            mn_window_set_text(100, "0")
+        if event >= 10 && event <= 13:
+            left = current
+            pending = event
+            fresh = true
+        if event == 14:
+            if pending == 10:
+                current = left + current
+            if pending == 11:
+                current = left - current
+            if pending == 12:
+                current = left * current
+            if pending == 13:
+                if current == 0:
+                    mn_window_set_text(100, "Cannot divide by zero")
+                    pending = -1
+                    fresh = true
+                    continue
+                current = left / current
+            pending = -1
+            fresh = true
+            mn_window_set_text(100, str(current))
