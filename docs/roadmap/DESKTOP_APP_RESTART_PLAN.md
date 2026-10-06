@@ -10,7 +10,10 @@ Mapanare has a substantial compiler foundation and can execute meaningful native
 
 On `codex/desktop-app-foundation`, the first compiler fix is committed as `d4481ef8`: C extern calls now use the target ABI on Win64, with focused regression tests. The broader LLVM/FFI suite passed 690 cases with 152 skips in the available WSL environment. A Windows calculator interaction spike at `examples/desktop-calculator/` now compiles through the Python bootstrap, links with a thin Win32 host, and passes an automated GUI smoke for button events, arithmetic, clear, division by zero, and shutdown.
 
-This is partial progress toward milestones 1 and 2. The available Windows `mnc-stage1.exe` reports 5.54.0 and crashes when emitting the example; it has not been rebuilt at this branch's source. The prototype has no desktop package template, reusable public UI library, long-run memory/handle evidence, or installer. Those remain release gates below.
+This is partial progress toward milestones 1 and 2. A fresh Win64 self-hosted compiler built from this branch now emits the calculator, and the resulting executable passes the GUI smoke. The older available `mnc-stage1.exe` reports 5.54.0 and crashes on the example; that stale binary is not a current-source regression result. The prototype has no desktop package template, reusable public UI library, long-run memory/handle evidence, or installer. Those remain release gates below.
+
+The self-hosted semantic checker now registers C extern declarations, and its LLVM emitter uses the target C ABI for those calls. Native semantic tests pass, calculator IR passes `llvm-as` under Linux, and fresh Win64 IR declares 16-byte `String` arguments as `ptr` and calls them through stored pointers. The fresh Windows executable passes the same GUI smoke as the Python-bootstrap build.
+
 ## Current position
 
 | Area | Evidence at the assessed baseline | Implication |

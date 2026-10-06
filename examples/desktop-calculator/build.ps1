@@ -1,6 +1,7 @@
 param(
     [string]$Python = 'python',
     [string]$Clang = 'clang',
+    [string]$SelfHostedCompiler,
     [switch]$SkipEmit,
     [switch]$RunSmoke
 )
@@ -19,7 +20,14 @@ New-Item -ItemType Directory -Force -Path $buildDir | Out-Null
 Push-Location $root
 try {
     if (-not $SkipEmit) {
-        & $Python -m mapanare emit-llvm $source --target x86_64-windows-gnu -o $ir
+        if ($SelfHostedCompiler) {
+            if (-not (Test-Path -LiteralPath $SelfHostedCompiler)) {
+                throw "Self-hosted compiler is missing: $SelfHostedCompiler"
+            }
+            & $SelfHostedCompiler emit-llvm $source -o $ir
+        } else {
+            & $Python -m mapanare emit-llvm $source --target x86_64-windows-gnu -o $ir
+        }
         if ($LASTEXITCODE -ne 0) { throw "Mapanare IR emission failed: $LASTEXITCODE" }
     }
     if (-not (Test-Path -LiteralPath $ir)) { throw "Generated IR is missing: $ir" }

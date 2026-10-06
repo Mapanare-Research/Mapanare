@@ -1628,7 +1628,7 @@ fn declare_mir_extern(st: EmitState, info: ExternFnInfo) -> EmitState:
             else:
                 params_str = pty
             i = i + 1
-    return emit_line(st, "declare " + ret_ty + " @" + info.fn_name + "(" + params_str + ")")
+    return declare_runtime_fn(st, info.fn_name, ret_ty, params_str)
 
 // ---------------------------------------------------------------------------
 // MIR instruction emission → LLVM IR
@@ -4310,6 +4310,22 @@ fn emit_mir_call(st: EmitState, dest: Value, fn_name: String, args: List<Value>)
                 if len(args) >= 3:
                     s = emit_rt_call(s, dn, llvm_string(), "__mn_str_replace", llvm_string() + " " + s0 + ", " + llvm_string() + " " + args[1].name + ", " + llvm_string() + " " + args[2].name)
                     return s
+
+    // Extern declarations use the platform C ABI, unlike Mapanare functions.
+    // Runtime calls that reach this path use the same ABI.
+    if is_already_declared(s, fn_name):
+        let mut extern_args: String = ""
+        let mut extern_i: Int = 0
+        for _ in 0..500:
+            if extern_i < len(args):
+                let extern_arg: Value = args[extern_i]
+                let extern_ty: String = resolve_mir_type(extern_arg.ty)
+                if extern_i > 0: extern_args = extern_args + ", "
+                extern_args = extern_args + extern_ty + " " + extern_arg.name
+                extern_i = extern_i + 1
+        let extern_ret: String = resolve_mir_type(dest.ty)
+        if extern_ret == "void": return emit_rt_call_void(s, fn_name, extern_args)
+        return emit_rt_call(s, dn, extern_ret, fn_name, extern_args)
 
     // Look up registered function parameter types (more reliable than MIR)
     let fn_opt_pre: Option<FnEntry> = find_function(s, fn_name)
