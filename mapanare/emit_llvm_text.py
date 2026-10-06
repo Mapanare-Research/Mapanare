@@ -4447,6 +4447,17 @@ class LLVMTextEmitter:
                 et = pts[j] if j < len(pts) else t
                 coerced.append((self._coerce(v, t, et) if t != et else v, et))
 
+            # Extern declarations use the platform C ABI, not the Mapanare
+            # user-function byref threshold below. _declared contains the
+            # externs registered before emitting function bodies.
+            if fn in self._declared and not va:
+                if ret == VOID:
+                    self._rt(fn, ret, pts, coerced)
+                    self._put(i.dest, "0", I1)
+                else:
+                    result = self._rt(fn, ret, pts, coerced, nm="c")
+                    self._put(i.dest, result, ret)
+                return
             # Apply byref ABI: large struct args → pointer, large struct ret → sret.
             # v4.149.0 E5: return sret uses per-target classifier.
             use_sret = self._use_sret(ret) and fn != "main"
@@ -4610,13 +4621,14 @@ class LLVMTextEmitter:
         for j, (v, t) in enumerate(args):
             et = pts[j] if j < len(pts) else t
             coerced.append((self._coerce(v, t, et) if t != et else v, et))
-        astr = ", ".join(f"{t} {v}" for v, t in coerced)
+        # Match _decl_fn's target ABI for external aggregates, including
+        # Win64's pointer-passed MnString. _rt already applies the same
+        # sarg/sret rules to runtime calls.
         if ret == VOID:
-            self._L(f"call void @{full}({astr})")
+            self._rt(full, ret, pts, coerced)
             self._put(i.dest, "0", I1)
         else:
-            r = self._f("ec")
-            self._L(f"{r} = call {ret} @{full}({astr})")
+            r = self._rt(full, ret, pts, coerced, nm="ec")
             self._put(i.dest, r, ret)
 
     # --- Return ---
