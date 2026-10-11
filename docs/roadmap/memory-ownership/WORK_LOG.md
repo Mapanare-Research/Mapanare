@@ -1,5 +1,40 @@
 # Memory ownership work log
 
+## Resume point — 2026-10-10 (task-4 boundaries documented; task-5 validation in progress)
+
+Working tree on `dev` at `8ee97c00` plus uncommitted additions. Task 4
+(captured/returned String views, map mutation under borrowed views, copied/
+escaping ranges, and cycle limitations) is closed for the supported subset:
+existing diagnostics and ASan/UBSan/LSan tests cover all four boundaries.
+A new task-5 regression (`tests/integration/test_result_struct_ownership.py`)
+exposes one remaining leak: String payloads inside returned `Result`/`Option`/
+enum variants are not freed when the caller only inspects the variant tag.
+The crash (UAF/SEGV/double-free) is fixed; the leak is documented as an honest
+remaining boundary rather than silently ignored.
+
+Validation added this turn:
+
+- `tests/integration/test_result_struct_ownership.py`: 4/4 ASan/UBSan cases pass
+  on both compilers at `-O0`/`-O2`. LSan is disabled because the same programs
+  leak 78–113 bytes in `Result<NetworkError>` String payloads. The test still
+  guards the fixed crash.
+- `scripts/verify_fixed_point_o0_skip103.py`: diagnostic fixed-point gate that
+  mirrors the strict gate but uses `-O0` throughout and skips
+  `103_variant_name_collision.mn` (pre-existing native `-O0` miscompilation of
+  the self-hosted semantic checker). Result pending.
+- `tests/llvm` broad subset: running against the rebuilt `-O0` compiler; result
+  pending.
+
+Remaining task-5 blockers:
+
+- Native `-O0` compiler miscompiles `tests/golden/103_variant_name_collision.mn`
+  in the self-hosted semantic checker. Baseline at `bac29498` reproduces it, so
+  it is pre-existing and unrelated to the ownership integration.
+- Full broad suite (`tests/llvm tests/mir tests/mir_opt tests/integration
+  tests/native tests/runtime`) times out at 600 s with the `-O0` binary.
+- Optimized (`-O1`/`-O2`) object-code compile of the self-hosted IR is not
+  tractable in this session (clang produced no output in >30 min).
+
 ## Resume point — 2026-10-10 (Result<struct> fixes work; broad suite timeout and golden 103 failure)
 
 Working tree on `dev` at `bac29498` plus uncommitted fixes. The `Ok`/`Err`
