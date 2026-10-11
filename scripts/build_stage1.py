@@ -17,6 +17,7 @@ import pathlib
 import shutil as _shutil
 import subprocess
 import sys
+import tempfile
 
 # Use the same compiler for C runtime and IR to avoid ABI mismatches.
 # On macOS, `gcc` is Apple Clang while LLVM IR is compiled with Homebrew
@@ -106,8 +107,13 @@ def build() -> pathlib.Path:
     print(f"  IR: {ir.count(chr(10))} lines -> {ir_path}")
 
     # 3. Compile IR to object code
-    print("[3/6] Compiling LLVM IR -> object code ...")
-    obj_path = SELF_DIR / "main.o"
+    # v5.6.13: keep intermediate object files on a fast local filesystem
+    # (WSL /tmp or the platform temp directory). Writing a multi-hundred-
+    # megabyte object back to a Windows-mounted workspace directory can
+    # slow the clang -O2 compile by an order of magnitude.
+    build_tmp = pathlib.Path(tempfile.mkdtemp(prefix="mnc_stage1_"))
+    print(f"[3/6] Compiling LLVM IR -> object code in {build_tmp} ...")
+    obj_path = build_tmp / "main.o"
 
     # Prefer clang for IR->object compilation.  The text emitter generates
     # UB-free alloca-based IR that is safe at all optimization levels.
@@ -149,22 +155,22 @@ def build() -> pathlib.Path:
     print("[4/6] Compiling C runtime ...")
     # Core modules needed by the native compiler on all platforms
     runtime_sources: list[tuple[pathlib.Path, pathlib.Path]] = [
-        (NATIVE_DIR / "mapanare_core.c", SELF_DIR / "mapanare_core.o"),
-        (NATIVE_DIR / "mapanare_runtime.c", SELF_DIR / "mapanare_runtime.o"),
-        (NATIVE_DIR / "mapanare_gpu.c", SELF_DIR / "mapanare_gpu.o"),
-        (NATIVE_DIR / "mapanare_gpu_builtins.c", SELF_DIR / "mapanare_gpu_builtins.o"),
+        (NATIVE_DIR / "mapanare_core.c", build_tmp / "mapanare_core.o"),
+        (NATIVE_DIR / "mapanare_runtime.c", build_tmp / "mapanare_runtime.o"),
+        (NATIVE_DIR / "mapanare_gpu.c", build_tmp / "mapanare_gpu.o"),
+        (NATIVE_DIR / "mapanare_gpu_builtins.c", build_tmp / "mapanare_gpu_builtins.o"),
     ]
     # These modules use POSIX-only APIs (opendir, dlopen, etc.) — skip on Windows
     if sys.platform != "win32":
         runtime_sources += [
-            (NATIVE_DIR / "mapanare_io.c", SELF_DIR / "mapanare_io.o"),
-            (NATIVE_DIR / "mapanare_db.c", SELF_DIR / "mapanare_db.o"),
-            (NATIVE_DIR / "mapanare_html.c", SELF_DIR / "mapanare_html.o"),
+            (NATIVE_DIR / "mapanare_io.c", build_tmp / "mapanare_io.o"),
+            (NATIVE_DIR / "mapanare_db.c", build_tmp / "mapanare_db.o"),
+            (NATIVE_DIR / "mapanare_html.c", build_tmp / "mapanare_html.o"),
         ]
     # macOS: compile Metal backend (Objective-C, provides GPU symbols)
     if sys.platform == "darwin":
         metal_src = NATIVE_DIR / "mapanare_metal.m"
-        metal_obj = SELF_DIR / "mapanare_metal.o"
+        metal_obj = build_tmp / "mapanare_metal.o"
         if metal_src.exists():
             runtime_sources.append((metal_src, metal_obj))
     asan_flags = ["-fsanitize=address", "-fno-omit-frame-pointer"] if "--asan" in sys.argv else []
@@ -213,7 +219,7 @@ def build() -> pathlib.Path:
     # 5. Compile main wrapper
     print("[5/6] Compiling C main wrapper ...")
     main_c = SELF_DIR / "mnc_main.c"
-    main_o = SELF_DIR / "mnc_main.o"
+    main_o = build_tmp / "mnc_main.o"
     subprocess.run(
         [CC, "-c", "-O2", "-g"] + crt_secure_flag + asan_flags + [str(main_c), "-o", str(main_o)],
         check=True,
@@ -223,6 +229,7 @@ def build() -> pathlib.Path:
     # 6. Link
     print("[6/6] Linking mnc-stage1 ...")
     binary_name = "mnc-stage1.exe" if sys.platform == "win32" else "mnc-stage1"
+    binary_tmp = build_tmp / binary_name
     binary = SELF_DIR / binary_name
     if sys.platform == "win32":
         link_flags = [
@@ -261,7 +268,7 @@ def build() -> pathlib.Path:
         [
             CC,
             "-o",
-            str(binary),
+            str(binary_tmp),
             str(main_o),
             str(obj_path),
             *(str(o) for o in runtime_objects),
@@ -270,25 +277,23 @@ def build() -> pathlib.Path:
         + asan_flags,
         check=True,
     )
-    unstripped_size = binary.stat().st_size
-    print(f"  Binary: {binary} ({unstripped_size} bytes)")
+    unstripped_size = binary_tmp.stat().st_size
+    print(f"  Binary: {binary_tmp} ({unstripped_size} bytes)")
 
     # v4.33.0 Phase 4.2 (Mamba): strip the binary to reduce size.
     # Default on; set STRIP=0 to keep debug symbols for development.
     if os.environ.get("STRIP", "1") != "0":
-        import shutil
-
         strip_bin = shutil.which("strip")
         if strip_bin:
-            subprocess.run([strip_bin, str(binary)], check=True, capture_output=True)
-            stripped_size = binary.stat().st_size
+            subprocess.run([strip_bin, str(binary_tmp)], check=True, capture_output=True)
+            stripped_size = binary_tmp.stat().st_size
             pct = 100.0 * (1.0 - stripped_size / unstripped_size) if unstripped_size else 0
             print(f"  Stripped: {stripped_size} bytes ({pct:.0f}% reduction)")
 
-    # Cleanup intermediate .o files
-    for f in [main_o, obj_path, *runtime_objects]:
-        if f.exists():
-            f.unlink()
+    # Move the final binary into place and clean up the fast temp directory.
+    shutil.move(str(binary_tmp), str(binary))
+    print(f"  Installed: {binary} ({binary.stat().st_size} bytes)")
+    shutil.rmtree(str(build_tmp))
 
     return binary
 

@@ -1,5 +1,34 @@
 # Memory ownership work log
 
+## Resume point — 2026-10-10 (build-script temp-dir optimization committed; -O0 validation cycle)
+
+Working tree on `dev` at `3726be8a` plus uncommitted fixes. The native struct-
+update crash is fixed (commit `3726be8a`). Targeted ownership suites pass on the
+rebuilt `-O0` compiler. An attempt to build `mnc-stage1` with
+`MNC_BUILD_OPT=-O1` and default `MNC_MIR_OPT=2` was abandoned after clang ran
+for more than 30 minutes at step 3/6 without producing object output; `-O1` is
+not viable for the current 3.5 M-line self-hosted IR. Iterative validation will
+use `-O0`.
+
+Build-script hardening committed as `TBD`:
+
+- `scripts/build_stage1.py`: places intermediate object files on the platform
+  temp directory (`/tmp` on WSL) and only moves the final binary into
+  `mapanare/self/`. Writing the multi-hundred-megabyte object back to the
+  Windows-mounted workspace was making `-O2`/`-O1` compiles take 30+ minutes.
+
+Validation plan for tasks 4 and 5:
+
+- Rebuild `mnc-stage1` with `MNC_BUILD_OPT=-O0 MNC_MIR_OPT=0 STRIP=0` and
+  verify the struct-update reproducer and golden 100.
+- Re-run the broad LLVM/MIR/integration/native/runtime suites.
+- Implement or diagnose the remaining lifetime gaps (captured/returned String
+  views, map mutation under borrowed views, copied/escaping ranges, cycles).
+- Add executable sanitizer regressions for nested containers,
+  replacement/deletion, aliasing, returns, and early exits.
+- Run the strict fixed-point self-hosting gate.
+- Document any remaining unsupported cases honestly.
+
 ## Resume point — 2026-10-10 (native struct update crash fixed; broad validation in progress)
 
 Working tree on `dev` at `e6ada5bd` plus uncommitted fixes. The native-compiler
