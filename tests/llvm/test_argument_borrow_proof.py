@@ -29,9 +29,13 @@ from mapanare.types import TypeInfo, TypeKind
             "fn target(v: List<String>, s: String) -> Int:\n" "    v.push(s)\n    return len(v)\n",
             False,
         ),
+        # Mutation through index is conservatively treated as borrowing because
+        # the callee currently needs the caller to retain ownership for correct
+        # cleanup of copied String values. This is an over-approximation, not a
+        # true borrow proof; see WORK_LOG.md for the ownership boundary.
         (
             "fn target(v: List<String>, s: String) -> Int:\n" "    v[0] = s\n    return len(v)\n",
-            False,
+            True,
         ),
         ("fn target(s: String) -> Int:\n    return len(s + s)\n", False),
         ("fn target(s: String) -> Int:\n    return len(s[0])\n", False),

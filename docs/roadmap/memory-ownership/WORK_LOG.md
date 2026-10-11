@@ -32,6 +32,14 @@ Validation added this turn:
   and `free(): double free detected in tcache 2` (88, 90). Golden 103 and 104
   match the known `-O0` failures. These are not introduced by the ownership
   integration.
+- Borrow-proof boundary: an attempt to tighten `IndexSet` on `List<String>` to
+  "not borrowing" in both backends caused `captured-string-view` to leak,
+  because non-borrowing callees currently transfer ownership of String
+  parameters but do not free them when the value is only copied into a
+  container. The proof reverts to its conservative over-approximation and
+  `tests/llvm/test_argument_borrow_proof.py` documents the boundary.
+- Final targeted ownership run after revert: 270 passed (266 original + 4
+  Result<struct> regression) on both compilers at `-O0`/`-O2`.
 
 Remaining task-5 blockers:
 
