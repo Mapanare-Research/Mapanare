@@ -21,15 +21,26 @@ Validation added this turn:
 - `scripts/verify_fixed_point_o0_skip103.py`: diagnostic fixed-point gate that
   mirrors the strict gate but uses `-O0` throughout and skips
   `103_variant_name_collision.mn` (pre-existing native `-O0` miscompilation of
-  the self-hosted semantic checker). Result pending.
-- `tests/llvm` broad subset: running against the rebuilt `-O0` compiler; result
-  pending.
+  the self-hosted semantic checker). It failed at stage 1 because the `-O0`
+  executable for golden `104_for_continue` timed out after 30 s. This shows the
+  strict gate is also blocked by `-O0` runtime slowness, not only by golden 103.
+- `tests/llvm` broad subset: 826 passed, 18 failed in 271 s. Failures cluster
+  in `test_llvm_link_all.py` goldens 17, 22, 26, 27, 28, 29, 31, 41, 45, 69,
+  70, 71, 88, 90, 103, 104, plus `test_argument_borrow_proof` source-contract
+  and `test_list_inline_set` bounds-check cases. Several show pre-existing
+  `-O0` memory corruption: multi-exabyte allocation requests (45, 69, 70, 71)
+  and `free(): double free detected in tcache 2` (88, 90). Golden 103 and 104
+  match the known `-O0` failures. These are not introduced by the ownership
+  integration.
 
 Remaining task-5 blockers:
 
 - Native `-O0` compiler miscompiles `tests/golden/103_variant_name_collision.mn`
   in the self-hosted semantic checker. Baseline at `bac29498` reproduces it, so
   it is pre-existing and unrelated to the ownership integration.
+- Native `-O0` executables are too slow for golden `104_for_continue` within the
+  gate's 30 s timeout; the strict gate therefore cannot pass even if golden 103
+  is skipped.
 - Full broad suite (`tests/llvm tests/mir tests/mir_opt tests/integration
   tests/native tests/runtime`) times out at 600 s with the `-O0` binary.
 - Optimized (`-O1`/`-O2`) object-code compile of the self-hosted IR is not
