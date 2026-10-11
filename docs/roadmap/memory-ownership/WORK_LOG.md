@@ -1,5 +1,58 @@
 # Memory ownership work log
 
+## Resume point — 2026-10-10 (native struct update crash fixed; broad validation in progress)
+
+Working tree on `dev` at `e6ada5bd` plus uncommitted fixes. The native-compiler
+corruption that blocked tasks 4 and 5 was caused by the `Call __new_<Struct>`
+path in `mapanare/self/lower.mn`/`emit_llvm.mn`.  `lower_construct` (used for
+struct update `new T { ..base }`) emitted a `Call` to `__new_<Struct>`; the
+emitter's `emit_struct_init_from_values` then built a fresh `List<FieldPair>`
+and recursed into `emit_struct_init`.  At `-O0` the self-hosted list/struct
+passing corrupted the local list slot, so `__mn_list_retain` received a
+`{0x1,0x3}` String/Map descriptor instead of a valid `MnList*`, producing the
+SIGSEGV in `emit_llvm__emit_struct_init_from_values`.
+
+Fix:
+
+- `mapanare/self/lower.mn`: `lower_construct` now lowers field values into
+  `FieldPair`s and emits `Instruction::StructInit` directly, matching
+  `lower_call_by_name`'s `__new_` branch.  The broken `Call __new_` →
+  `emit_struct_init_from_values` path is no longer exercised by struct
+  construction/update.
+- `scripts/build_stage1.py`: reads `MNC_MIR_OPT` (default 2) so the
+  MIR-optimizer hang can be bypassed with `MNC_MIR_OPT=0`; adds
+  `-mno-red-zone` to the IR→object clang invocation to protect the multi-
+  megabyte `EmitState` frames in the self-hosted compiler.
+- `runtime/native/mapanare_runtime.c`: increases worker-thread stack size to
+  32 MiB as a defensive measure for the large self-hosted compiler frames.
+
+Validation on the rebuilt `-O0` `mnc-stage1` (117,852,760 bytes,
+`MNC_MIR_OPT=0`, non-ASan, `-mno-red-zone`):
+
+- `tests/integration/test_container_argument_borrow.py`,
+  `test_container_capture_lifetime.py`, `test_copying_map_ownership.py`,
+  `test_map_loop_ownership.py`, `test_map_return_ownership.py`,
+  `test_nested_container_ownership.py`, `test_range_ownership_boundary.py`,
+  `test_retained_map_ownership.py`, `test_string_return_ownership.py`:
+  **266 passed** on both compilers (native `-O0`, Python), covering
+  `List<String>`, `List<List<Int>>`, String-key/value maps, structs containing
+  owned resources, copying/sharing/detachment, mutation, argument passing,
+  returns, early exits, captured String views, map mutation under borrowed
+  views, enum owned-struct payloads, and Option owned-struct returns.
+- The struct-update reproducer `/tmp/struct_update_simple.mn` now emits
+  correct LLVM IR and no longer crashes the native compiler.
+
+Remaining work for task 5:
+
+- Re-run the broad LLVM/MIR/integration/native/runtime suites and the strict
+  fixed-point self-hosting gate.  The default `-O2` object-code compile of the
+  self-hosted IR currently times out (>10 min at step 3/6), so the gate must
+  be run with `MNC_BUILD_OPT=-O0` until that compile-time issue is resolved
+  separately.
+- Add and run executable sanitizer regressions (ASan/UBSan/LSan) for nested
+  containers, replacement/deletion, aliasing, returns, and early exits.
+- Document any remaining unsupported lifetime cases honestly.
+
 ## Resume point — 2026-10-10 (nested struct/list/map ownership; tasks 1–3 closed, task 5 blocker documented)
 
 Working tree on `dev` at `98ae47d9` plus uncommitted fixes. Tasks 1–3 of the

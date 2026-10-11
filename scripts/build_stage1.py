@@ -74,10 +74,11 @@ def build() -> pathlib.Path:
             resolver = build_resolver_for_source(str(root_file))
         except PackageDiscoveryError:
             resolver = ModuleResolver()
+        mir_opt = int(os.environ.get("MNC_MIR_OPT", "2"))
         ir = compile_multi_module_mir(
             root_source=source,
             root_file=str(root_file),
-            opt_level=2,
+            opt_level=mir_opt,
             skip_check=True,
             resolver=resolver,
         )
@@ -119,6 +120,11 @@ def build() -> pathlib.Path:
         sys.exit(1)
     opt_flag = os.environ.get("MNC_BUILD_OPT", "-O2")
     clang_extra: list[str] = []
+    # v5.6.13: self-hosted compiler functions allocate multi-megabyte stack
+    # frames. Disable the red zone so the ABI does not place outgoing arguments
+    # in the 128-byte area below rsp; this avoids stack corruption when a
+    # function with a very large frame calls another function.
+    clang_extra.append("-mno-red-zone")
     if sys.platform == "win32":
         # Disable stack probing on Windows. Clang normally emits ``__chkstk``
         # calls for functions with large stack frames; that symbol is only
