@@ -1,5 +1,60 @@
 # Memory ownership work log
 
+## Resume point — 2026-10-10 (Result<struct> fixes work; broad suite timeout and golden 103 failure)
+
+Working tree on `dev` at `bac29498` plus uncommitted fixes. The `Ok`/`Err`
+lifetime-ordering fix and the `Result` drop-glue escape guard together allow the
+`-O0` native compiler to compile and correctly execute
+`tests/golden/100_result_complex_destructure.mn` (`k=3`, `k=5`). The targeted
+266 ownership tests still pass.
+
+However, broad-suite validation hit two blockers:
+
+- The full `tests/llvm tests/mir tests/mir_opt tests/integration tests/native
+  tests/runtime` run timed out at 600 seconds after reaching ~69% with scattered
+  failures. The `-O0` binary is too slow for the full matrix.
+- The strict fixed-point gate fails at stage 1 on
+  `tests/golden/103_variant_name_collision.mn` with
+  `Type mismatch: declared type ExitReason but initial value is NetworkErr`.
+  The Python backend accepts the same program, so this is a native-compiler
+  regression or an `-O0`-specific miscompilation of the self-hosted semantic
+  checker.
+
+A new binary is being built with `MNC_BUILD_OPT=-O0 MNC_MIR_OPT=2` to see if
+MIR optimization (which shrinks the IR from ~4.16 M to ~3.47 M lines) produces
+a faster and more stable compiler. If that still fails golden 103, the next
+step is to bisect whether the regression comes from the `lower.mn` or
+`emit_llvm.mn` change.
+
+## Resume point — 2026-10-10 (Result<struct> branch fixes in progress)
+
+Working tree on `dev` at `bac29498` plus uncommitted fixes. The `-O0` native
+compiler (built after the temp-dir optimization) compiles the targeted 266
+ownership cases but still crashes on `tests/golden/100_result_complex_destructure.mn`
+with a double-free during lowering. Investigation found two related bugs:
+
+1. `mapanare/self/lower.mn`: the `Ok`/`Err` wrapper branches destructured
+   `st.current_fn` to read the enclosing Result type. Destructuring that Option
+   triggers a native-compiler lifetime-ordering bug (the same one
+   `get_current_fn_ret_type` was added to avoid), producing a corrupted list
+   pointer and a double-free when the Result carries a struct.
+2. `mapanare/self/emit_llvm.mn`: `emit_drop_glue` skipped boxed drops for struct
+   returns but not for `Result<T, E>` returns. A `Result` containing a boxed
+   enum payload therefore had no escape guard: the callee's drop glue freed the
+   local box while the returned `Result` still referenced it (UAF), and branches
+   that did not allocate a box read a null `box_track` slot (SEGV).
+
+Fixes in progress:
+
+- `mapanare/self/lower.mn`: `Ok`/`Err` now read `st.current_fn_ret` directly.
+- `mapanare/self/emit_llvm.mn`: `emit_drop_glue` skips `emit_drop_glue_boxed`
+  for `Result`/`Option`/`enum` returns, matching the Python backend's
+  conservative escape rule. This accepts a leak for returned boxes instead of
+  an immediate UAF or SEGV.
+
+Next: rebuild `mnc-stage1`, verify golden 100 and the broad suites, then
+continue task 4/5 validation.
+
 ## Resume point — 2026-10-10 (build-script temp-dir optimization committed; -O0 validation cycle)
 
 Working tree on `dev` at `3726be8a` plus uncommitted fixes. The native struct-

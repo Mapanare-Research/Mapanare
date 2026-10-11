@@ -2401,13 +2401,14 @@ fn lower_call_by_name(st: LowerState, fn_name: String, args: List<Value>) -> Low
             return new_lower_result(dr_some.value, s_some2)
     if fn_name == "Ok":
         if len(args) == 1:
-            // Use the function's return type (with generic args) if available
+            // Use the function's return type (with generic args) if available.
+            // v5.6.13: read the cached return type directly; destructuring
+            // `st.current_fn` here triggers the same native-compiler lifetime-
+            // ordering bug that `get_current_fn_ret_type` was introduced to
+            // avoid (double-free when the Result contains a struct).
             let mut res_ty_ok: MIRType = mir_result()
-            match st.current_fn:
-                Some(cf) =>:
-                    if cf.return_type.kind == TK_RESULT():
-                        res_ty_ok = cf.return_type
-                _ => {}
+            if st.current_fn_ret.kind == TK_RESULT():
+                res_ty_ok = st.current_fn_ret
             // Eu.2 (v5.26.1): if no enclosing Result type was found, default
             // args to <ok_arg_ty, String> mirroring mapanare/lower.py:2398.
             // Without this, dest.ty.args is empty and emit_wrap_ok's outer
@@ -2424,12 +2425,11 @@ fn lower_call_by_name(st: LowerState, fn_name: String, args: List<Value>) -> Low
             return new_lower_result(dr_ok.value, s_ok2)
     if fn_name == "Err":
         if len(args) == 1:
+            // v5.6.13: use cached return type to avoid destructuring
+            // `st.current_fn` (see Ok branch above).
             let mut res_ty_err: MIRType = mir_result()
-            match st.current_fn:
-                Some(cf) =>:
-                    if cf.return_type.kind == TK_RESULT():
-                        res_ty_err = cf.return_type
-                _ => {}
+            if st.current_fn_ret.kind == TK_RESULT():
+                res_ty_err = st.current_fn_ret
             // Eu.2 (v5.26.1): default args to <Int, err_arg_ty> when no
             // enclosing Result type. Mirrors mapanare/lower.py:2411.
             if len(res_ty_err.args) < 2:

@@ -6254,7 +6254,16 @@ fn emit_drop_glue(st: EmitState, ret_val: String, ret_ty: String) -> EmitState:
     // struct fields. Keep the box on aggregate escape until boxed payloads
     // have a recursive ownership contract.  Top-level Option/enum returns
     // already added their box pointer to ret_box_ptrs.
-    if !ret_ty.starts_with("%struct."):
+    // v5.6.13: Result<T, E> is represented as {i1, {T, E}} and its boxed
+    // payload pointer is not extracted into ret_box_ptrs.  Without a guard,
+    // drop glue frees a local box that is still referenced from the returned
+    // Result (UAF), and branches that do not allocate a box read a null
+    // box_track slot (SEGV).  Skip boxed drops for Result/Option returns;
+    // this matches the Python backend's conservative escape rule and accepts
+    // the leak for now.
+    let ret_kind: Int = st.current_ret_kind
+    let ret_may_carry_box: Bool = ret_kind == TK_RESULT() || ret_kind == TK_OPTION() || ret_kind == TK_ENUM()
+    if !ret_ty.starts_with("%struct.") && !ret_may_carry_box:
         s = emit_drop_glue_boxed(s, ret_box_ptrs)
     s = emit_drop_glue_tensors(s, ret_tensor_ptrs)
     s = emit_drop_glue_maps(s)
