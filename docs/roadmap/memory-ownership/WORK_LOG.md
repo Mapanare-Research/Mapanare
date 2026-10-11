@@ -20,11 +20,56 @@ However, broad-suite validation hit two blockers:
   regression or an `-O0`-specific miscompilation of the self-hosted semantic
   checker.
 
-A new binary is being built with `MNC_BUILD_OPT=-O0 MNC_MIR_OPT=2` to see if
-MIR optimization (which shrinks the IR from ~4.16 M to ~3.47 M lines) produces
-a faster and more stable compiler. If that still fails golden 103, the next
-step is to bisect whether the regression comes from the `lower.mn` or
-`emit_llvm.mn` change.
+A new binary was built with `MNC_BUILD_OPT=-O0 MNC_MIR_OPT=2` (IR shrinks to
+~3.47 M lines). It compiled golden 100 correctly but still failed golden 103
+with a corrupted semantic error (`initial value is variable`). A baseline
+build from `bac29498` (without the `lower.mn`/`emit_llvm.mn` changes)
+reproduces the same golden 103 failure, confirming it is a pre-existing `-O0`
+miscompilation of the self-hosted semantic checker, not a regression from the
+Result fixes.
+
+Commit `8ee97c00` records the Result/struct fixes. The remaining task-5 work is
+blocked on stabilizing the `-O0` native compiler enough for the full broad
+suite and strict fixed-point gate.
+
+## Resume point — 2026-10-10 (Result<struct> fixes committed; remaining -O0 gate blockers documented)
+
+Commit `8ee97c00` fixes two native-compiler bugs that blocked task 5:
+
+- `mapanare/self/lower.mn`: `Ok`/`Err` wrappers no longer destructure
+  `st.current_fn`; they read the cached `st.current_fn_ret` directly. This
+  avoids the lifetime-ordering double-free that crashed
+  `tests/golden/100_result_complex_destructure.mn` during lowering.
+- `mapanare/self/emit_llvm.mn`: `emit_drop_glue` now skips boxed drops for
+  `Result`/`Option`/`enum` returns, matching the Python backend's conservative
+  escape rule. Without the guard, a `Result` containing a boxed enum payload was
+  freed by the callee while still referenced from the return value (UAF), and
+  branches that did not allocate a box read a null `box_track` slot (SEGV).
+
+Validation on the rebuilt `MNC_BUILD_OPT=-O0 MNC_MIR_OPT=2` `mnc-stage1`
+(101,042,952 bytes, non-ASan):
+
+- `tests/golden/100_result_complex_destructure.mn`: compiles and runs correctly
+  (`k=3`, `k=5`).
+- Targeted ownership subset (266 tests): **passed** on both compilers.
+
+Remaining blockers for task 5:
+
+- `tests/golden/103_variant_name_collision.mn` fails under the native compiler
+  at `-O0` with a corrupted semantic error (`initial value is NetworkErr` or
+  `initial value is variable`). A baseline build from `bac29498` reproduces the
+  same failure, so this is a pre-existing `-O0` miscompilation of the
+  self-hosted semantic checker.
+- The full broad suite (`tests/llvm tests/mir tests/mir_opt tests/integration
+  tests/native tests/runtime`) times out at 600 s with the `-O0` binary; the
+  `-O1` object-code compile of the 3.5 M-line self-hosted IR was abandoned
+  after 30+ minutes without object output.
+
+Because `-O0` is the only viable build option but is not stable enough for the
+strict gate, task 5 cannot be declared fully complete in this session. The
+Result/struct fixes are verified; the remaining work is to stabilize the
+`-O0` native compiler (or make `-O1`/`-O2` builds tractable) and re-run the
+broad suite and fixed-point gate.
 
 ## Resume point — 2026-10-10 (Result<struct> branch fixes in progress)
 
