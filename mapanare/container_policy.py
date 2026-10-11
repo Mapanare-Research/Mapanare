@@ -20,7 +20,7 @@ def list_copies_inputs(elem: TypeKind) -> bool:
     String elements get independent copies; List elements retain/release the
     inner COW buffer, which carries its own element policy.
     """
-    return elem in (TypeKind.STRING, TypeKind.LIST)
+    return elem in (TypeKind.STRING, TypeKind.LIST, TypeKind.STRUCT)
 
 
 def list_owned_constructor(elem: TypeKind) -> str | None:

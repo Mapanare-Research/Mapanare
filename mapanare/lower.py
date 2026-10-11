@@ -1978,7 +1978,8 @@ class MIRLowerer:
             opt_ty = MIRType(TypeInfo(kind=TypeKind.OPTION, args=[inner_ti]))
             dest = self._make_value(ty=opt_ty)
             self._emit(WrapSome(dest=dest, val=val))
-            self._emit(Move(value=val))
+            if val.ty.kind not in (TypeKind.STRING, TypeKind.STRUCT):
+                self._emit(Move(value=val))
             return dest
 
         if isinstance(expr, OkExpr):
@@ -2430,7 +2431,8 @@ class MIRLowerer:
                 opt_ty = MIRType(TypeInfo(kind=TypeKind.OPTION, args=[inner_ti]))
                 dest = self._make_value(ty=opt_ty)
                 self._emit(WrapSome(dest=dest, val=args[0]))
-                self._emit(Move(value=args[0]))
+                if args[0].ty.kind not in (TypeKind.STRING, TypeKind.STRUCT):
+                    self._emit(Move(value=args[0]))
                 return dest
             if fn_name == "Ok" and len(args) == 1:
                 ok_ti = (
@@ -2552,7 +2554,8 @@ class MIRLowerer:
                         EnumInit(dest=dest, enum_type=enum_ty, variant=fn_name, payload=args)
                     )
                     for _a in args:
-                        self._emit(Move(value=_a))
+                        if _a.ty.kind not in (TypeKind.STRUCT, TypeKind.STRING):
+                            self._emit(Move(value=_a))
                     return dest
             # Check imported enums
             for enum_name, variants in self._imported_enum_defs.items():
@@ -2564,7 +2567,8 @@ class MIRLowerer:
                             EnumInit(dest=dest, enum_type=enum_ty, variant=fn_name, payload=args)
                         )
                         for _a in args:
-                            self._emit(Move(value=_a))
+                            if _a.ty.kind not in (TypeKind.STRUCT, TypeKind.STRING):
+                                self._emit(Move(value=_a))
                         self._patch_list_elem_types_for_enum(enum_name, fn_name, args)
                         return dest
 
@@ -2575,10 +2579,9 @@ class MIRLowerer:
                 fields = list(zip(field_names, args))
                 dest = self._make_value(ty=struct_ty)
                 self._emit(StructInit(dest=dest, struct_type=struct_ty, fields=fields))
-                for _a in args:
-                    self._emit(Move(value=_a))
                 self._patch_list_elem_types_for_struct(fn_name, field_names, args)
                 self._patch_arg_types_from_params(fn_name, args)
+                self._emit_struct_field_moves(args)
                 return dest
 
             # Check if this is a closure call (lambda with captures)
@@ -2621,7 +2624,8 @@ class MIRLowerer:
                 dest = self._make_value(ty=enum_ty)
                 self._emit(EnumInit(dest=dest, enum_type=enum_ty, variant=member, payload=args))
                 for _a in args:
-                    self._emit(Move(value=_a))
+                    if _a.ty.kind not in (TypeKind.STRUCT, TypeKind.STRING):
+                        self._emit(Move(value=_a))
                 return dest
             # Look up return type: try NS_Member first, then bare Member
             ns_ret = self._fn_return_types.get(
@@ -3387,9 +3391,7 @@ class MIRLowerer:
                 fields=[("message", err_msg), ("line", err_line), ("col", err_col)],
             )
         )
-        self._emit(Move(value=err_msg))
-        self._emit(Move(value=err_line))
-        self._emit(Move(value=err_col))
+        self._emit_struct_field_moves([err_msg, err_line, err_col])
         err_result = self._make_value(ty=result_ty)
         self._emit(WrapErr(dest=err_result, val=err_struct))
         self._emit(Move(value=err_struct))
@@ -3450,8 +3452,7 @@ class MIRLowerer:
         # Construct the struct
         struct_val = self._make_value(ty=struct_ty)
         self._emit(StructInit(dest=struct_val, struct_type=struct_ty, fields=field_values))
-        for _fn_, _fv_ in field_values:
-            self._emit(Move(value=_fv_))
+        self._emit_struct_field_moves([value for _, value in field_values])
         return struct_val
 
     def _lower_from_json(self, expr: CallExpr, str_val: Value) -> Value:
@@ -5113,6 +5114,18 @@ class MIRLowerer:
                 self._emit(Move(value=_v))
         return dest
 
+    def _emit_struct_field_moves(self, values: list[Value]) -> None:
+        """Move only fields whose StructInit representation transfers ownership."""
+        for value in values:
+            kind = value.ty.kind
+            if kind in (TypeKind.STRING, TypeKind.MAP, TypeKind.STRUCT):
+                continue
+            if kind == TypeKind.LIST:
+                args = value.ty.type_info.args
+                if args and list_copies_inputs(args[0].kind):
+                    continue
+            self._emit(Move(value=value))
+
     def _lower_construct(self, expr: ConstructExpr) -> Value:
         """Lower struct construction: `Point { x: 1.0, y: 2.0 }`."""
         fields = [(f.name, self._lower_expr(f.value)) for f in expr.fields]
@@ -5127,10 +5140,8 @@ class MIRLowerer:
         struct_ty = MIRType(TypeInfo(kind=TypeKind.STRUCT, name=struct_name))
         dest = self._make_value(ty=struct_ty)
         self._emit(StructInit(dest=dest, struct_type=struct_ty, fields=fields))
-        # v5.4.4 — StructInit takes ownership of each field value.
-        for _v in field_vals:
-            self._emit(Move(value=_v))
         self._patch_arg_types_from_params(struct_name, field_vals)
+        self._emit_struct_field_moves(field_vals)
         return dest
 
     def _lower_struct_update(self, expr: StructUpdate) -> Value:

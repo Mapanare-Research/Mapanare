@@ -244,9 +244,16 @@ MN_EXPORT MnList __mn_list_new(int64_t elem_size);
  *  must outlive it. The descriptor itself is copied into the backing buffer.
  *  Callbacks/element storage must not require alignment beyond max_align_t.
  *  Cyclic owning values are unsupported. */
+typedef struct MnOwnedField {
+    int64_t offset;
+    int64_t kind;  /* 1: String, 2: List, 3: Map */
+} MnOwnedField;
+
 typedef struct MnElementOps {
     void (*copy)(void *dst, const void *src);
     void (*drop)(void *value);
+    const MnOwnedField *fields;
+    int64_t field_count;
 } MnElementOps;
 
 /** Create an owned list (including an empty backing buffer to retain its policy).
@@ -259,6 +266,12 @@ typedef struct MnElementOps {
  *  lists; mixing owned/raw lists aborts. Existing raw-byte lists are unchanged.
  *  Treat managed and backing headers as opaque; MnList's public layout is stable. */
 MN_EXPORT MnList __mn_list_new_owned(int64_t elem_size, const MnElementOps *ops);
+/** Create a list whose struct elements own the specified resource fields.
+ *  The descriptor is copied, including across COW detach, so stack-based
+ *  descriptors are valid. Offsets are byte offsets into one element. */
+MN_EXPORT MnList __mn_list_struct_new_owned(int64_t elem_size,
+                                           const MnOwnedField *fields,
+                                           int64_t field_count);
 
 /** An owned String list. Insertion copies the String; callers keep their input.
  *  Returned/popped owned Strings must be freed by the caller. Getter results

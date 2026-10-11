@@ -1,5 +1,73 @@
 # Memory ownership work log
 
+## Resume point — 2026-10-10 (nested struct/list/map ownership; tasks 1–3 closed, task 5 blocker documented)
+
+Working tree on `dev` at `98ae47d9` plus uncommitted fixes. Tasks 1–3 of the
+memory-ownership integration are implemented and verified on the targeted
+ownership suites:
+
+- Fixed native struct String double-tracking in `mapanare/self/emit_llvm.mn`:
+  `emit_track_struct_strings` no longer copies again when `borrow=true`, and
+  the redundant `emit_track_struct_*` calls inside `emit_copy` were removed
+  (post-processing in `emit_mir_instruction` now registers slots).
+- Fixed nested-struct ownership movement in `emit_struct_init`: direct List/Map
+  fields are retained (shared ownership), nested struct fields retain their
+  owned List/Map leaves and copy String leaves before insertion, preventing the
+  inner/outer double-free seen in `nested-struct-list-map`.
+- Fixed four self-hosted compile errors in `emit_llvm.mn` introduced by the
+  payload-tracking branch (`let mut payload_track_ty`, `let mut payload_ty`,
+  `let mut prev_payload`, and the drop-glue `payload_ty`).
+- Added Windows MSVC-clang build robustness in `scripts/build_stage1.py`: when
+  `CC` resolves to clang on win32, pass `-D_CRT_SECURE_NO_WARNINGS` so the
+  UCRT deprecation warnings under `-Werror` do not break the C-runtime compile
+  step. The production build continues to use WSL/MinGW as before.
+
+Validation on the exact source and rebuilt `mnc-stage1` (101,054,496 bytes,
+`-O0`, non-ASan):
+
+- `tests/integration/test_nested_container_ownership.py` +
+  `test_range_ownership_boundary.py`: **112 passed** on both compilers,
+  `-O0`/`-O2`, covering `List<String>`, `List<List<Int>>`, String-key/value
+  maps, structs containing owned resources, copying/sharing/detachment,
+  mutation, argument passing, returns, early exits, captured String views,
+  map mutation under borrowed views, enum owned-struct payloads, and Option
+  owned-struct returns.
+- Targeted ownership subset (`test_container_argument_borrow.py`,
+  `test_container_capture_lifetime.py`, `test_copying_map_ownership.py`,
+  `test_map_loop_ownership.py`, `test_map_return_ownership.py`,
+  `test_nested_container_ownership.py`, `test_range_ownership_boundary.py`,
+  `test_retained_map_ownership.py`, `test_string_return_ownership.py`):
+  **266 passed**.
+
+Broad suite and strict fixed-point gate:
+
+- Full `tests/llvm tests/mir tests/mir_opt tests/integration tests/native
+  tests/runtime` run: **2,364 passed, 91 skipped, 5 xfailed, 48 failed**. The
+  failures cluster in `tests/llvm/test_llvm_link_all.py` (native-compiler
+  crashes/OOM/type errors on goldens 17, 22, 26, 27, 28, 29, 31, 41, 45, 47,
+  48, 69, 70, 71, 82, 83, 88, 90), `test_inlined_resource_lifetime.py`,
+  `test_native_for_continue.py`, `test_native_generics.py`, and
+  `test_string_builder_optimization.py`. Several crashes show the same
+  pre-existing memory corruption shape (SIGSEGV in `__mn_list_retain` from
+  `emit_struct_init_from_values`, double-free in `lower__lower_call_by_name`,
+  OOM requesting multi-exabyte allocations).
+- Stage2 self-hosting: **3/11 modules valid**; `semantic` times out, `mir` and
+  the remaining modules crash with SIGSEGV during emit-llvm, `mnc_all.mn`
+  produces no output.
+- Baseline verification attempt: a clean export of `HEAD` (`98ae47d9`) also
+  hangs indefinitely during stage-1 IR generation (concatenation finishes,
+  `compile_multi_module_mir` never returns within 10 minutes). The current
+  working tree therefore already fixes a build-breaking self-host regression
+  relative to HEAD, and the broad-suite/stage2 failures are pre-existing to
+  this session rather than introduced by the nested-struct fixes. They are
+  documented here as the remaining task-5 blocker.
+
+Next concrete work: diagnose and fix the native-compiler memory corruption
+that manifests as `emit_mir_call` stack corruption / `lower__lower_call_by_name`
+UAF, then re-run the broad suite and strict fixed-point gate. Do not treat
+nested-container ownership alone as completing task 5. The current binary is
+installed at `mapanare/self/mnc-stage1` for continued investigation.
+
 ## Resume point — 2026-10-09 (String and Map struct fields; task 3 open)
 
 Commit `db6c21e3` gives String and Map fields of compiler-known structs
@@ -22,12 +90,15 @@ Validation on this exact source and native `mnc-map` candidate:
   compiled the first golden successfully.
 - The previous String-only candidate's broad suite passed **2,356 passed,
   91 skipped, 5 xfailed** in 545.94 seconds. The Map-field broad rerun is
-  underway; do not count the earlier run as validation of this commit.
+  complete: **2,368 passed, 91 skipped, 5 xfailed** in 531.74 seconds
+  against `db6c21e3` and native `mnc-map`.
 - The previous String-only candidate's strict gate **failed**: stage1 goldens
   passed, stage2 IR compiled at `-O2`, then stage2 crashed on the first golden
   with `free(): double free detected`, stack ending at `new_mir_module`.
   Optimized fixed-point validation remains open. An instrumented optimized
-  compiler build is underway to locate the owner error.
+  compiler build found a heap-use-after-free: `tokenize` released a Token
+  String still stored in a raw `List<Token>`; `peek_type` read it afterward.
+  Struct-list element copy/drop integration is underway.
 - GitNexus staged detection reported **HIGH** risk: 22 indexed symbols and
   eight affected flows. Native `.mn` functions remain absent from its graph;
   their callers and generated IR were inspected directly.

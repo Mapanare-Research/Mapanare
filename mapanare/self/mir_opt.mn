@@ -158,6 +158,50 @@ fn const_prop_function(f: MIRFunction) -> MIRFunction:
 // Walk from entry block, mark reachable blocks, delete unreachable
 // ---------------------------------------------------------------------------
 
+// Extract the block labels from a pre-formatted LLVM switch body string.
+// Format per case line: "    i64 N, label %LABEL".
+fn switch_case_labels(cases_text: String) -> List<String>:
+    let mut labels: List<String> = []
+    let mut remaining: String = cases_text
+    let marker: String = "label %"
+    let marker_len: Int = len(marker)
+    for _ in 0..2000:
+        let idx: Int = remaining.find(marker)
+        if idx < 0: return labels
+        let label_start: Int = idx + marker_len
+        let rest: String = remaining.substr(label_start, len(remaining) - label_start)
+        let nl: Int = rest.find("\n")
+        let label_len: Int = if nl >= 0 { nl } else { len(rest) }
+        let label: String = rest.substr(0, label_len)
+        labels.push(label)
+        let advance: Int = label_start + label_len + 1
+        if advance >= len(remaining): return labels
+        remaining = remaining.substr(advance, len(remaining) - advance)
+    return labels
+
+// Prefix every block label in a pre-formatted LLVM switch body string.
+fn prefix_switch_case_labels(cases_text: String, prefix: String) -> String:
+    let mut result: String = ""
+    let mut remaining: String = cases_text
+    let marker: String = "label %"
+    let marker_len: Int = len(marker)
+    for _ in 0..2000:
+        let idx: Int = remaining.find(marker)
+        if idx < 0:
+            result = result + remaining
+            return result
+        result = result + remaining.substr(0, idx + marker_len)
+        let label_start: Int = idx + marker_len
+        let rest: String = remaining.substr(label_start, len(remaining) - label_start)
+        let nl: Int = rest.find("\n")
+        let label_len: Int = if nl >= 0 { nl } else { len(rest) }
+        let label: String = rest.substr(0, label_len)
+        result = result + prefix + label
+        let advance: Int = label_start + label_len
+        if advance >= len(remaining): return result
+        remaining = remaining.substr(advance, len(remaining) - advance)
+    return result
+
 fn collect_targets(inst: Instruction) -> List<String>:
     let ik: String = instr_kind(inst)
     let mut targets: List<String> = []
@@ -168,11 +212,11 @@ fn collect_targets(inst: Instruction) -> List<String>:
         targets.push(instr_branch_false(inst))
     if ik == "switch":
         // Switch: collect case targets + default
-        let cases: List<SwitchCase> = instr_switch_cases(inst)
+        let labels: List<String> = switch_case_labels(instr_switch_cases(inst))
         let mut ci: Int = 0
         for _ in 0..200:
-            if ci >= len(cases): break
-            targets.push(cases[ci].block_label)
+            if ci >= len(labels): break
+            targets.push(labels[ci])
             ci = ci + 1
         targets.push(instr_switch_default(inst))
     targets
@@ -1094,14 +1138,8 @@ fn clone_instr_for_inline(inst: Instruction, prefix: String, renames: List<Const
     // Switch — rename tag + case/default labels
     if ik == "switch":
         let new_tag: Value = rename_value(instr_switch_tag(inst), prefix, renames)
-        let cases: List<SwitchCase> = instr_switch_cases(inst)
-        let mut new_cases: List<SwitchCase> = []
-        let mut sci: Int = 0
-        for _ in 0..100:
-            if sci >= len(cases): break
-            new_cases.push(new SwitchCase { tag_value: cases[sci].tag_value, block_label: prefix + cases[sci].block_label })
-            sci = sci + 1
-        result.push(Instruction::Switch(new_tag, new_cases, prefix + instr_switch_default(inst)))
+        let new_cases_text: String = prefix_switch_case_labels(instr_switch_cases(inst), prefix)
+        result.push(Instruction::Switch(new_tag, new_cases_text, prefix + instr_switch_default(inst)))
         return result
 
     // v5.5.2 Sh.4 Phase 3 — AwaitSuspend/BlockOn rename in inlined body.

@@ -5,6 +5,7 @@ proven factory qualify. Borrowed, mixed, recursive, indirect and externally
 produced results stay unproven.
 """
 
+from mapanare.borrow import function_borrows_arguments
 from mapanare.mir import (
     BinOp,
     Branch,
@@ -13,13 +14,16 @@ from mapanare.mir import (
     Copy,
     EnumTag,
     IndexGet,
+    IndexSet,
     Jump,
     ListInit,
     ListPush,
+    MapInit,
     MIRFunction,
     Move,
     Phi,
     Return,
+    StructInit,
     Switch,
     UnaryOp,
     Value,
@@ -30,6 +34,7 @@ from mapanare.types import TypeKind
 def owned_list_factories(functions: list[MIRFunction]) -> set[str]:
     """Find factories whose every returned list has a fresh allocation origin."""
     proven: set[str] = set()
+    borrowers = {fn.name for fn in functions if function_borrows_arguments(fn)}
     changed = True
     while changed:
         changed = False
@@ -51,12 +56,15 @@ def owned_list_factories(functions: list[MIRFunction]) -> set[str]:
                             Copy,
                             EnumTag,
                             IndexGet,
+                            IndexSet,
                             Jump,
                             ListInit,
                             ListPush,
+                            MapInit,
                             Move,
                             Phi,
                             Return,
+                            StructInit,
                             Switch,
                             UnaryOp,
                         ),
@@ -74,7 +82,10 @@ def owned_list_factories(functions: list[MIRFunction]) -> set[str]:
                     if isinstance(inst, Call) and any(
                         a.ty.kind == TypeKind.LIST for a in inst.args
                     ):
-                        if inst.fn_name not in ("len", "__mn_list_push"):
+                        if (
+                            inst.fn_name not in ("len", "__mn_list_push")
+                            and inst.fn_name not in borrowers
+                        ):
                             unsafe = True
 
             parameters = {param.name for param in fn.params}

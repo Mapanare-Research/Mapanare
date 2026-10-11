@@ -117,7 +117,7 @@ def build() -> pathlib.Path:
     if not clang_bin:
         print("error: clang not found. Install LLVM/clang to compile IR to object code.")
         sys.exit(1)
-    opt_flag = "-O2"
+    opt_flag = os.environ.get("MNC_BUILD_OPT", "-O2")
     clang_extra: list[str] = []
     if sys.platform == "win32":
         # Disable stack probing on Windows. Clang normally emits ``__chkstk``
@@ -174,12 +174,20 @@ def build() -> pathlib.Path:
     # ``x86_64-pc-windows-msvc`` (Windows PE/COFF code is position-
     # independent by default). Omit it on win32 builds.
     pic_flag = [] if sys.platform == "win32" else ["-fPIC"]
+    # When clang targets MSVC's UCRT, standard C functions such as
+    # ``fopen`` and ``strncpy`` are marked deprecated.  ``-Werror``
+    # turns those deprecation warnings into hard errors, so silence
+    # them explicitly for the C runtime build.
+    crt_secure_flag = (
+        ["-D_CRT_SECURE_NO_WARNINGS"] if sys.platform == "win32" and "clang" in CC.lower() else []
+    )
     c_base_flags = [
         CC,
         "-c",
         "-O2",
         "-g",
         *pic_flag,
+        *crt_secure_flag,
         "-Wall",
         "-Wextra",
         "-Werror",
@@ -201,7 +209,7 @@ def build() -> pathlib.Path:
     main_c = SELF_DIR / "mnc_main.c"
     main_o = SELF_DIR / "mnc_main.o"
     subprocess.run(
-        [CC, "-c", "-O2", "-g"] + asan_flags + [str(main_c), "-o", str(main_o)],
+        [CC, "-c", "-O2", "-g"] + crt_secure_flag + asan_flags + [str(main_c), "-o", str(main_o)],
         check=True,
     )
     print(f"  Wrapper: {main_o}")

@@ -320,6 +320,213 @@ fn main():
 """,
         "14890\n",
     ),
+    "struct-mixed-resources": (
+        """
+struct Bundle:
+    text: String
+    items: List<String>
+    values: Map<String, String>
+fn make_bundle(n: Int) -> Bundle:
+    let text = "v" + str(n)
+    let mut items: List<String> = []
+    items.push(text)
+    let mut values: Map<String, String> = #{}
+    values["key"] = text
+    return new Bundle { text: text, items: items, values: values }
+fn main():
+    let mut total = 0
+    for i in 0..1000:
+        let bundle: Bundle = make_bundle(i)
+        total = total + len(bundle.text)
+        total = total + len(bundle.items[0])
+        total = total + len(bundle.values["key"])
+    print(total)
+""",
+        "11670\n",
+    ),
+    "nested-struct-string": (
+        """
+struct Inner:
+    text: String
+struct Outer:
+    inner: Inner
+fn make_outer(n: Int) -> Outer:
+    let text = "v" + str(n)
+    let inner = new Inner { text: text }
+    return new Outer { inner: inner }
+fn main():
+    let mut total = 0
+    for i in 0..1000:
+        let outer: Outer = make_outer(i)
+        total = total + len(outer.inner.text)
+    print(total)
+""",
+        "3890\n",
+    ),
+    "nested-struct-list-map": (
+        """
+struct Inner:
+    items: List<String>
+    values: Map<String, String>
+struct Outer:
+    inner: Inner
+fn make_outer(n: Int) -> Outer:
+    let text = "v" + str(n)
+    let mut items: List<String> = []
+    items.push(text)
+    let mut values: Map<String, String> = #{}
+    values["key"] = text
+    let inner = new Inner { items: items, values: values }
+    return new Outer { inner: inner }
+fn main():
+    let mut total = 0
+    for i in 0..1000:
+        let outer: Outer = make_outer(i)
+        total = total + len(outer.inner.items[0])
+        total = total + len(outer.inner.values["key"])
+    print(total)
+""",
+        "7780\n",
+    ),
+    "list-of-string-structs": (
+        """
+struct Entry:
+    text: String
+fn make_entries(n: Int) -> List<Entry>:
+    let mut entries: List<Entry> = []
+    let text = "v" + str(n)
+    entries.push(new Entry { text: text })
+    return entries
+fn main():
+    let mut total = 0
+    for i in 0..1000:
+        let entries: List<Entry> = make_entries(i)
+        total = total + len(entries[0].text)
+    print(total)
+""",
+        "3890\n",
+    ),
+    "list-of-list-map-structs": (
+        """
+struct Entry:
+    items: List<String>
+    values: Map<String, String>
+fn make_entries(n: Int) -> List<Entry>:
+    let text = "v" + str(n)
+    let mut items: List<String> = []
+    items.push(text)
+    let mut values: Map<String, String> = #{}
+    values["key"] = text
+    let mut entries: List<Entry> = []
+    entries.push(new Entry { items: items, values: values })
+    return entries
+fn main():
+    let mut total = 0
+    for i in 0..1000:
+        let entries: List<Entry> = make_entries(i)
+        total = total + len(entries[0].items[0])
+        total = total + len(entries[0].values["key"])
+    print(total)
+""",
+        "7780\n",
+    ),
+    "captured-string-view": (
+        """
+fn capture(values: List<String>, text: String) -> Int:
+    values[0] = text
+    return len(values)
+fn make_values(n: Int) -> List<String>:
+    let values: List<String> = ["old"]
+    let text = "captured-" + str(n)
+    capture(values, text)
+    return values
+fn main():
+    let mut total = 0
+    for i in 0..1000:
+        let values: List<String> = make_values(i)
+        total = total + len(values[0])
+    print(total)
+""",
+        "11890\n",
+    ),
+    "view-across-map-mutation": (
+        """
+fn score(n: Int) -> Int:
+    let key = "key-" + str(n)
+    let mut values: Map<String, String> = #{key: "old-" + str(n)}
+    let saved = values[key]
+    values[key] = "new-" + str(n)
+    values.remove(key)
+    return len(saved)
+fn main():
+    let mut total: Int = 0
+    for i in 0..1000:
+        total = total + score(42)
+    print(total)
+""",
+        "6000\n",
+    ),
+    "enum-owned-struct-payload": (
+        """
+struct Box:
+    text: String
+    items: List<String>
+enum Wrapped:
+    Have(Box)
+    Empty
+fn score(n: Int) -> Int:
+    let box = new Box { text: "x-" + str(n), items: ["y-" + str(n)] }
+    let wrapped: Wrapped = Have(box)
+    match wrapped:
+        Have(value) => return len(value.text) + len(value.items[0])
+        _ => return len(box.text) + len(box.items[0])
+fn main():
+    let mut total: Int = 0
+    for i in 0..1000:
+        total = total + score(42)
+    print(total)
+""",
+        "8000\n",
+    ),
+    "option-string-return": (
+        """
+fn choose(n: Int) -> Option<String>:
+    let value: String = "v" + str(n)
+    return Some(value)
+fn score(n: Int) -> Int:
+    let selected: Option<String> = choose(n)
+    match selected:
+        Some(value) => return len(value)
+        _ => return 0
+fn main():
+    let mut total: Int = 0
+    for i in 0..1000:
+        total = total + score(i)
+    print(total)
+""",
+        "3890\n",
+    ),
+    "option-struct-return": (
+        """
+struct Box:
+    text: String
+    items: List<String>
+fn choose(n: Int) -> Option<Box>:
+    let box: Box = new Box { text: "v" + str(n), items: ["z"] }
+    return Some(box)
+fn score(n: Int) -> Int:
+    let selected: Option<Box> = choose(n)
+    match selected:
+        Some(value) => return len(value.text) + len(value.items[0])
+        _ => return 0
+fn main():
+    let mut total: Int = 0
+    for i in 0..1000:
+        total = total + score(i)
+    print(total)
+""",
+        "4890\n",
+    ),
 }
 
 

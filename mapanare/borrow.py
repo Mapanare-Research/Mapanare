@@ -16,6 +16,7 @@ from mapanare.mir import (
     Const,
     Copy,
     IndexGet,
+    IndexSet,
     Instruction,
     Jump,
     MIRFunction,
@@ -56,6 +57,14 @@ def _instruction_borrows(inst: Instruction) -> bool:
             and _read_type(inst.obj.ty)
             and inst.index.ty.kind == TypeKind.INT
             and _read_type(inst.dest.ty)
+        )
+    if isinstance(inst, IndexSet):
+        return (
+            inst.obj.ty.kind == TypeKind.LIST
+            and len(inst.obj.ty.type_info.args) == 1
+            and inst.obj.ty.type_info.args[0].kind == TypeKind.STRING
+            and inst.index.ty.kind == TypeKind.INT
+            and inst.val.ty.kind == TypeKind.STRING
         )
     if isinstance(inst, BinOp):
         return all(_scalar(v.ty) for v in (inst.dest, inst.lhs, inst.rhs))

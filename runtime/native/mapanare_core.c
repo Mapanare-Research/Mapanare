@@ -1108,10 +1108,68 @@ static MnOwnedListHeader *mn_owned_header(const MnList *list) {
     return ((MnOwnedListHeader *)list->data) - 1;
 }
 
+static void mn_owned_element_copy(const MnElementOps *ops, void *dest,
+                                  const void *source, int64_t elem_size) {
+    if (!ops->fields) {
+        ops->copy(dest, source);
+        return;
+    }
+    memcpy(dest, source, (size_t)elem_size);
+    for (int64_t i = 0; i < ops->field_count; ++i) {
+        const MnOwnedField field = ops->fields[i];
+        char *dst = (char *)dest + field.offset;
+        if (field.kind == 1) {
+            MnString value;
+            memcpy(&value, dst, sizeof(value));
+            value = __mn_str_copy(value);
+            memcpy(dst, &value, sizeof(value));
+        } else if (field.kind == 2) {
+            MnList value;
+            memcpy(&value, dst, sizeof(value));
+            value = __mn_list_clone(&value);
+            memcpy(dst, &value, sizeof(value));
+        } else if (field.kind == 3) {
+            MnMap *value;
+            memcpy(&value, dst, sizeof(value));
+            __mn_map_retain(value);
+        }
+    }
+}
+
+static void mn_owned_element_drop(const MnElementOps *ops, void *value) {
+    if (!ops->fields) {
+        ops->drop(value);
+        return;
+    }
+    for (int64_t i = 0; i < ops->field_count; ++i) {
+        const MnOwnedField field = ops->fields[i];
+        char *at = (char *)value + field.offset;
+        if (field.kind == 1) {
+            MnString str;
+            memcpy(&str, at, sizeof(str));
+            mn_str_free_value(str);
+        } else if (field.kind == 2) {
+            MnList list;
+            memcpy(&list, at, sizeof(list));
+            __mn_list_free(&list);
+        } else if (field.kind == 3) {
+            MnMap *map;
+            memcpy(&map, at, sizeof(map));
+            __mn_map_free_deep(map);
+        }
+    }
+}
+
 static char *mn_owned_alloc(int64_t cap, int64_t elem_size, MnElementOps ops) {
     int64_t bytes = mn_checked_add(sizeof(MnOwnedListHeader), mn_checked_mul(cap, elem_size));
     MnOwnedListHeader *header = __mn_alloc(bytes);
     header->ops = ops;
+    if (ops.fields) {
+        int64_t field_bytes = mn_checked_mul(ops.field_count, (int64_t)sizeof(MnOwnedField));
+        MnOwnedField *copied = __mn_alloc(field_bytes);
+        memcpy(copied, ops.fields, (size_t)field_bytes);
+        header->ops.fields = copied;
+    }
     header->magic = MN_COW_MAGIC;
     header->refs = 1;
 #ifdef MN_PROFILE_MEM
@@ -1125,7 +1183,8 @@ static void mn_owned_release(MnList *list) {
     MnOwnedListHeader *header = mn_owned_header(list);
     if (__atomic_fetch_sub(&header->refs, 1, __ATOMIC_ACQ_REL) == 1) {
         for (int64_t i = 0; i < list->len; ++i)
-            header->ops.drop(list->data + i * list->elem_size);
+            mn_owned_element_drop(&header->ops, list->data + i * list->elem_size);
+        if (header->ops.fields) __mn_free((void *)header->ops.fields);
         __mn_free(header);
     }
 }
@@ -1136,7 +1195,8 @@ static void mn_owned_detach(MnList *list) {
     MnList copy = *list;
     copy.data = mn_owned_alloc(list->cap, list->elem_size, header->ops);
     for (int64_t i = 0; i < list->len; ++i)
-        header->ops.copy(copy.data + i * list->elem_size, list->data + i * list->elem_size);
+        mn_owned_element_copy(&header->ops, copy.data + i * list->elem_size,
+                              list->data + i * list->elem_size, list->elem_size);
     /* Keep the original reference alive until every source element is copied. */
     mn_owned_release(list);
     *list = copy;
@@ -1147,8 +1207,9 @@ static void mn_owned_write(MnList *list, int64_t index, const void *value, int a
     /* The input may point inside this buffer. Copy before detach, grow, or drop. */
     _Alignas(max_align_t) char local[256];
     void *copy = list->elem_size <= (int64_t)sizeof(local) ? local : __mn_alloc(list->elem_size);
-    ops.copy(copy, value);
+    mn_owned_element_copy(&ops, copy, value, list->elem_size);
     mn_owned_detach(list);
+    ops = mn_owned_header(list)->ops;
     if (append && list->len == list->cap) {
         int64_t cap = mn_checked_mul(list->cap, 2);
         int64_t bytes = mn_checked_add(sizeof(MnOwnedListHeader), mn_checked_mul(cap, list->elem_size));
@@ -1157,20 +1218,32 @@ static void mn_owned_write(MnList *list, int64_t index, const void *value, int a
         list->cap = cap;
     }
     char *dest = list->data + index * list->elem_size;
-    if (!append) ops.drop(dest);
+    if (!append) mn_owned_element_drop(&ops, dest);
     memcpy(dest, copy, (size_t)list->elem_size); /* transfer the temporary */
     if (copy != local) __mn_free(copy);
     if (append) ++list->len;
 }
 
 MN_EXPORT MnList __mn_list_new_owned(int64_t elem_size, const MnElementOps *ops) {
-    if (elem_size <= 0 || !ops || !ops->copy || !ops->drop) {
+    if (elem_size <= 0 || !ops ||
+        ((!ops->copy || !ops->drop) && (!ops->fields || ops->field_count <= 0))) {
         fprintf(stderr, "mapanare: owned list requires a size and copy/drop operations\n");
         abort();
     }
     MnList list = {mn_owned_alloc(MN_LIST_INITIAL_CAP, elem_size, *ops),
                    0, MN_LIST_INITIAL_CAP, elem_size, MN_LIST_OWNED};
     return list;
+}
+
+MN_EXPORT MnList __mn_list_struct_new_owned(int64_t elem_size,
+                                           const MnOwnedField *fields,
+                                           int64_t field_count) {
+    if (!fields || field_count <= 0) {
+        fprintf(stderr, "mapanare: owned struct list requires fields\n");
+        abort();
+    }
+    const MnElementOps ops = {NULL, NULL, fields, field_count};
+    return __mn_list_new_owned(elem_size, &ops);
 }
 
 static void mn_owned_string_copy(void *dest, const void *source) {
@@ -1187,7 +1260,12 @@ static void mn_owned_string_drop(void *value) {
 }
 
 MN_EXPORT MnList __mn_list_str_new_owned(void) {
-    const MnElementOps ops = {mn_owned_string_copy, mn_owned_string_drop};
+    const MnElementOps ops = {
+        .copy = mn_owned_string_copy,
+        .drop = mn_owned_string_drop,
+        .fields = NULL,
+        .field_count = 0,
+    };
     return __mn_list_new_owned(sizeof(MnString), &ops);
 }
 
@@ -1208,7 +1286,12 @@ static void mn_owned_list_drop(void *value) {
 }
 
 MN_EXPORT MnList __mn_list_list_new_owned(void) {
-    const MnElementOps ops = {mn_owned_list_copy, mn_owned_list_drop};
+    const MnElementOps ops = {
+        .copy = mn_owned_list_copy,
+        .drop = mn_owned_list_drop,
+        .fields = NULL,
+        .field_count = 0,
+    };
     return __mn_list_new_owned(sizeof(MnList), &ops);
 }
 
@@ -1489,7 +1572,7 @@ MN_EXPORT void __mn_list_clear(MnList *list) {
         mn_owned_detach(list);
         MnElementOps ops = mn_owned_header(list)->ops;
         for (int64_t i = 0; i < list->len; ++i)
-            ops.drop(list->data + i * list->elem_size);
+            mn_owned_element_drop(&ops, list->data + i * list->elem_size);
         list->len = 0;
         return;
     }
@@ -1640,7 +1723,11 @@ MN_EXPORT MnList __mn_list_concat(MnList *a, MnList *b) {
         if (a->managed != MN_LIST_OWNED || b->managed != MN_LIST_OWNED ||
             a->elem_size != b->elem_size ||
             mn_owned_header(a)->ops.copy != mn_owned_header(b)->ops.copy ||
-            mn_owned_header(a)->ops.drop != mn_owned_header(b)->ops.drop) {
+            mn_owned_header(a)->ops.drop != mn_owned_header(b)->ops.drop ||
+            mn_owned_header(a)->ops.field_count != mn_owned_header(b)->ops.field_count ||
+            (mn_owned_header(a)->ops.fields &&
+             memcmp(mn_owned_header(a)->ops.fields, mn_owned_header(b)->ops.fields,
+                    (size_t)mn_owned_header(a)->ops.field_count * sizeof(MnOwnedField)) != 0)) {
             fprintf(stderr, "mapanare: incompatible owned list concat policies\n");
             abort();
         }
@@ -2671,7 +2758,12 @@ MN_EXPORT MnMap *__mn_map_new_owned(int64_t key_size, int64_t val_size,
 }
 
 MN_EXPORT MnMap *__mn_map_str_str_new_owned(void) {
-    MnElementOps strings = {mn_owned_string_copy, mn_owned_string_drop};
+    MnElementOps strings = {
+        .copy = mn_owned_string_copy,
+        .drop = mn_owned_string_drop,
+        .fields = NULL,
+        .field_count = 0,
+    };
     return __mn_map_new_owned(sizeof(MnString), sizeof(MnString), MN_MAP_KEY_STR,
                               &strings, &strings);
 }
@@ -2683,7 +2775,12 @@ MN_EXPORT MnMap *__mn_map_new_copying(int64_t key_size, int64_t val_size,
         fprintf(stderr, "mapanare: invalid copy-in map value policy\n");
         abort();
     }
-    const MnElementOps strings = {mn_owned_string_copy, mn_owned_string_drop};
+    const MnElementOps strings = {
+        .copy = mn_owned_string_copy,
+        .drop = mn_owned_string_drop,
+        .fields = NULL,
+        .field_count = 0,
+    };
     return __mn_map_new_owned(key_size, val_size, key_type,
                               key_type == MN_MAP_KEY_STR ? &strings : NULL,
                               value_type == 1 ? &strings : NULL);

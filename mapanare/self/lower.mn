@@ -441,6 +441,7 @@ fn lower_fn(st: LowerState, fn_def: FnDefData, name_prefix: String) -> LowerStat
 
     // Save state
     let prev_fn: Option<MIRFunction> = st.current_fn
+    let prev_fn_ret: MIRType = st.current_fn_ret
     let prev_block_idx: Int = st.current_block_idx
     let prev_tmp: Int = st.tmp_counter
     let prev_blk_cnt: Int = st.block_counter
@@ -449,6 +450,7 @@ fn lower_fn(st: LowerState, fn_def: FnDefData, name_prefix: String) -> LowerStat
 
     let mut s: LowerState = st
     s.current_fn = Some(mir_fn)
+    s.current_fn_ret = ret_type
     s.tmp_counter = 0
     s.block_counter = 0
     // v5.20.1 Te.5.F — reset synthesized-base counter per fn so
@@ -487,6 +489,7 @@ fn lower_fn(st: LowerState, fn_def: FnDefData, name_prefix: String) -> LowerStat
 
     // Restore state
     s.current_fn = prev_fn
+    s.current_fn_ret = prev_fn_ret
     s.current_block_idx = prev_block_idx
     s.tmp_counter = prev_tmp
     s.block_counter = prev_blk_cnt
@@ -764,6 +767,11 @@ fn lower_let(st_in: LowerState, name: String, mutable: Bool, type_ann: Option<Ty
             if hint_ty.kind == TK_ENUM():
                 if hint_ty.name != "":
                     st_hint.expected_enum_name = hint_ty.name
+            // Empty MapLit with a Map<K, V> annotation: thread the annotation
+            // through lower_map so it emits the right key/value types without
+            // a post-hoc instruction patch (which is unsafe in this ownership model).
+            if expr_kind(value) == "map_lit" && len(expr_map_entries(value)) == 0:
+                st_hint.map_type_hint = type_ann
         _ => {}
     let r: LowerResult = lower_expr(st_hint, value)
     let mut s: LowerState = r.state
@@ -790,14 +798,6 @@ fn lower_let(st_in: LowerState, name: String, mutable: Bool, type_ann: Option<Ty
                 // Patch the value to carry the declared type (same SSA name, correct type)
                 val = new_value(r.value.name, declared)
         _ => {}
-
-    // Empty MapLit with a Map<K, V> annotation: patch the just-emitted
-    // MapInit key/val types so emit_map_init picks the right key tag,
-    // sizes, and copy-in constructor (mirrors Python lower.py::_lower_let).
-    if expr_kind(value) == "map_lit" && len(expr_map_entries(value)) == 0:
-        match type_ann:
-            Some(te_m) => s = patch_last_mapinit_types(s, te_m)
-            _ => {}
 
     // Find or create alloca for this variable (use counter for uniqueness
     // when the same variable name appears in different branches)
@@ -2053,10 +2053,11 @@ fn try_monomorphize_struct(st: LowerState, struct_name: String, args: List<Value
                     pi = pi + 1
             let struct_ty: MIRType = mir_struct(mangled)
             let dr: LowerResult = make_value(s, struct_ty, "t")
-            let s2: LowerState = emit_instr(dr.state, Instruction::StructInit(dr.value, struct_ty, init_pairs))
-            // v5.4.4 — StructInit takes ownership of each field value.
-            let s3: LowerState = emit_move_fields(s2, init_pairs)
-            return new_lower_result(dr.value, s3)
+                        let s2: LowerState = emit_instr(dr.state, Instruction::StructInit(dr.value, struct_ty, init_pairs))
+            // v5.6.13 -- The LLVM backend retains List/Map fields directly
+            // and releases source locals via drop glue, matching the Python
+            // bootstrap lowerer. No explicit Move instructions are emitted.
+            return new_lower_result(dr.value, s2)
         _ => return new_lower_result(void_value(), st)
 
 fn monomorphize_impl_methods(st: LowerState, base_name: String, mangled: String, type_params: List<String>, concrete: List<MIRType>) -> LowerState:
@@ -2462,9 +2463,9 @@ fn lower_call_by_name(st: LowerState, fn_name: String, args: List<Value>) -> Low
                         fi = fi + 1
             let dr_new: LowerResult = make_value(st, struct_ty, "t")
             let s_new: LowerState = emit_instr(dr_new.state, Instruction::StructInit(dr_new.value, struct_ty, field_pairs))
-            // v5.4.4 — StructInit takes ownership of each field value.
-            let s_new2: LowerState = emit_move_fields(s_new, field_pairs)
-            return new_lower_result(dr_new.value, s_new2)
+            // v5.6.13 — emitter retains List/Map fields; source locals are
+            // released by drop glue, so do not clear them here.
+            return new_lower_result(dr_new.value, s_new)
 
     // Check if it's a generic enum variant constructor (monomorphize on demand)
     if is_generic_enum_variant(st, fn_name):
@@ -2509,9 +2510,9 @@ fn lower_call_by_name(st: LowerState, fn_name: String, args: List<Value>) -> Low
                     fi = fi + 1
         let dr_ctor: LowerResult = make_value(st, struct_ty, "t")
         let s_ctor: LowerState = emit_instr(dr_ctor.state, Instruction::StructInit(dr_ctor.value, struct_ty, field_pairs))
-        // v5.4.4 — StructInit takes ownership of each field value.
-        let s_ctor2: LowerState = emit_move_fields(s_ctor, field_pairs)
-        return new_lower_result(dr_ctor.value, s_ctor2)
+        // v5.6.13 — emitter retains List/Map fields; source locals are
+        // released by drop glue, so do not clear them here.
+        return new_lower_result(dr_ctor.value, s_ctor)
 
     // v5.7.0 Sh.7: indirect call through a fn-typed local variable.
     // Mirrors mapanare/lower.py::_lower_call (v4.103.0 docket #5). When
@@ -3658,6 +3659,11 @@ fn lower_tensor(st: LowerState, elements: List<Expr>, shape: List<Int>) -> Lower
 
 fn lower_map(st: LowerState, entries: List<MapEntry>) -> LowerResult:
     let mut s: LowerState = st
+    // v5.6.13 — consume an explicit Map<K, V> type hint for empty map literals.
+    // lower_let sets this from a `let m: Map<K, V> = #{}` annotation; it is
+    // cleared here so nested maps do not accidentally inherit it.
+    let hint_opt: Option<TypeExpr> = s.map_type_hint
+    s.map_type_hint = none
     let mut pairs: List<KVPair> = []
     let mut i: Int = 0
     let nent: Int = len(entries)
@@ -3676,6 +3682,16 @@ fn lower_map(st: LowerState, entries: List<MapEntry>) -> LowerResult:
     if len(pairs) > 0:
         key_ty = pairs[0].key.ty
         val_ty = pairs[0].val.ty
+    // Apply the type hint for an empty annotated map literal.
+    if len(entries) == 0:
+        match hint_opt:
+            Some(te_h) =>:
+                if type_expr_kind(te_h) == "generic" && type_expr_name(te_h) == "Map":
+                    let hint_args: List<TypeExpr> = type_expr_args(te_h)
+                    if len(hint_args) >= 2:
+                        key_ty = lower_resolve_type_checked(s, hint_args[0])
+                        val_ty = lower_resolve_type_checked(s, hint_args[1])
+            _ => {}
     let dest_r: LowerResult = make_value(s, mir_map_of(key_ty, val_ty), "t")
     let new_s: LowerState = emit_instr(dest_r.state, Instruction::MapInit(dest_r.value, key_ty, val_ty, pairs))
     // Copy-in maps keep caller ownership of their inputs; raw aggregate
@@ -3783,17 +3799,6 @@ fn lower_comprehension(st: LowerState, expr: Expr) -> LowerResult:
     let let_r: LowerResult = lower_stmt(s, let_stmt)
     s = let_r.state
 
-    // For map comprehensions with an explicit `Map<K, V>` annotation,
-    // post-patch the most recent MapInit instruction's key/val types
-    // (mirror of Python `lower.py::_lower_let` v5.15.0 Te.2.C). Without
-    // this, indexing the comprehension's result would see UNKNOWN
-    // value type and the LLVM emitter would fall back to raw-pointer
-    // reads (printing `<?>`).
-    if kind == "map":
-        match type_hint:
-            Some(te) => s = patch_last_mapinit_types(s, te)
-            _ => {}
-
     // Build the loop body innermost-out: filters then for-clauses,
     // both in reverse source order.
     let mut body_stmts0: List<Stmt> = []
@@ -3828,39 +3833,6 @@ fn lower_comprehension(st: LowerState, expr: Expr) -> LowerResult:
 
     // Return the populated accumulator (Load from its alloca).
     return lower_identifier(s, result_name)
-
-// Find the most recent MapInit instruction in the current block and
-// patch its key_type / val_type from a `Map<K, V>` TypeExpr. No-op if
-// the type expression isn't shaped like Map<_, _>.
-fn patch_last_mapinit_types(st: LowerState, te: TypeExpr) -> LowerState:
-    if type_expr_kind(te) != "generic": return st
-    if type_expr_name(te) != "Map": return st
-    let args: List<TypeExpr> = type_expr_args(te)
-    if len(args) < 2: return st
-    let k_ty: MIRType = lower_resolve_type_checked(st, args[0])
-    let v_ty: MIRType = lower_resolve_type_checked(st, args[1])
-
-    let idx: Int = st.current_block_idx
-    if idx < 0: return st
-    if idx >= len(st.fn_blocks): return st
-    let bb: BasicBlock = st.fn_blocks[idx]
-    let mut instrs: List<Instruction> = bb.instructions
-    let mut j: Int = len(instrs) - 1
-    for _ in 0..512:
-        if j < 0: return st
-        let inst: Instruction = instrs[j]
-        match inst:
-            MapInit(dest, _, _, pairs) =>:
-                instrs[j] = Instruction::MapInit(dest, k_ty, v_ty, pairs)
-                let new_bb: BasicBlock = new BasicBlock { label: bb.label, instructions: instrs }
-                let mut blocks: List<BasicBlock> = st.fn_blocks
-                blocks[idx] = new_bb
-                let mut new_st: LowerState = st
-                new_st.fn_blocks = blocks
-                return new_st
-            _ => {}
-        j = j - 1
-    return st
 
 // ---------------------------------------------------------------------------
 // v5.20.1 Te.5.F.D — Let destructure lowering
@@ -4158,12 +4130,12 @@ fn lower_construct(st: LowerState, name: String, field_inits: List<FieldInit>) -
             vals.push(val_r.value)
             i = i + 1
 
-    // Emit as Call to "__new_<StructName>" (emitter handles this specially)
+        // Emit as Call to "__new_<StructName>" (emitter handles this specially)
     let struct_ty: MIRType = mir_struct(name)
     let dest_r: LowerResult = make_value(s, struct_ty, "t")
     s = emit_instr(dest_r.state, Instruction::Call(dest_r.value, "__new_" + name, vals))
-    // v5.4.4 — struct literal takes ownership of each field expression.
-    s = emit_move_vals(s, vals)
+    // v5.6.13 -- The emitter retains List/Map fields and source locals are
+    // released by drop glue, matching StructInit behavior.
     return new_lower_result(dest_r.value, s)
 
 // v5.6.13 Layer 1 extension — destination-passing variant of
@@ -4215,8 +4187,8 @@ fn lower_struct_new_into(st: LowerState, struct_name: String, arg_exprs: List<Ex
     // reserved the slot when it picked the variable's name.
     let dest_val: Value = new_value(dest_name, struct_ty)
     s = emit_instr(s, Instruction::StructInit(dest_val, struct_ty, field_pairs))
-    // v5.4.4 — StructInit takes ownership of each field value.
-    s = emit_move_fields(s, field_pairs)
+    // v5.6.13 — emitter retains List/Map fields; source locals are
+    // released by drop glue, so do not clear them here.
     return new_lower_result(dest_val, s)
 
 // ---------------------------------------------------------------------------
@@ -4333,12 +4305,14 @@ fn lower_assign(st: LowerState, target: Expr, op: String, value: Expr) -> LowerR
             return new_lower_result(val_r.value, s)
         let idx_r: LowerResult = lower_expr(obj_r_idx.state, expr_index_idx(target))
         s = emit_instr(idx_r.state, Instruction::IndexSet(obj_r_idx.value, idx_r.value, val_r.value))
-        // Copy-in maps keep caller ownership of both arguments; raw
-        // containers still transfer key+val (v5.4.4 Move markers).
+        // Copy-in maps and owned lists keep caller ownership of inputs;
+        // raw containers retain the v5.4.4 transfer markers.
         let mut copying_idx: Bool = false
         if obj_r_idx.value.ty.kind == TK_MAP():
             if len(obj_r_idx.value.ty.args) == 2:
                 copying_idx = map_copies_inputs(obj_r_idx.value.ty.args[0].kind, obj_r_idx.value.ty.args[1].kind)
+        if obj_r_idx.value.ty.kind == TK_LIST() && len(obj_r_idx.value.ty.args) == 1:
+            copying_idx = list_copies_inputs(obj_r_idx.value.ty.args[0].kind)
         if !copying_idx:
             s = emit_instr(s, Instruction::Move(idx_r.value))
             s = emit_instr(s, Instruction::Move(val_r.value))
@@ -4632,9 +4606,11 @@ fn lower_if(st: LowerState, cond: Expr, then_block: Block, else_clause: Option<E
     return new_lower_result(final_val, s)
 
 fn get_current_fn_ret_type(st: LowerState) -> MIRType:
-    match st.current_fn:
-        Some(f) => return f.return_type
-        _ => return mir_void()
+    // v5.6.13: return the cached return type instead of destructuring
+    // `current_fn`. The latter triggers a native-compiler lifetime-ordering
+    // bug where the destructured value is dropped before its string field
+    // is copied into the return value.
+    return st.current_fn_ret
 
 fn get_block_label(st: LowerState, idx: Int) -> String:
     if idx >= 0:
@@ -4670,7 +4646,9 @@ struct MatchBuildResult:
     state: LowerState
     arm_labels: List<String>
     arm_indices: List<Int>
-    cases: List<SwitchCase>
+    // Pre-formatted LLVM switch body string (avoids List<SwitchCase> ownership
+    // bug where the cases list was freed when this result went out of scope).
+    cases_text: String
     default_label: String
 
 // Eu.4 (v5.26.1): track tag values seen so far so we never add a
@@ -4700,7 +4678,47 @@ fn is_builtin_variant_name(name: String) -> Bool:
     if name == "Err": return true
     return false
 
-fn build_match_arms(st: LowerState, arms: List<MatchArm>, merge_label: String) -> MatchBuildResult:
+// Resolve a switch-case tag (variant name or literal integer string) to the
+// integer value that appears in the LLVM switch instruction. Built-in
+// Option/Result variants use their fixed tag values; custom enum variants
+// are looked up in the registered enum info.
+fn resolve_case_tag_value(st: LowerState, enum_name: String, tag: String) -> String:
+    if tag == "Ok" || tag == "Some": return "1"
+    if tag == "Err" || tag == "None": return "0"
+    // Literal integer tag (used by primitive-subject literal patterns that
+    // still reach the switch path in some code paths).
+    if len(tag) > 0:
+        let first: Int = tag.byte_at(0)
+        if first >= 48 && first <= 57: return tag
+        if first == 45 && len(tag) > 1: return tag
+    // Custom enum variant index within the subject enum.
+    let vnames_opt = find_enum_variants(st, enum_name)
+    match vnames_opt:
+        Some(vnames) =>:
+            let mut vi: Int = 0
+            for _ in 0..500:
+                if vi >= len(vnames): return "0"
+                if vnames[vi] == tag: return toString(vi)
+                vi = vi + 1
+        _ => return "0"
+    return "0"
+
+// Format a list of SwitchCase values as an LLVM switch body string.
+// Each case becomes one line: "    i64 N, label %label".
+fn format_switch_cases(st: LowerState, cases: List<SwitchCase>, enum_name: String) -> String:
+    let mut s: String = ""
+    let mut i: Int = 0
+    let n: Int = len(cases)
+    for _ in 0..500:
+        if i >= n: return s
+        let c: SwitchCase = cases[i]
+        let val: String = resolve_case_tag_value(st, enum_name, c.tag_value)
+        if i > 0: s = s + "\n"
+        s = s + "    i64 " + val + ", label %" + c.block_label
+        i = i + 1
+    return s
+
+fn build_match_arms(st: LowerState, enum_name: String, arms: List<MatchArm>, merge_label: String) -> MatchBuildResult:
     let mut labels: List<String> = []
     let mut indices: List<Int> = []
     let mut cases: List<SwitchCase> = []
@@ -4772,7 +4790,8 @@ fn build_match_arms(st: LowerState, arms: List<MatchArm>, merge_label: String) -
             i = i + 1
     // Build result ONLY after all mutations are done — avoids aliasing
     // the LowerState (which shares fn_blocks buffers with s)
-    return new MatchBuildResult { state: s, arm_labels: labels, arm_indices: indices, cases: cases, default_label: default_lbl }
+    let cases_text: String = format_switch_cases(s, cases, enum_name)
+    return new MatchBuildResult { state: s, arm_labels: labels, arm_indices: indices, cases_text: cases_text, default_label: default_lbl }
 
 fn lower_match(st: LowerState, subject: Expr, arms: List<MatchArm>) -> LowerResult:
     let subject_r: LowerResult = lower_expr(st, subject)
@@ -4789,11 +4808,12 @@ fn lower_match(st: LowerState, subject: Expr, arms: List<MatchArm>) -> LowerResu
     // Create arm blocks AND build switch cases.
     // Note: we use build_match_arms which returns accumulated results,
     // avoiding the for-loop local variable aliasing bug in the compiled binary.
-    let build_r: MatchBuildResult = build_match_arms(s, arms, merge_label)
+    let enum_name: String = subject_r.value.ty.name
+    let build_r: MatchBuildResult = build_match_arms(s, enum_name, arms, merge_label)
     s = build_r.state
     let arm_labels: List<String> = build_r.arm_labels
     let arm_indices: List<Int> = build_r.arm_indices
-    let cases: List<SwitchCase> = build_r.cases
+    let cases_text: String = build_r.cases_text
     let default_label: String = build_r.default_label
 
     // Emit switch or branch (in the entry block)
@@ -4812,11 +4832,11 @@ fn lower_match(st: LowerState, subject: Expr, arms: List<MatchArm>) -> LowerResu
             s = emit_instr(s, Instruction::Jump(arm_labels[0]))
         else:
             s = emit_instr(s, Instruction::Jump(merge_label))
-    else if len(cases) > 0:
+    else if len(cases_text) > 0:
         let tag_r: LowerResult = make_value(s, subject_r.value.ty, "tag")
         s = tag_r.state
         s = emit_instr(s, Instruction::EnumTag(tag_r.value, subject_r.value))
-        s = emit_instr(s, Instruction::Switch(tag_r.value, cases, default_label))
+        s = emit_instr(s, Instruction::Switch(tag_r.value, cases_text, default_label))
     else:
         if len(arm_labels) > 0:
             s = emit_instr(s, Instruction::Jump(arm_labels[0]))
@@ -4895,7 +4915,8 @@ fn lower_match(st: LowerState, subject: Expr, arms: List<MatchArm>) -> LowerResu
                     let or_tag_r: LowerResult = make_value(s, subject_r.value.ty, "ortag")
                     s = or_tag_r.state
                     s = emit_instr(s, Instruction::EnumTag(or_tag_r.value, subject_r.value))
-                    s = emit_instr(s, Instruction::Switch(or_tag_r.value, alt_cases, or_next_label))
+                    let alt_cases_text: String = format_switch_cases(s, alt_cases, enum_name)
+                    s = emit_instr(s, Instruction::Switch(or_tag_r.value, alt_cases_text, or_next_label))
                     // Pass 2: emit each payload-check block.
                     let mut ck: Int = 0
                     for _ in 0..20:
