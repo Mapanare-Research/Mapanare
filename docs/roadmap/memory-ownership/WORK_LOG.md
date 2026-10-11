@@ -10,7 +10,7 @@ for more than 30 minutes at step 3/6 without producing object output; `-O1` is
 not viable for the current 3.5 M-line self-hosted IR. Iterative validation will
 use `-O0`.
 
-Build-script hardening committed as `TBD`:
+Build-script hardening committed as `bac29498`:
 
 - `scripts/build_stage1.py`: places intermediate object files on the platform
   temp directory (`/tmp` on WSL) and only moves the final binary into
