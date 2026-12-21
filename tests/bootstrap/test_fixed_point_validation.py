@@ -41,7 +41,9 @@ def test_identical_nonempty_stages_pass(tmp_path: Path) -> None:
     require_fixed_point(first, second)
 
 
-def test_extra_golden_requires_exact_output(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_extra_golden_requires_exact_output(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Adding an expected file opts the fixture into both native execution gates."""
     golden = tmp_path / "tests/golden"
     expected = tmp_path / "tests/integration/expected"

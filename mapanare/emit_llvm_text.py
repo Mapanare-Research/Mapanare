@@ -3578,6 +3578,10 @@ class LLVMTextEmitter:
 
     def _do_copy(self, i: Copy) -> None:
         v, t = self._get(i.src)
+        # A copied enum handle still points at the original payload. If
+        # this alias escapes, clear the same owner slot as the constructor.
+        if i.src.name in self._boxed_slots:
+            self._boxed_slots[i.dest.name] = self._boxed_slots[i.src.name]
         if i.dest.ty.kind == TypeKind.OPTION and i.src.name in self._borrowed_option_vars:
             self._borrowed_option_vars.add(i.dest.name)
         if i.dest.name in getattr(self, "_map_view_owners", {}):
@@ -6304,7 +6308,10 @@ ok:
                     # payload (e.g. JsonValue::Object) isn't deep-freed
                     # by the enclosing function's drop glue while it's
                     # still owned by the enum payload.
-                    if pval.ty.kind not in (TypeKind.STRUCT, TypeKind.STRING):
+                    if pval.name in self._boxed_slots or pval.ty.kind not in (
+                        TypeKind.STRUCT,
+                        TypeKind.STRING,
+                    ):
                         if pval.name in self._list_vars:
                             self._list_vars.remove(pval.name)
                         if pval.name in self._map_vars:
@@ -6498,6 +6505,10 @@ ok:
     # --- Option/Result wrappers ---
     def _do_wrap_some(self, i: WrapSome) -> None:
         v, t = self._get(i.val)
+        # Some stores an enum handle inline. Transfer its payload only
+        # when the resulting Option itself is moved into a container.
+        if i.val.name in self._boxed_slots:
+            self._boxed_slots[i.dest.name] = self._boxed_slots[i.val.name]
         if i.val.ty.kind == TypeKind.STRUCT:
             v = self._copy_struct_resource_fields(i.val.ty, v, t)
             self._owned_option_vars.add(i.dest.name)
