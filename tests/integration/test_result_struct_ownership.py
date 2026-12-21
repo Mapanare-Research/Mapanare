@@ -54,14 +54,16 @@ pub fn fake_listen(addr: String, port: Int, key: String) -> Result<NodeHandle, N
         da Err(ListenFailed("port out of range: " + str(port)))
     si len(addr) == 0:
         da Err(BadUrl("empty addr"))
-    da Ok(new NodeHandle { listen_fd: 42, bind_addr: addr, bind_port: port, key: key, is_tls: false, server_ctx: 0 })
+    da Ok(new NodeHandle { listen_fd: 42, bind_addr: addr, bind_port: port,\
+ key: key, is_tls: false, server_ctx: 0 })
 
 fn main() -> Int:
     pon r1: Result<NodeHandle, NetworkError> = fake_listen("127.0.0.1", 0, "shortkey")
     match r1:
         Ok(_) => print("FAIL r1 was Ok")
         Err(e) => print("k=" + str(ne_kind(e)))
-    pon r2: Result<NodeHandle, NetworkError> = fake_listen("127.0.0.1", 99999, "this_is_a_very_long_key_with_more_than_32_bytes_yes")
+    pon r2: Result<NodeHandle, NetworkError> = fake_listen("127.0.0.1", 99999,\
+ "this_is_a_very_long_key_with_more_than_32_bytes_yes")
     match r2:
         Ok(_) => print("FAIL r2 was Ok")
         Err(e) => print("k=" + str(ne_kind(e)))
