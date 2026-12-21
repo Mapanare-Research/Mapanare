@@ -135,7 +135,7 @@ def _managed_sdk_bins() -> list[str]:
         if re.fullmatch(r"v?[0-9]+\.[0-9]+\.[0-9]+(?:[-.][A-Za-z0-9.-]+)?", version):
             roots.append(home / "versions" / version.removeprefix("v"))
 
-    bins = []
+    bins: list[str] = []
     for root in roots:
         if root.is_absolute():
             bins.extend(str(path) for path in _bundled_sdk_candidates(root))
