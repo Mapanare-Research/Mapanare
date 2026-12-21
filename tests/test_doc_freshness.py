@@ -60,6 +60,16 @@ def test_check_doc_freshness_clean_at_head() -> None:
 # ── Constructed fixtures: each violation class must be detected ──
 
 
+def test_goldens_inventory_badge(tmp_path: Path) -> None:
+    badge = "https://img.shields.io/badge/goldens-104_fixtures-blue.svg"
+    fixture = _make_fixture(tmp_path, goldens=104, readme_text=badge)
+    assert _run(fixture).returncode == 0
+    (fixture / "tests/golden/104.mn").write_text("// fixture\n")
+    result = _run(fixture)
+    assert result.returncode != 0
+    assert "goldens badge" in result.stdout
+
+
 def test_detects_version_badge_drift(tmp_path: Path) -> None:
     """Badge says v5.0.0 but VERSION says v5.24.0 — RED."""
     readme = (

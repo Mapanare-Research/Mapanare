@@ -83,7 +83,7 @@ VERSION_RE = re.compile(r"^\d+\.\d+\.\d+(?:[-.\w]*)?$")
 # in tests/golden/. Same shape as the version-badge sweep — single regex
 # applied to all 4 README locales (the badge label is in English in every
 # locale because shields.io has no localization for "goldens").
-_GOLDENS_BADGE_RE = re.compile(r"badge/goldens-\d+%2F\d+-brightgreen")
+_GOLDENS_BADGE_RE = re.compile(r"badge/goldens-\d+(?:%2F\d+-brightgreen|_fixtures-blue)")
 _GOLDEN_DIR = REPO_ROOT / "tests" / "golden"
 
 
@@ -141,7 +141,8 @@ def _bump_goldens_badge(path: Path, count: int, *, dry_run: bool) -> tuple[Path,
     if not path.exists():
         return (path, False)
     text = path.read_text(encoding="utf-8")
-    replacement = f"badge/goldens-{count}%2F{count}-brightgreen"
+    # The directory counts fixtures. Only a test run can report how many passed.
+    replacement = f"badge/goldens-{count}_fixtures-blue"
     new_text, n = _GOLDENS_BADGE_RE.subn(replacement, text)
     if n == 0 or new_text == text:
         return (path, False)

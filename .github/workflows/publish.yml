@@ -800,6 +800,9 @@ jobs:
           ls toolchain/bin/gcc.exe
           ./toolchain/bin/gcc.exe --version
 
+      - name: Verify the tracked self-host source before packaging
+        run: python scripts/concat_self.py --check
+
       - name: Build mnc-stage1 via Python
         shell: bash
         run: |
@@ -900,20 +903,10 @@ jobs:
               fi
               exit $rc
             fi
-            # Fixed-point gate. The non-VERSION drift threshold mirrors
-            # the Linux/macOS Dr.1 baseline: a strict 4-line VERSION-
-            # only diff would be best, but until the self-hosted
-            # compiler substitutes __MN_VERSION__ we tolerate up to 10
-            # lines (same threshold the v5.8.4 PLAN exit criterion
-            # uses).
-            diff_count=$(diff stage2.ll stage3.ll | grep -c '^[<>]' || true)
-            echo "Windows fixed-point diff: $diff_count lines"
-            if [[ $diff_count -gt 10 ]]; then
-              echo "FATAL: Windows fixed-point drift > 10 lines"
-              diff stage2.ll stage3.ll | head -40 || true
-              exit 1
-            fi
-            echo "Windows fixed point OK (<= 10-line VERSION-only drift)"
+            # A line-count tolerance also masks changes to executable IR.
+            test -s stage2.ll
+            test -s stage3.ll
+            cmp stage2.ll stage3.ll
           elif [[ "$RUNNER_OS" == "macOS" ]]; then
             # v5.8.8 Da.3: macOS arm64 build path. Differs from Linux on
             # three points: (1) link Metal/Foundation frameworks because
@@ -976,27 +969,28 @@ jobs:
                 -lm -lpthread -ldl
           fi
 
+          if [[ "$RUNNER_OS" != "Windows" ]]; then
+            # Verify the exact binary that will be uploaded, including the
+            # stripped macOS build. Windows does this with diagnostics above.
+            test -s /tmp/stage2.ll
+            ./"${{ matrix.artifact }}" emit-llvm mapanare/self/mnc_all.mn > /tmp/stage3.ll
+            test -s /tmp/stage3.ll
+            cmp /tmp/stage2.ll /tmp/stage3.ll
+          fi
+
       - name: Smoke test native binary
         shell: bash
         run: |
-          if [[ -f "${{ matrix.artifact }}" ]]; then
-            ./${{ matrix.artifact }} --version
-            # Compile a trivial .mn end-to-end to catch any missing-symbol
-            # link errors the --version path alone wouldn't exercise.
-            # v5.9.1 DX.5: bare `mnc <file.mn>` now compiles + runs; we
-            # want IR emission, so use the explicit `emit-llvm`
-            # subcommand. Same root cause as the v5.11.2 Pk.2.dx fix
-            # for the stage2→stage3 self-validate. (Manifested as
-            # "out of memory (requested 7011361785666170466 bytes)" —
-            # garbage path-string bytes interpreted as a size_t.)
-            echo 'fn main() { print("hello from mnc smoke") }' > mnc_smoke.mn
-            ./${{ matrix.artifact }} emit-llvm mnc_smoke.mn > mnc_smoke.ll
-            head -5 mnc_smoke.ll
-            rm -f mnc_smoke.mn mnc_smoke.ll
-            echo "Native binary smoke test passed"
-          else
-            echo "No native binary produced (platform may not support it)"
+          set -euo pipefail
+          if [[ "$RUNNER_OS" == "Windows" ]]; then
+            export PATH="$PWD/toolchain/bin:$PATH"
           fi
+          test -s "${{ matrix.artifact }}"
+          ./${{ matrix.artifact }} --version
+          printf 'fn main():\n    print("hello from mnc smoke")\n' > mnc_smoke.mn
+          ./${{ matrix.artifact }} emit-llvm mnc_smoke.mn > mnc_smoke.ll
+          test -s mnc_smoke.ll
+          clang -c mnc_smoke.ll -o mnc_smoke.o
 
       # v5.11.0 Pk.1: also produce a versioned copy of the native
       # compiler binary. Legacy unversioned name kept as a 2-release

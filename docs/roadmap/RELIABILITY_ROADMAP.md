@@ -7,7 +7,7 @@ compiler.
 
 ## Agreed order
 
-1. **Compiler correctness and self-hosting (completed 2026-10-07).** Close generic specialization
+1. **Compiler correctness and self-hosting (reopened 2026-12-16).** Close generic specialization
    gaps, reproduce and fix optimized stage2 failures, and validate the actual
    candidate through executable comparisons and strict stage2/stage3 checks.
 2. **Memory ownership (active).** Establish consistent string/container lifetime semantics
@@ -20,8 +20,10 @@ compiler.
 5. **Complete applications.** Ship a calculator and a second application using
    reusable UI and packaging infrastructure. See the desktop restart plan.
 
-Priority 1 is complete. The follow-up to continue and commit authorizes priority
-2; priorities 3–5 remain sequenced work.
+The December [audit](../audits/2026-12-16/README.md) reproduced failures with
+the retained compiler. Recheck priority 1 alongside priority 2. The
+[repair record](../audits/2026-12-16/REMEDIATION.md) distinguishes temporary
+compiler candidates from installed and published binaries.
 
 ## Priority 1 acceptance criteria
 
@@ -37,7 +39,16 @@ Priority 1 is complete. The follow-up to continue and commit authorizes priority
   passes. Do not patch emitted IR to disguise a source/compiler failure.
 - Check GitNexus impact before symbol edits and detect changes before completion.
 
-## Current checkpoint — 2026-10-09
+## Native compiler checkpoint — 2026-12-21 UTC
+
+The optimized Linux x86-64 successor compiled the full compiler to the same
+1,277,648 lines of LLVM as its predecessor. Both generations assembled all
+104 fixtures and matched all 49 recorded outputs. The [repair record](../audits/2026-12-16/REMEDIATION.md)
+includes the source, toolchain, binary and IR hashes. Keep the independent
+bootstrap and supported-platform checks separate from the native fixed point.
+Priority 2 remains active. The compiler still leaks memory on small inputs.
+
+## October checkpoint — 2026-10-09
 
 **The retained-map Python compiler integration is complete for its closed
 ownership contract.** Seven successive commits cover optimizer snapshots,

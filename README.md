@@ -26,8 +26,7 @@ English | [Español](docs/README.es.md) | [中文版](docs/README.zh-CN.md) | [P
 
 [![License](https://img.shields.io/badge/license-MIT-green.svg?style=flat-square)](LICENSE)
 [![Version](https://img.shields.io/badge/version-5.54.2-blue.svg?style=flat-square)](CHANGELOG.md)
-[![Tests](https://img.shields.io/badge/tests-5800+_passing-brightgreen.svg?style=flat-square)]()
-[![Goldens](https://img.shields.io/badge/goldens-103%2F103-brightgreen.svg?style=flat-square)]()
+[![Goldens](https://img.shields.io/badge/goldens-104_fixtures-blue.svg?style=flat-square)](tests/golden)
 [![CI](https://github.com/Mapanare-Research/Mapanare/actions/workflows/ci.yml/badge.svg?branch=dev)](https://github.com/Mapanare-Research/Mapanare/actions/workflows/ci.yml?query=branch%3Adev)
 [![GitHub Stars](https://img.shields.io/github/stars/Mapanare-Research/Mapanare?style=flat-square&color=f5c542)](https://github.com/Mapanare-Research/Mapanare/stargazers)
 
@@ -175,15 +174,15 @@ Full language reference, tutorials, and cookbook at [mapanare.dev/docs](https://
 
 ### Native compiler — what `mnc-stage1` ships
 
-The self-hosted compiler runs the full corpus (103/103 native goldens at v5.47.0):
+The [native test corpus](tests/golden) covers the following features. See the [verification record](docs/audits/2026-12-16/REMEDIATION.md) for the compiler builds tested and outstanding failures.
 
 - **Tensors** — literals, multi-dim indexing, NumPy-style broadcasting, slicing, reductions (sum / mean / max / min / argmax / argmin).
 - **Async / await / `block_on`** — real LLVM coroutines (`presplitcoroutine` + `@llvm.coro.id/begin/save/suspend/end`) with scheduler-driven suspension.
 - **Closure-typed parameters** — `fn apply(f: fn(Int) -> Int, x: Int)` lowered through indirect-call SSA.
 - **Or-pattern matching with guards** — `Plus | Minus if cond => body` over enum variants and built-in constructors (`None` / `Some` / `Ok` / `Err`).
-- **Drop-glue ownership tracking** — string / list / boxed / tensor lifetimes tracked through return paths and loop iterations; valgrind / ASan / LSan / TSan all clean on the corpus.
+- **Drop-glue ownership tracking** — string / list / boxed / tensor lifetimes tracked through return paths and loop iterations.
 
-Self-host 3-stage fixed-point: STRICT (stage2.ll == stage3.ll byte-identical at 241k lines; restored v5.9.0 — DX.2 closed the v4.140.0–v5.8.x VERSION-metadata diff at the source; held through v5.17.0's mechanical brace → colon rewrite, v5.20.0's struct ergonomics, v5.21.0's chained comparisons, v5.23.0's CI recovery, v5.23.2's bootstrap brace-deprecation mirror, v5.24.0's Hy.\* hygiene gates, v5.25.0's Pv.\* prevention infrastructure, v5.26.0's Mb.7 codegen fix + Mb.9 Win64 ABI, v5.26.1's Eu.\* enum-payload closures, and v5.27.0's Mc.\* parity arc closeout — longest streak in project history at 23 consecutive releases).
+A strict self-hosting check requires byte-for-byte equality of the LLVM output from stages 2 and 3 for the same compiler sources. Compiling the examples alone cannot establish that.
 
 ---
 
@@ -196,12 +195,6 @@ separately in the [performance guide](docs/guides/performance.md).
 | | vs Python | vs Go | vs Rust | vs C (gcc) |
 |---|---:|---:|---:|---:|
 | **Mapanare** | **168x faster** | 0.85x (faster) | 1.17x | 0.96x |
-
-The self-hosted compiler compiles itself to a strict 3-stage fixed
-point (stage2.ll == stage3.ll byte-identical at 241k lines; strict
-since v5.9.0, held through 23 consecutive releases — see "Native
-compiler" above). 5,800+ tests passing, zero flaky across 40+
-sequential runs.
 
 [Full benchmark report](benchmarks/FINAL_REPORT.md)
 

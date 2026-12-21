@@ -85,19 +85,19 @@ def check_version_badges() -> list[str]:
 def check_goldens_badge() -> list[str]:
     goldens = _count_goldens()
     violations: list[str] = []
-    goldens_re = re.compile(r"goldens-(\d+)%2F(\d+)-")
+    goldens_re = re.compile(r"goldens-(\d+)(?:%2F(\d+)|_fixtures)-")
 
     for path in README_FILES:
         if not path.exists():
             continue
         text = path.read_text(encoding="utf-8")
         for m in goldens_re.finditer(text):
-            num, denom = int(m.group(1)), int(m.group(2))
-            if num != goldens or denom != goldens:
+            num, denom = int(m.group(1)), m.group(2)
+            if num != goldens or (denom is not None and int(denom) != goldens):
                 rel = path.relative_to(ROOT)
-                violations.append(
-                    f"{rel}: goldens badge {num}/{denom} != actual {goldens}/{goldens}"
-                )
+                shown = f"{num}/{denom}" if denom is not None else str(num)
+                expected = f"{goldens}/{goldens}" if denom is not None else f"{goldens} fixtures"
+                violations.append(f"{rel}: goldens badge {shown} != actual {expected}")
     return violations
 
 

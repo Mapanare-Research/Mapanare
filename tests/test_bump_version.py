@@ -11,12 +11,13 @@ from __future__ import annotations
 import importlib.util
 import re
 from pathlib import Path
+from types import ModuleType
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 SCRIPT = REPO_ROOT / "scripts" / "bump_version.py"
 
 
-def _load_module():
+def _load_module() -> ModuleType:
     spec = importlib.util.spec_from_file_location("bump_version", SCRIPT)
     assert spec is not None and spec.loader is not None
     mod = importlib.util.module_from_spec(spec)
@@ -58,14 +59,14 @@ def test_bump_goldens_badge_rewrites_count(tmp_path: Path) -> None:
     )
     path, modified = mod._bump_goldens_badge(fixture, 95, dry_run=False)
     assert modified
-    assert "goldens-95%2F95-brightgreen" in fixture.read_text(encoding="utf-8")
+    assert "goldens-95_fixtures-blue" in fixture.read_text(encoding="utf-8")
 
 
 def test_bump_goldens_badge_idempotent(tmp_path: Path) -> None:
     mod = _load_module()
     fixture = tmp_path / "fake_readme.md"
     fixture.write_text(
-        "[![Goldens](https://img.shields.io/badge/goldens-95%2F95-brightgreen.svg)]()\n",
+        "[![Goldens](https://img.shields.io/badge/goldens-95_fixtures-blue.svg)]()\n",
         encoding="utf-8",
     )
     path, modified = mod._bump_goldens_badge(fixture, 95, dry_run=False)
@@ -76,7 +77,7 @@ def test_live_readmes_match_actual_count() -> None:
     """Every locale's badge count must match the live tests/golden/ count."""
     mod = _load_module()
     expected = mod._count_goldens()
-    pattern = re.compile(r"badge/goldens-(\d+)%2F(\d+)-brightgreen")
+    pattern = re.compile(r"badge/goldens-(\d+)_fixtures-blue")
     locales = [
         REPO_ROOT / "README.md",
         REPO_ROOT / "docs" / "README.es.md",
@@ -87,8 +88,8 @@ def test_live_readmes_match_actual_count() -> None:
         text = path.read_text(encoding="utf-8")
         m = pattern.search(text)
         assert m is not None, f"{path.relative_to(REPO_ROOT)}: badge missing"
-        n, d = int(m.group(1)), int(m.group(2))
-        assert n == d == expected, (
-            f"{path.relative_to(REPO_ROOT)}: goldens badge {n}/{d} drifted from "
+        n = int(m.group(1))
+        assert n == expected, (
+            f"{path.relative_to(REPO_ROOT)}: goldens badge {n} drifted from "
             f"actual count {expected}; run scripts/bump_version.py to fix"
         )

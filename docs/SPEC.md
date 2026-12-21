@@ -1250,8 +1250,10 @@ let result = data |> tokenize |> classify |> format
 | `+` | Add | Addition for numeric types, concatenation for strings. |
 | `-` | Subtract | Subtraction. Also unary negation: `-x`. |
 | `*` | Multiply | Multiplication. |
-| `/` | Divide | Division. Integer division for `Int`, floating-point division for `Float`. |
-| `%` | Modulo | Remainder after integer division. |
+| `/` | Divide | Integer division truncates toward zero. For example, `-7 / 3` is `-2`. Floating-point operands use floating-point division. |
+| `%` | Remainder | For integers, `a % b` equals `a - (a / b) * b`. A nonzero remainder has the dividend's sign, so `-7 % 3` is `-1`. |
+
+For either integer operator, a zero divisor or the pair `(-9223372036854775808, -1)` is a runtime error. These checks also apply when an expression's result is unused.
 
 #### Comparison Operators
 
