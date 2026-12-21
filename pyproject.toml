@@ -15,7 +15,10 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+proofs = ["z3-solver>=4.12.2,<5"]
+prompture = ["prompture>=1.13.5", "z3-solver>=4.12.2,<5"]
 dev = [
+    "z3-solver>=4.12.2,<5",
     "pytest",
     "pytest-asyncio",
     "pytest-xdist",
@@ -33,7 +36,9 @@ version = {file = "VERSION"}
 include = ["mapanare*", "runtime*", "stdlib*"]
 
 [tool.setuptools.package-data]
+"mapanare" = ["mapanare.lark"]
 "mapanare.templates" = ["init/**/*", "init/**/.gitignore"]
+"runtime" = ["native/*.h"]
 
 [project.scripts]
 mapanare = "mapanare.cli:main"

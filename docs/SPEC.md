@@ -1,7 +1,7 @@
 # Mapanare Language Specification
 
-**Version:** 5.55.0
-**Status:** Live — updated native agent and signal support for v5.55.0.
+**Version:** 5.56.0
+**Status:** Live — added opt-in function contracts for v5.56.0.
 
 > **v5.53.0 — Te.3.F — nested single-line stmt-block recursive
 > migration. Sf.\* split to v5.53.1.** Phase 0 audit produced two
@@ -2483,6 +2483,25 @@ Built-in decorators:
 - `@supervised(strategy)` — configures agent restart policy.
 - `@restart(policy, max, window)` — detailed restart configuration.
 - `@allow(permission)` — security permission annotation.
+- `@requires(condition)` constrains admissible inputs to a proved function.
+- `@ensures(condition)` states a property of those inputs and the returned
+  value, bound to `result`.
+
+#### Function contracts
+
+In v5.56.0, `prove` and `tool register` enforce these contracts explicitly.
+Ordinary `check`, `run` and `build` commands leave them unchecked. The
+native driver delegates proof commands to the Python companion.
+
+Each supported function must have at least one postcondition. All conditions
+are Boolean. Multiple requirements are conjoined and must be satisfiable.
+For every admissible input, each reachable return must satisfy every
+postcondition, every reached assertion must hold, and no reachable path may
+fall through without returning. Specifications use mathematical integers.
+Body arithmetic must fit in signed 64 bits at every step.
+
+The [verified tools guide](guides/verified-tools.md) defines the accepted
+expressions, resource limits and meaning of each proof outcome.
 
 ---
 

@@ -10,6 +10,7 @@ import sys
 import tempfile
 from collections.abc import Callable
 from functools import lru_cache
+from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 from typing import Any
 
@@ -39,7 +40,12 @@ from mapanare.semantic import SemanticErrors, check_or_raise
 from mapanare.targets import get_target, host_target_name, list_targets
 
 _VERSION_FILE = Path(__file__).resolve().parent.parent / "VERSION"
-__version__ = _VERSION_FILE.read_text().strip() if _VERSION_FILE.exists() else "unknown"
+try:
+    __version__ = (
+        _VERSION_FILE.read_text().strip() if _VERSION_FILE.exists() else version("mapanare")
+    )
+except PackageNotFoundError:
+    __version__ = "unknown"
 
 
 # v5.31.0 Bn.1: subcommands that don't compile or execute Mapanare code never
@@ -2173,6 +2179,10 @@ def build_parser() -> argparse.ArgumentParser:
     )
     _add_resolver_args(p_check)
     p_check.set_defaults(func=cmd_check)
+
+    from mapanare.proof_cli import add_proof_commands
+
+    add_proof_commands(subparsers)
 
     # run
     p_run = subparsers.add_parser("run", help="Compile and run .mn source")

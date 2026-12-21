@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [5.56.0] - 2026-12-21
+
+### Added
+
+- `mapanare prove` checks contracts, assertions, return coverage and signed
+  overflow for a pure subset of `Int` and `Bool` functions. JSON reports
+  include concrete counterexamples when Z3 finds a violation.
+- `mapanare tool register`, `list` and `run` compile and reuse one proved
+  function in a private cache. The native `mnc` driver forwards these
+  commands and `prove` to the installed Python companion.
+- The optional [Prompture integration](docs/guides/verified-tools.md)
+  exposes typed tools to an agent. Registration requires explicit opt-in.
+
 ## [5.55.0] - 2026-12-21
 
 ### Fixed
@@ -13355,7 +13368,8 @@ The v4.0.0 release marks Mapanare as production-ready. All v3.x milestones are c
 - **Tensor operations** (`tensor.py`) — experimental
 - `CONTRIBUTING.md`, `LICENSE` (MIT), and project scaffolding
 
-[Unreleased]: https://github.com/Mapanare-Research/Mapanare/compare/v5.55.0...HEAD
+[Unreleased]: https://github.com/Mapanare-Research/Mapanare/compare/v5.56.0...HEAD
+[5.56.0]: https://github.com/Mapanare-Research/Mapanare/compare/v5.55.0...v5.56.0
 [5.55.0]: https://github.com/Mapanare-Research/Mapanare/compare/v5.54.2...v5.55.0
 [5.54.2]: https://github.com/Mapanare-Research/Mapanare/compare/v5.54.1...v5.54.2
 [5.54.1]: https://github.com/Mapanare-Research/Mapanare/compare/v5.54.0...v5.54.1
