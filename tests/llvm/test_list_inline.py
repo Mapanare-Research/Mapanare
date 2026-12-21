@@ -7,7 +7,13 @@ and List<Struct> still fall back to the opaque call.
 
 from __future__ import annotations
 
+import shutil
+import subprocess
+import sys
 import textwrap
+from pathlib import Path
+
+import pytest
 
 from mapanare.cli import _compile_to_llvm_ir
 
@@ -96,9 +102,28 @@ class TestListInlineSet:
                 xs[0] = 99
             }
         """)
-        # Bounds check from the set operation
-        assert "icmp uge i64" in ir
-        assert "call void @abort()" in ir
+        # Mutations go through the checked copy-on-write runtime path.
+        assert "call void @__mn_list_set(" in ir
+
+
+@pytest.mark.parametrize("index", [-1, 3])
+def test_list_write_rejects_out_of_range(tmp_path: Path, index: int) -> None:
+    runtime = Path(__file__).resolve().parents[2] / "runtime/native/libmapanare_rt.a"
+    clang = shutil.which("clang")
+    if sys.platform != "linux" or not clang or not runtime.is_file():
+        pytest.skip("v5.54.2 checked list execution needs Linux, clang and libmapanare_rt.a")
+    source = f"fn main():\n    let mut xs: List<Int> = [1, 2, 3]\n    xs[{index}] = 99\n"
+    module = tmp_path / "write.ll"
+    module.write_text(_ir(source), encoding="utf-8")
+    exe = tmp_path / "write"
+    subprocess.run(
+        [clang, "-O2", module, runtime, "-lm", "-ldl", "-lpthread", "-o", exe],
+        check=True,
+        timeout=60,
+    )
+    result = subprocess.run([exe], cwd=tmp_path, capture_output=True, text=True, timeout=10)
+    assert result.returncode != 0
+    assert f"list index {index} out of bounds (len=3)" in result.stderr
 
 
 class TestListSlowPath:

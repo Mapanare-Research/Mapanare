@@ -19,6 +19,7 @@ Passes:
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 from enum import IntEnum
 from typing import Any
@@ -192,6 +193,8 @@ def _get_uses(inst: Instruction) -> list[Value]:
         uses.extend([inst.agent, inst.val])
     elif isinstance(inst, AgentSync):
         uses.append(inst.agent)
+    elif isinstance(inst, SignalComputed):
+        uses.extend(inst.deps)
     elif isinstance(inst, StreamOp):
         uses.append(inst.source)
         uses.extend(inst.args)
@@ -325,6 +328,11 @@ def _replace_use(inst: Instruction, old_name: str, new_val: Value) -> bool:
     elif isinstance(inst, AgentSync) and inst.agent.name == old_name:
         inst.agent = new_val
         changed = True
+    elif isinstance(inst, SignalComputed):
+        for i, dep in enumerate(inst.deps):
+            if dep.name == old_name:
+                inst.deps[i] = new_val
+                changed = True
     elif isinstance(inst, StreamOp):
         if inst.source.name == old_name:
             inst.source = new_val
@@ -353,16 +361,23 @@ def _try_fold_binop(op: BinOpKind, lv: Any, rv: Any) -> Any | None:
             return lv - rv
         elif op == BinOpKind.MUL and isinstance(lv, (int, float)) and isinstance(rv, (int, float)):
             return lv * rv
-        elif op == BinOpKind.DIV and isinstance(lv, (int, float)) and isinstance(rv, (int, float)):
+        elif (
+            op in (BinOpKind.DIV, BinOpKind.MOD)
+            and isinstance(lv, (int, float))
+            and isinstance(rv, (int, float))
+        ):
             if rv == 0:
                 return None
             if isinstance(lv, int) and isinstance(rv, int):
-                return lv // rv
-            return lv / rv
-        elif op == BinOpKind.MOD and isinstance(lv, (int, float)) and isinstance(rv, (int, float)):
-            if rv == 0:
-                return None
-            return lv % rv
+                if lv == -(1 << 63) and rv == -1:
+                    return None  # leave the overflow check in the executable
+                # LLVM sdiv and C truncate toward zero. Going through a float
+                # would lose precision for operands above 2**53.
+                quotient = abs(lv) // abs(rv)
+                if (lv < 0) != (rv < 0):
+                    quotient = -quotient
+                return quotient if op == BinOpKind.DIV else lv - quotient * rv
+            return lv / rv if op == BinOpKind.DIV else math.fmod(lv, rv)
         elif op == BinOpKind.EQ and type(lv) is type(rv):
             return lv == rv
         elif op == BinOpKind.NE and type(lv) is type(rv):
@@ -449,6 +464,12 @@ def constant_folding(fn: MIRFunction, stats: MIRPassStats) -> bool:
                         changed = True
                         continue
 
+                # Integer identities do not preserve IEEE NaNs, infinities,
+                # or signed zero. Keep these operations on the Float path.
+                if inst.lhs.ty.kind != TypeKind.INT or inst.rhs.ty.kind != TypeKind.INT:
+                    new_insts.append(inst)
+                    continue
+
                 # --- Identity / annihilator rules (one operand constant) ---
                 # x + 0 = x, 0 + x = x
                 if inst.op == BinOpKind.ADD:
@@ -509,17 +530,9 @@ def constant_folding(fn: MIRFunction, stats: MIRPassStats) -> bool:
                         changed = True
                         continue
 
-                # x - x = 0 (same operand) — preserve the operand type
+                # x - x = 0 (same integer operand)
                 if inst.op == BinOpKind.SUB and inst.lhs.name == inst.rhs.name:
-                    is_float = inst.lhs.ty.kind == TypeKind.FLOAT
-                    tk = TypeKind.FLOAT if is_float else TypeKind.INT
-                    new_insts.append(
-                        Const(
-                            dest=inst.dest,
-                            ty=MIRType(TypeInfo(kind=tk)),
-                            value=0.0 if is_float else 0,
-                        )
-                    )
+                    new_insts.append(Const(dest=inst.dest, ty=inst.dest.ty, value=0))
                     stats.constants_folded += 1
                     changed = True
                     continue
@@ -1368,77 +1381,30 @@ def licm(fn: MIRFunction, stats: MIRPassStats) -> bool:
 
 
 def strength_reduction(fn: MIRFunction, stats: MIRPassStats) -> bool:
-    """Replace expensive operations with cheaper equivalents.
-
-    v4.88.0:
-    - mul by power of 2 → shl (left shift)
-    - div by power of 2 → ashr (arithmetic right shift)
-    - mod by power of 2 → and (bitwise AND with mask)
-    """
+    """Reduce signed integer operations only when valid for negative operands."""
     changed = False
     for bb in fn.blocks:
         new_insts: list[Instruction] = []
         for inst in bb.instructions:
-            if isinstance(inst, BinOp) and _is_power_of_two_binop(inst):
-                reduced = _reduce_power_of_two(inst)
-                if reduced is not None:
-                    new_insts.append(reduced)
-                    stats.strength_reduced += 1
-                    changed = True
-                    continue
+            # x % 2**n is not a mask for negative x. MIR AND is logical,
+            # and shifts of signed values also need a separate rounding proof.
+            if (
+                isinstance(inst, BinOp)
+                and inst.lhs.ty.kind == TypeKind.INT
+                and inst.rhs.ty.kind == TypeKind.INT
+                and inst.rhs.name == "1"
+                and inst.op in (BinOpKind.MOD, BinOpKind.DIV)
+            ):
+                if inst.op == BinOpKind.MOD:
+                    new_insts.append(Const(dest=inst.dest, ty=inst.dest.ty, value=0))
+                else:
+                    new_insts.append(Copy(dest=inst.dest, src=inst.lhs))
+                stats.strength_reduced += 1
+                changed = True
+                continue
             new_insts.append(inst)
         bb.instructions = new_insts
     return changed
-
-
-def _is_power_of_two_const(val: Value) -> int | None:
-    """If val is a constant power-of-2 integer, return the exponent. Else None."""
-    name = val.name
-    if not name:
-        return None
-    # Constants in MIR are represented as literal names like "2", "4", "8" etc.
-    # after constant propagation, or as Value(name="2", ty=int)
-    try:
-        n = int(name)
-    except (ValueError, TypeError):
-        return None
-    if n > 0 and (n & (n - 1)) == 0:
-        # It's a power of 2; return log2
-        exp = 0
-        while (1 << exp) < n:
-            exp += 1
-        return exp
-    return None
-
-
-def _is_power_of_two_binop(inst: BinOp) -> bool:
-    """Check if one operand of a mul/div/mod is a power of 2."""
-    # Only reduce MOD (the only safe reduction without SHL in MIR)
-    if inst.op != BinOpKind.MOD:
-        return False
-    return _is_power_of_two_const(inst.rhs) is not None
-
-
-def _reduce_power_of_two(inst: BinOp) -> BinOp | None:
-    """Replace mul/div/mod by power of 2 with shift/and."""
-    exp = _is_power_of_two_const(inst.rhs)
-    if exp is None:
-        return None
-    shift_val = Value(name=str(exp), ty=inst.rhs.ty)
-    if inst.op == BinOpKind.MUL:
-        # x * 2^n → x << n (SHL)
-        return BinOp(dest=inst.dest, op=BinOpKind.AND, lhs=inst.lhs, rhs=shift_val)
-        # Note: MIR doesn't have SHL yet. Use BinOpKind.AND as placeholder.
-        # The LLVM emitter maps this to the actual shl instruction.
-        # TODO(v4.89.0): add BinOpKind.SHL to MIR
-    if inst.op == BinOpKind.DIV and exp > 0:
-        # x / 2^n → x >> n (ASHR) — only valid for positive x, but with nsw it's safe
-        return None  # conservative: skip div reduction without signed analysis
-    if inst.op == BinOpKind.MOD:
-        # x % 2^n → x & (2^n - 1)
-        mask_val = Value(name=str((1 << exp) - 1), ty=inst.rhs.ty)
-        return BinOp(dest=inst.dest, op=BinOpKind.AND, lhs=inst.lhs, rhs=mask_val)
-    return None
 
 
 # ---------------------------------------------------------------------------

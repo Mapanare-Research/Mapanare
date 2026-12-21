@@ -71,6 +71,7 @@ from mapanare.ast_nodes import (
     NamespaceAccessExpr,
     NoneLiteral,
     OkExpr,
+    Param,
     PassStmt,
     PipeDef,
     PipeExpr,
@@ -138,6 +139,7 @@ from mapanare.mir import (
     Move,
     Phi,
     Return,
+    SignalComputed,
     SignalGet,
     SignalInit,
     SignalSet,
@@ -1225,8 +1227,18 @@ class MIRLowerer:
 
     def _lower_impl(self, impl_def: ImplDef) -> None:
         """Lower an impl block — each method becomes a standalone function."""
+        receiver_type = NamedType(name=impl_def.target)
         for method in impl_def.methods:
-            self._lower_fn(method, name_prefix=f"{impl_def.target}_")
+            # Bind bare self to the impl target without mutating the source AST.
+            params = [
+                (
+                    replace(p, type_annotation=receiver_type)
+                    if p.name == "self" and p.type_annotation is None
+                    else p
+                )
+                for p in method.params
+            ]
+            self._lower_fn(replace(method, params=params), name_prefix=f"{impl_def.target}_")
 
     # -- Block / statement lowering ----------------------------------------
 
@@ -1842,7 +1854,12 @@ class MIRLowerer:
         """Lower a signal declaration."""
         init_val = self._lower_expr(decl.value)
         sig_type = _resolve_type_expr(decl.type_annotation)
-        dest = self._make_value(ty=MIRType(TypeInfo(kind=TypeKind.SIGNAL)), prefix="sig")
+        if sig_type.kind == TypeKind.UNKNOWN:
+            sig_type = init_val.ty
+        elif sig_type.kind != init_val.ty.kind:
+            raise ValueError("signal initializer does not match its payload type")
+        sig_ty = MIRType(TypeInfo(kind=TypeKind.SIGNAL, args=[sig_type.type_info]))
+        dest = self._make_value(ty=sig_ty, prefix="sig")
         self._emit(SignalInit(dest=dest, signal_type=sig_type, initial_val=init_val))
         self._define_var(decl.name, dest, mutable=decl.mutable)
 
@@ -4113,9 +4130,7 @@ class MIRLowerer:
 
         # Check if this is a signal .value access
         if expr.method == "value" and not args:
-            dest = self._make_value()
-            self._emit(SignalGet(dest=dest, signal=obj))
-            return dest
+            return self._lower_signal_get(obj)
 
         # Tensor reshape (v5.41.0 Ts.1 → v5.45.0 Ts.2.B) and tensor view
         # (v5.45.0 Ts.2.B). Both route to refcount-aliased shared-data
@@ -4315,9 +4330,7 @@ class MIRLowerer:
 
         # Check for signal .value — only if the object is actually a signal type
         if expr.field_name == "value" and obj.ty.kind == TypeKind.SIGNAL:
-            dest = self._make_value()
-            self._emit(SignalGet(dest=dest, signal=obj))
-            return dest
+            return self._lower_signal_get(obj)
 
         # Infer field type from struct definition
         field_ty = self._infer_field_type(obj.ty, expr.field_name)
@@ -5199,12 +5212,98 @@ class MIRLowerer:
         synthetic = ConstructExpr(name=struct_name, fields=full_fields)
         return self._lower_construct(synthetic)
 
+    def _lower_signal_get(self, signal: Value) -> Value:
+        args = signal.ty.type_info.args if signal.ty.kind == TypeKind.SIGNAL else []
+        dest = self._make_value(ty=MIRType(args[0]) if args else mir_unknown())
+        self._emit(SignalGet(dest=dest, signal=signal))
+        return dest
+
     def _lower_signal_expr(self, expr: SignalExpr) -> Value:
-        """Lower signal expression: `signal(value)`."""
+        """A signal handle carries the type of its separately stored payload."""
+        if expr.is_computed:
+            return self._lower_computed_signal(expr.value)
         init_val = self._lower_expr(expr.value)
-        sig_ty = MIRType(TypeInfo(kind=TypeKind.SIGNAL))
+        sig_ty = MIRType(TypeInfo(kind=TypeKind.SIGNAL, args=[init_val.ty.type_info]))
         dest = self._make_value(ty=sig_ty)
-        self._emit(SignalInit(dest=dest, signal_type=sig_ty, initial_val=init_val))
+        self._emit(SignalInit(dest=dest, signal_type=init_val.ty, initial_val=init_val))
+        return dest
+
+    def _lower_computed_signal(self, body: Block | Expr) -> Value:
+        """Lower a pure scalar expression to a typed helper over signal handles."""
+        if isinstance(body, Block):
+            if len(body.stmts) != 1 or not isinstance(body.stmts[0], ExprStmt):
+                raise ValueError("computed signals require one scalar expression")
+            body = body.stmts[0].expr
+
+        # The callback context is local to the enclosing stack frame. One
+        # creation site must own one context until the signal is dropped.
+        scalar = {TypeKind.INT: "Int", TypeKind.FLOAT: "Float", TypeKind.BOOL: "Bool"}
+        if self._loop_header_stack or (
+            self._fn and self._fn.return_type.kind not in (*scalar, TypeKind.VOID)
+        ):
+            raise ValueError("computed signals require a local, non-loop scalar or void function")
+
+        captures: dict[str, Value] = {}
+
+        def collect(node: Expr) -> None:
+            if isinstance(node, (IntLiteral, FloatLiteral, BoolLiteral)):
+                return
+            if isinstance(node, BinaryExpr):
+                collect(node.left)
+                collect(node.right)
+                return
+            if isinstance(node, UnaryExpr):
+                collect(node.operand)
+                return
+            if isinstance(node, FieldAccessExpr) and node.field_name == "value":
+                source = node.object
+            elif isinstance(node, MethodCallExpr) and node.method == "value" and not node.args:
+                source = node.object
+            else:
+                raise ValueError("computed signals support scalar operations on signal.value")
+            if isinstance(source, Identifier):
+                value = self._lookup_var(source.name)
+                if value is not None and value.ty.kind == TypeKind.SIGNAL:
+                    args = value.ty.type_info.args
+                    if args and args[0].kind in scalar:
+                        captures[source.name] = value
+                        return
+            raise ValueError("computed signals require Int, Float or Bool signal dependencies")
+
+        collect(body)
+        params = [
+            Param(
+                name=name,
+                type_annotation=GenericType(
+                    name="Signal", args=[NamedType(name=scalar[val.ty.type_info.args[0].kind])]
+                ),
+            )
+            for name, val in captures.items()
+        ]
+        helper_name = f"__mn_signal_expr_{len(self._module.functions)}"
+        while helper_name in self._fn_return_types:
+            helper_name += "_"
+        helper = self._lower_fn(
+            FnDef(
+                name=helper_name,
+                params=params,
+                body=Block(stmts=[ReturnStmt(value=body)]),
+            )
+        )
+        result = helper.blocks[-1].instructions[-1]
+        if not isinstance(result, Return) or not result.val or result.val.ty.kind not in scalar:
+            raise ValueError("computed signal result must be Int, Float or Bool")
+        helper.return_type = result.val.ty
+        sig_ty = MIRType(TypeInfo(kind=TypeKind.SIGNAL, args=[helper.return_type.type_info]))
+        dest = self._make_value(ty=sig_ty)
+        self._emit(
+            SignalComputed(
+                dest=dest,
+                compute_fn=helper.name,
+                deps=list(captures.values()),
+                val_size=1 if helper.return_type.kind == TypeKind.BOOL else 8,
+            )
+        )
         return dest
 
     def _lower_assign(self, expr: AssignExpr) -> Value:
@@ -5234,6 +5333,19 @@ class MIRLowerer:
             obj = self._lower_expr(expr.target.object)
             # Signal .value assignment → emit SignalSet for reactivity
             if expr.target.field_name == "value" and obj.ty.kind == TypeKind.SIGNAL:
+                # The runtime copies the original slot width. Do not pass an
+                # incompatible value, even when semantic checks are disabled.
+                args = obj.ty.type_info.args
+                if args and args[0].kind != val.ty.kind:
+                    raise ValueError("signal assignment does not match its payload type")
+                if expr.op != "=":
+                    op = _BINOP_MAP.get(expr.op[:-1])
+                    if op is None or val.ty.kind not in (TypeKind.INT, TypeKind.FLOAT):
+                        raise ValueError("unsupported compound signal assignment")
+                    old = self._lower_signal_get(obj)
+                    updated = self._make_value(ty=old.ty)
+                    self._emit(BinOp(dest=updated, op=op, lhs=old, rhs=val))
+                    val = updated
                 self._emit(SignalSet(signal=obj, val=val))
                 return val
             self._emit(FieldSet(obj=obj, field_name=expr.target.field_name, val=val))

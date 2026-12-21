@@ -21,8 +21,10 @@ EXECUTABLE_GOLDENS = (
     "01_hello",
     "02_arithmetic",
     "07_enum_match",
+    "11_closure",
     "14_nested_struct",
     "26_generics",
+    "28_traits",
     "29_generic_impl",
     "30_nested_generics",
     "31_generic_multi",
@@ -58,12 +60,18 @@ def check_goldens(compiler: Path, directory: Path, runtime: Path) -> dict[str, i
     sources = sorted((ROOT / "tests/golden").glob("*.mn"))
     if not sources:
         raise RuntimeError("golden corpus is empty")
+    expected_dir = ROOT / "tests/integration/expected"
+    required = set(EXECUTABLE_GOLDENS)
+    required.update(path.stem for path in expected_dir.glob("*.expected"))
+    missing = required.difference(source.stem for source in sources)
+    if missing:
+        raise RuntimeError(f"missing executable golden sources: {sorted(missing)}")
     executed = 0
     for source in sources:
         ir = directory / (source.stem + ".ll")
         run_checked([str(compiler), "emit-llvm", str(source)], ir, timeout=60)
         validate_ir(ir)
-        if source.stem in EXECUTABLE_GOLDENS:
+        if source.stem in required:
             executable = directory / source.stem
             run_checked(
                 [
@@ -81,12 +89,10 @@ def check_goldens(compiler: Path, directory: Path, runtime: Path) -> dict[str, i
             )
             output = directory / (source.stem + ".stdout")
             run_checked([str(executable)], output, timeout=30)
-            expected = ROOT / "tests/integration/expected" / (source.stem + ".expected")
-            if output.read_text().strip() != expected.read_text().strip():
+            expected = expected_dir / (source.stem + ".expected")
+            if output.read_text() != expected.read_text():
                 raise RuntimeError(f"wrong executable output: {source.stem} via {compiler}")
             executed += 1
-    if executed != len(EXECUTABLE_GOLDENS):
-        raise RuntimeError("one or more executable golden fixtures are missing")
     return {"llvm_valid": len(sources), "executed": executed}
 
 
@@ -133,7 +139,9 @@ def main() -> int:
         validate_ir(stage2)
         stage2_object = work / "stage2.o"
         run_checked(
-            ["clang", "-O2", "-c", str(stage2), "-o", str(stage2_object)], work / "compile.log", 1800
+            ["clang", "-O2", "-c", str(stage2), "-o", str(stage2_object)],
+            work / "compile.log",
+            1800,
         )
         successor = work / "mnc-stage2"
         # The compiler exports void mn_main(), whereas the application wrapper

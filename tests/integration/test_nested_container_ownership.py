@@ -24,6 +24,119 @@ pytest_plugins = ["tests.integration.test_map_return_ownership"]
 ROOT = Path(__file__).resolve().parents[2]
 
 CASES = {
+    # A second list takes the parameter over the native by-reference limit.
+    # Appending to either kind of parameter must preserve the caller's view.
+    **{
+        f"parameter-push-{mode}": (
+            f"""
+struct Buffer:
+    lines: List<String>
+    {field}
+
+fn append(buf: Buffer, text: String) -> Buffer:
+    buf.lines.push(text)
+    return buf
+
+fn main():
+    let lines: List<String> = ["start"]
+    let initial: Buffer = new Buffer {{ lines: lines{initializer} }}
+    let one: Buffer = append(initial, "first")
+    let two: Buffer = append(one, "second")
+    print(len(initial.lines))
+    print(one.lines[1])
+    print(two.lines[2])
+""",
+            "1\nfirst\nsecond\n",
+        )
+        for mode, field, initializer in [
+            ("value", "", ""),
+            ("reference", "other: List<String>", ", other: lines"),
+        ]
+    },
+    # Unlike a push through buf.lines, a push on a local copy must leave
+    # the old field live until the explicit assignment replaces it.
+    "parameter-push-writeback": (
+        """
+struct Buffer:
+    lines: List<String>
+
+fn append(buf: Buffer, text: String) -> Buffer:
+    let mut viewed: List<String> = buf.lines
+    viewed.push(text)
+    buf.lines = viewed
+    return buf
+
+fn main():
+    let lines: List<String> = ["start"]
+    let initial: Buffer = new Buffer { lines: lines }
+    let one: Buffer = append(initial, "first")
+    let two: Buffer = append(one, "second")
+    print(len(initial.lines))
+    print(one.lines[1])
+    print(two.lines[2])
+""",
+        "1\nfirst\nsecond\n",
+    ),
+    # A saved loop label must survive both field replacement and restoration
+    # of the surrounding state, as in the native compiler's lower_for.
+    "string-field-snapshot": (
+        """
+struct Record:
+    name: String
+fn name(n: Int) -> String:
+    return "x" + str(n)
+fn make(n: Int) -> Record:
+    return new Record { name: name(n) }
+fn main():
+    let mut record: Record = make(0)
+    let saved: String = name(1)
+    let previous: String = record.name
+    record.name = saved
+    record = make(2)
+    print(previous)
+    print(saved)
+    print(record.name)
+""",
+        "x0\nx1\nx2\n",
+    ),
+    # Same extract, mutate, replace, writeback sequence used by emit_instr.
+    "block-writeback": (
+        """
+struct Block:
+    label: String
+    steps: List<String>
+
+struct State:
+    blocks: List<Block>
+
+fn append_step(input: State, text: String) -> State:
+    let mut updated: State = input
+    let block: Block = input.blocks[0]
+    let mut steps: List<String> = block.steps
+    steps.push(text)
+    let changed: Block = new Block { label: block.label, steps: steps }
+    let mut blocks: List<Block> = updated.blocks
+    blocks[0] = changed
+    updated.blocks = blocks
+    return updated
+
+fn main():
+    let steps: List<String> = []
+    let first: Block = new Block { label: "entry", steps: steps }
+    let mut items: List<Block> = []
+    items.push(first)
+    let initial: State = new State { blocks: items }
+    let one: State = append_step(initial, "first")
+    let two: State = append_step(one, "second")
+    let a: Block = initial.blocks[0]
+    let b: Block = one.blocks[0]
+    let c: Block = two.blocks[0]
+    print(len(a.steps))
+    print(len(b.steps))
+    print(len(c.steps))
+""",
+        "0\n1\n2\n",
+    ),
     "string-loop": (
         """
 fn score() -> Int:
