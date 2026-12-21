@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [5.55.0] - 2026-12-21
+
+### Fixed
+
+- Both compilers and the bootstrap C backend now send typed messages to a
+  local agent's `handle` method and receive its replies in order.
+  They close the worker on return
+  and preserve saved String replies across loop iterations.
+- The self-hosted compiler now tracks scalar signal types and dependencies.
+  Writes through aliases invalidate chained computations, including those
+  that change the result type.
+- The native scheduler distinguishes borrowed Python message tokens from
+  owned worker messages. Shutdown joins the thread and releases unread
+  messages according to their ownership. The shared runtime build includes
+  its core dependencies.
+
 ## [5.54.2] - 2026-10-06
 
 ### Changed
@@ -13339,7 +13355,8 @@ The v4.0.0 release marks Mapanare as production-ready. All v3.x milestones are c
 - **Tensor operations** (`tensor.py`) — experimental
 - `CONTRIBUTING.md`, `LICENSE` (MIT), and project scaffolding
 
-[Unreleased]: https://github.com/Mapanare-Research/Mapanare/compare/v5.54.2...HEAD
+[Unreleased]: https://github.com/Mapanare-Research/Mapanare/compare/v5.55.0...HEAD
+[5.55.0]: https://github.com/Mapanare-Research/Mapanare/compare/v5.54.2...v5.55.0
 [5.54.2]: https://github.com/Mapanare-Research/Mapanare/compare/v5.54.1...v5.54.2
 [5.54.1]: https://github.com/Mapanare-Research/Mapanare/compare/v5.54.0...v5.54.1
 [5.54.0]: https://github.com/Mapanare-Research/Mapanare/compare/v5.53.0...v5.54.0

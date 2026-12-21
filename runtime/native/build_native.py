@@ -1,19 +1,18 @@
-"""Build the Mapanare native runtime shared library.
-
-Uses cffi to compile mapanare_runtime.c into a loadable shared library.
-Falls back to direct compiler invocation if cffi ABI mode is used.
-"""
+"""Build the native scheduler and its core dependencies for the ctypes bridge."""
 
 from __future__ import annotations
 
 import os
 import platform
+import shutil
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 NATIVE_DIR = Path(__file__).parent
 SRC = NATIVE_DIR / "mapanare_runtime.c"
+CORE_SRC = NATIVE_DIR / "mapanare_core.c"
 
 
 def _lib_name() -> str:
@@ -36,19 +35,31 @@ def build() -> Path:
     out = lib_path()
     system = platform.system()
 
-    if system == "Windows":
-        # Try MSVC first via a Developer Command Prompt helper
-        _build_msvc(out)
+    cc = os.environ.get("CC")
+    if system == "Windows" and not cc:
+        # The scheduler uses GNU atomic builtins. Prefer a compatible driver
+        # when available, including clang-cl with the Visual Studio SDK.
+        cc = shutil.which("clang-cl") or shutil.which("clang") or shutil.which("gcc") or "cl"
+    if system == "Windows" and cc and Path(cc).stem.lower() in {"cl", "clang-cl"}:
+        _build_msvc(out, cc)
     else:
-        _build_gcc(out)
+        _build_gcc(out, cc or "cc")
 
     if not out.exists():
         raise RuntimeError(f"Build failed — {out} not found")
     return out
 
 
-def _build_msvc(out: Path) -> None:
-    """Compile with MSVC cl.exe."""
+def _build_msvc(out: Path, cc: str) -> None:
+    """Compile using the Visual Studio SDK."""
+    flags = ["/nologo", "/std:c11", "/O2", "/LD", "/D_CRT_SECURE_NO_WARNINGS"]
+    args = [*flags, str(SRC), str(CORE_SRC), f"/Fe:{out}", "/link", "/DLL", "/IMPLIB:runtime.lib"]
+    if Path(cc).stem.lower() == "clang-cl":
+        # Clang discovers the Visual Studio SDK independently.
+        with tempfile.TemporaryDirectory(dir=out.parent) as work:
+            subprocess.run([cc, *args], check=True, cwd=work)
+        return
+
     # Find vcvarsall.bat
     _vs_base = r"C:\Program Files\Microsoft Visual Studio"
     _vs_x86 = r"C:\Program Files (x86)\Microsoft Visual Studio"
@@ -68,33 +79,24 @@ def _build_msvc(out: Path) -> None:
     if vcvars is None:
         raise RuntimeError("Cannot find vcvarsall.bat — install Visual Studio Build Tools")
 
-    src = str(SRC).replace("/", "\\")
-    dll = str(out).replace("/", "\\")
-
-    # Build command: set up MSVC env, compile as DLL
-    cmd = (
-        f'"{vcvars}" x64 && '
-        f"cl /nologo /O2 /LD /D_CRT_SECURE_NO_WARNINGS "
-        f'"{src}" /Fe:"{dll}" /link /DLL'
-    )
-
-    subprocess.run(cmd, shell=True, check=True, cwd=str(NATIVE_DIR))
-
-    # Clean up intermediate files
-    for ext in [".obj", ".lib", ".exp"]:
-        p = NATIVE_DIR / f"mapanare_runtime{ext}"
-        if p.exists():
-            p.unlink()
+    cmd = f'"{vcvars}" x64 && cl {subprocess.list2cmdline(args)}'
+    with tempfile.TemporaryDirectory(dir=out.parent) as work:
+        subprocess.run(cmd, shell=True, check=True, cwd=work)
 
 
-def _build_gcc(out: Path) -> None:
+def _build_gcc(out: Path, cc: str) -> None:
     """Compile with GCC/Clang."""
-    cc = os.environ.get("CC", "cc")
-    flags = ["-O2", "-shared", "-fPIC", "-pthread"]
-    if platform.system() == "Darwin":
-        flags.append("-dynamiclib")
+    system = platform.system()
+    flags = ["-O2", "-dynamiclib" if system == "Darwin" else "-shared"]
+    if system != "Windows":
+        flags.extend(["-fPIC", "-pthread"])
+    if system == "Linux":
+        # Catch missing runtime dependencies at link time instead of at CDLL load.
+        flags.append("-Wl,-z,defs")
 
-    cmd = [cc] + flags + [str(SRC), "-o", str(out)]
+    cmd = [cc, *flags, str(SRC), str(CORE_SRC), "-o", str(out)]
+    if system != "Windows":
+        cmd.append("-lm")
     subprocess.run(cmd, check=True)
 
 

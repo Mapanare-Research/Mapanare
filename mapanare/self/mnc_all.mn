@@ -2559,15 +2559,14 @@ fn parse_impl_def(tokens: List<Token>, pos: Int, filename: String) -> DefResult:
     return new_def_result(Definition::ImplDef(target, trait_name, methods), p)
 
 // ---------------------------------------------------------------------------
-// Agent definition (brace-skip for bootstrap)
+// Agent definition
 // ---------------------------------------------------------------------------
 
 fn parse_agent_def(tokens: List<Token>, pos: Int, filename: String) -> DefResult:
-    // Pre-create typed empty lists for AgentDefData constructor
-    let no_inputs: List<AgentInput> = []
-    let no_outputs: List<AgentOutput> = []
-    let no_state: List<Stmt> = []
-    let no_methods: List<FnDefData> = []
+    let mut inputs: List<AgentInput> = []
+    let mut outputs: List<AgentOutput> = []
+    let mut state: List<Stmt> = []
+    let mut methods: List<FnDefData> = []
     let no_adecs: List<Decorator> = []
     let mut p: Int = pos
     let mut is_pub: Bool = false
@@ -2578,21 +2577,35 @@ fn parse_agent_def(tokens: List<Token>, pos: Int, filename: String) -> DefResult
     let name: String = peek_value(tokens, p)
     p = p + 1
     p = expect(tokens, p, "LBRACE")
-    let mut depth: Int = 1
-    for _ in 0..100000:
-        if p >= len(tokens):
-            let ad_eof: AgentDefData = new_agent_def_data(name, is_pub, no_inputs, no_outputs, no_state, no_methods, no_adecs)
-            return new_def_result(Definition::AgentDef(ad_eof), p)
+    for _ in 0..len(tokens):
+        p = skip_semis(tokens, p)
         let tt: String = peek_type(tokens, p)
-        if tt == "LBRACE": depth = depth + 1
         if tt == "RBRACE":
-            depth = depth - 1
-            if depth == 0:
-                p = p + 1
-                let ad_close: AgentDefData = new_agent_def_data(name, is_pub, no_inputs, no_outputs, no_state, no_methods, no_adecs)
-                return new_def_result(Definition::AgentDef(ad_close), p)
-        p = p + 1
-    let ad_end: AgentDefData = new_agent_def_data(name, is_pub, no_inputs, no_outputs, no_state, no_methods, no_adecs)
+            let data: AgentDefData = new_agent_def_data(name, is_pub, inputs, outputs, state, methods, no_adecs)
+            return new_def_result(Definition::AgentDef(data), p + 1)
+        if tt == "KW_INPUT" || tt == "KW_OUTPUT":
+            let channel: String = peek_value(tokens, p + 1)
+            p = expect(tokens, p + 2, "COLON")
+            let tr: TypeResult = parse_type_expr(tokens, p, filename)
+            if tt == "KW_INPUT":
+                let inp: AgentInput = new AgentInput { span: new_span(0, 0, 0, 0), name: channel, type_annotation: tr.type_expr }
+                inputs.push(inp)
+            else:
+                let out: AgentOutput = new AgentOutput { span: new_span(0, 0, 0, 0), name: channel, type_annotation: tr.type_expr }
+                outputs.push(out)
+            p = tr.pos
+        else if tt == "KW_FN" || tt == "KW_PUB":
+            let method: FnDataResult = parse_fn_def_as_data(tokens, p, filename)
+            methods.push(method.data)
+            p = method.pos
+        else if tt == "KW_LET":
+            let binding: StmtResult = parse_let_stmt(tokens, p, filename)
+            state.push(binding.stmt)
+            p = binding.pos
+        else:
+            __mn_str_eprint("error: expected an agent channel, binding or method in " + name + "\n")
+            __mn_exit(1)
+    let ad_end: AgentDefData = new_agent_def_data(name, is_pub, inputs, outputs, state, methods, no_adecs)
     return new_def_result(Definition::AgentDef(ad_end), p)
 
 // ---------------------------------------------------------------------------
@@ -3709,6 +3722,12 @@ fn parse_signal_expr(tokens: List<Token>, pos: Int, filename: String) -> ExprRes
 
     if peek_type(tokens, p) == "LBRACE":
         let br: BlockResult = parse_block(tokens, p, filename)
+        if len(br.block.stmts) == 1:
+            let stmt: Stmt = br.block.stmts[0]
+            if stmt_kind(stmt) == "expr_stmt":
+                return new_expr_result(Expr::SignalVal(stmt_expr(stmt), true), br.pos)
+        __mn_str_eprint("error: computed signals require one scalar expression\n")
+        __mn_exit(1)
         return new_expr_result(Expr::SignalVal(Expr::NoneLit, true), br.pos)
 
     return new_expr_result(Expr::NoneLit, p)
@@ -4474,6 +4493,9 @@ fn types_compatible(a: TypeInfo, b: TypeInfo) -> Bool:
             return true
         return false
     if a.name != b.name: return false
+    // A handle's payload width is fixed by the runtime allocation.
+    if a.name == "Signal" && len(a.args) == 1 && len(b.args) == 1:
+        return types_compatible(a.args[0], b.args[0])
     return true
 
 fn is_numeric_type(name: String) -> Bool:
@@ -4651,6 +4673,8 @@ fn infer_expr(st: SemState, expr: Expr) -> InferResult:
                 // unknown_type and `view[i, j] = val` multi-index writes fail
                 // semantic ("multi-index not supported for UNKNOWN").
                 let m_name: String = expr_method_name(expr)
+                if m_name == "value" && len(args) == 0 && obj_r.type_info.name == "Signal" && len(obj_r.type_info.args) == 1:
+                    return new_infer_result(obj_r.type_info.args[0], st_method)
                 if obj_r.type_info.name == "Tensor":
                     if m_name == "view" || m_name == "reshape":
                         return new_infer_result(obj_r.type_info, st_method)
@@ -4665,6 +4689,8 @@ fn infer_expr(st: SemState, expr: Expr) -> InferResult:
         let obj_r_field: InferResult = infer_expr(st, expr_field_obj(expr))
         // v4.53.0: cascade suppression — ERROR receiver propagates
         if type_is_error(obj_r_field.type_info): return new_infer_result(error_type(), obj_r_field.st)
+        if expr_field_name(expr) == "value" && obj_r_field.type_info.name == "Signal" && len(obj_r_field.type_info.args) == 1:
+            return new_infer_result(obj_r_field.type_info.args[0], obj_r_field.st)
         return new_infer_result(unknown_type(), obj_r_field.st)
 
     if ek == "namespace_access":
@@ -4881,7 +4907,8 @@ fn infer_expr(st: SemState, expr: Expr) -> InferResult:
 
     if ek == "signal_val":
         let vr_signal: InferResult = infer_expr(st, expr_signal_inner(expr))
-        let args_signal: List<TypeInfo> = []
+        let mut args_signal: List<TypeInfo> = []
+        args_signal.push(vr_signal.type_info)
         return new_infer_result(make_generic_type("Signal", args_signal), vr_signal.st)
 
     if ek == "assign": return check_assign_expr(st, expr_assign_target(expr), expr_assign_op(expr), expr_assign_value(expr))
@@ -5220,6 +5247,15 @@ fn check_assign_expr(st: SemState, target: Expr, op: String, value: Expr) -> Inf
             _ =>:
                 let st_assign_undef: SemState = add_error_here(vr.st, "Undefined variable '" + name + "'")
                 return new_infer_result(void_type(), st_assign_undef)
+    if expr_kind(target) == "field_access":
+        if expr_field_name(target) == "value":
+            let owner: InferResult = infer_expr(vr.st, expr_field_obj(target))
+            if owner.type_info.name == "Signal" && len(owner.type_info.args) == 1:
+                let actual: String = vr.type_info.name
+                let expected: String = owner.type_info.args[0].name
+                if !type_should_skip(actual) && !type_should_skip(expected) && actual != expected:
+                    return new_infer_result(void_type(), add_error_here(owner.st, "Cannot assign " + actual + " to signal of type " + expected))
+            return new_infer_result(void_type(), owner.st)
     // Field or index target — infer both sides
     let tr: InferResult = infer_expr(vr.st, target)
     return new_infer_result(void_type(), tr.st)
@@ -6439,6 +6475,10 @@ pub fn map_copies_inputs(key_kind: Int, val_kind: Int) -> Bool:
 pub fn list_copies_inputs(elem_kind: Int) -> Bool:
     return elem_kind == TK_STRING() || elem_kind == TK_LIST() || elem_kind == TK_STRUCT()
 fn mir_signal() -> MIRType: return new_mir_type("Signal", TK_SIGNAL())
+fn mir_signal_of(payload: MIRType) -> MIRType:
+    let mut t: MIRType = mir_signal()
+    t.args.push(payload)
+    return t
 fn mir_range() -> MIRType: return new_mir_type("Range", TK_RANGE())
 fn mir_fn_type() -> MIRType: return new_mir_type("<fn>", TK_FN())
 
@@ -6569,6 +6609,8 @@ enum Instruction:
     // coroutine to completion via __mn_coro_scheduler_run, then extract T.
     AwaitSuspend(Value, Value)
     BlockOn(Value, Value)
+    // Typed scalar helper and the distinct signal handles it reads.
+    SignalComputed(Value, String, List<Value>)
 
 // ---------------------------------------------------------------------------
 // Basic block
@@ -6653,8 +6695,10 @@ struct AgentInfo:
     inputs: List<String>
     outputs: List<String>
     method_names: List<String>
+    input_type: MIRType
+    output_type: MIRType
 
-fn new_agent_info(name: String, inputs: List<String>, outputs: List<String>, methods: List<String>) -> AgentInfo = new AgentInfo { name: name, inputs: inputs, outputs: outputs, method_names: methods }
+fn new_agent_info(name: String, inputs: List<String>, outputs: List<String>, methods: List<String>, input_type: MIRType, output_type: MIRType) -> AgentInfo = new AgentInfo { name: name, inputs: inputs, outputs: outputs, method_names: methods, input_type: input_type, output_type: output_type }
 
 struct PipeInfo:
     name: String
@@ -6820,6 +6864,7 @@ pub fn instr_kind(i: Instruction) -> String:
         AgentSend(_, _, _) => return "agent_send"
         AgentSync(_, _, _) => return "agent_sync"
         SignalInit(_, _, _) => return "signal_init"
+        SignalComputed(_, _, _) => return "signal_computed"
         SignalGet(_, _) => return "signal_get"
         SignalSet(_, _) => return "signal_set"
         StreamOp(_, _, _, _) => return "stream_op"
@@ -6861,6 +6906,7 @@ pub fn instr_dest(i: Instruction) -> Value:
         AgentSpawn(d, _, _) => return d
         AgentSync(d, _, _) => return d
         SignalInit(d, _, _) => return d
+        SignalComputed(d, _, _) => return d
         SignalGet(d, _) => return d
         StreamOp(d, _, _, _) => return d
         InterpConcat(d, _) => return d
@@ -7062,6 +7108,11 @@ pub fn instr_signal_type(i: Instruction) -> MIRType:
     match i { SignalInit(_, t, _) => return t, _ => return mir_void() }
 pub fn instr_signal_val(i: Instruction) -> Value:
     match i { SignalInit(_, _, v) => return v, _ => return void_value() }
+
+pub fn instr_signal_helper(i: Instruction) -> String:
+    match i { SignalComputed(_, name, _) => return name, _ => return "" }
+pub fn instr_signal_deps(i: Instruction) -> List<Value>:
+    match i { SignalComputed(_, _, deps) => return deps, _ => let empty: List<Value> = []; return empty }
 
 // SignalGet
 pub fn instr_signalget_sig(i: Instruction) -> Value:
@@ -7711,6 +7762,7 @@ fn register_nonenums(st: LowerState, defn: Definition) -> LowerState:
 
 fn register_definition(st: LowerState, defn: Definition) -> LowerState:
     let dk: String = def_kind(defn)
+    if dk == "agent_def": return register_agent(st, def_agent_data(defn))
     if dk == "struct_def":
         let sd: StructDefData = def_struct_data(defn)
         if len(sd.type_params) > 0:
@@ -8145,24 +8197,29 @@ fn lower_fn(st: LowerState, fn_def: FnDefData, name_prefix: String) -> LowerStat
 
     return s
 
+// Register channel signatures before lowering bodies, including callers
+// that precede their agent declaration in the source.
+fn register_agent(st: LowerState, data: AgentDefData) -> LowerState:
+    let mut s: LowerState = st
+    if len(data.state) != 0:
+        __mn_str_eprint("error: native workers require a stateless agent\n")
+        __mn_exit(1)
+    let mut method_names: List<String> = []
+    for i in 0..len(data.methods):
+        method_names.push(data.name + "_" + data.methods[i].name)
+    let mut input_ty: MIRType = mir_unknown()
+    let mut output_ty: MIRType = mir_unknown()
+    if len(data.inputs) == 1: input_ty = lower_resolve_type_checked(st, data.inputs[0].type_annotation)
+    if len(data.outputs) == 1: output_ty = lower_resolve_type_checked(st, data.outputs[0].type_annotation)
+    let info: AgentInfo = new_agent_info(data.name, extract_agent_input_names(data), extract_agent_output_names(data), method_names, input_ty, output_ty)
+    s.module = module_push_agent(s.module, info)
+    return s
+
 fn lower_agent(st: LowerState, data: AgentDefData) -> LowerState:
     let mut s: LowerState = st
-    let mut method_names: List<String> = []
-
-    // Lower each method
-    let mut i: Int = 0
-    for _ in 0..500:
-        if i >= len(data.methods):
-            let inputs: List<String> = extract_agent_input_names(data)
-            let outputs: List<String> = extract_agent_output_names(data)
-            let info: AgentInfo = new_agent_info(data.name, inputs, outputs, method_names)
-            s.module = module_push_agent(s.module, info)
-            return s
+    for i in 0..len(data.methods):
         let method: FnDefData = data.methods[i]
         s = lower_fn(s, method, data.name + "_")
-        let method_mir_name: String = data.name + "_" + method.name
-        method_names.push(method_mir_name)
-        i = i + 1
     return s
 
 fn extract_agent_input_names(data: AgentDefData) -> List<String>:
@@ -8272,7 +8329,7 @@ fn lower_stmt(st: LowerState, stmt: Stmt) -> LowerResult:
         let s_assert: LowerState = lower_assert(st, stmt_assert_expr(stmt), stmt_assert_msg(stmt))
         return new_lower_result(void_value(), s_assert)
     if sk == "signal_decl":
-        let s_sig: LowerState = lower_signal_decl(st, stmt_signal_name(stmt), stmt_signal_mutable(stmt), stmt_signal_type(stmt), stmt_signal_value(stmt))
+        let s_sig: LowerState = lower_signal_decl(st, stmt_signal_name(stmt), stmt_signal_mutable(stmt), stmt_signal_type(stmt), stmt_signal_value(stmt), stmt_signal_computed(stmt))
         return new_lower_result(void_value(), s_sig)
     if sk == "stream_decl":
         let s_strm: LowerState = lower_stream_decl(st, stmt_stream_name(stmt), stmt_stream_value(stmt))
@@ -8420,7 +8477,13 @@ fn lower_let(st_in: LowerState, name: String, mutable: Bool, type_ann: Option<Ty
             if expr_kind(value) == "map_lit" && len(expr_map_entries(value)) == 0:
                 st_hint.map_type_hint = type_ann
         _ => {}
-    let r: LowerResult = lower_expr(st_hint, value)
+    // Worker ownership is tied to the spawn site. A local let can borrow
+    // that handle, but it must not survive a return or a loop iteration.
+    let r: LowerResult = if expr_kind(value) == "spawn" {
+        lower_spawn(st_hint, expr_spawn_callee(value), expr_spawn_args(value))
+    } else {
+        lower_local_worker(st_hint, value)
+    }
     let mut s: LowerState = r.state
     s.expected_enum_name = prev_enum_hint
 
@@ -8443,7 +8506,7 @@ fn lower_let(st_in: LowerState, name: String, mutable: Bool, type_ann: Option<Ty
     match type_ann:
         Some(te) =>:
             let declared: MIRType = lower_resolve_type_checked(s, te)
-            if declared.kind != TK_UNKNOWN():
+            if declared.kind != TK_UNKNOWN() && val_ty.kind != TK_AGENT():
                 val_ty = declared
                 // Patch the value to carry the declared type (same SSA name, correct type)
                 val = new_value(r.value.name, declared)
@@ -8750,16 +8813,18 @@ fn lower_while(st: LowerState, cond: Expr, body: Block) -> LowerState:
 
     // Header: evaluate condition, branch
     s = set_block(s, header_idx)
-    let cond_r: LowerResult = lower_expr(s, cond)
-    s = cond_r.state
-    s = emit_instr(s, Instruction::Branch(cond_r.value, body_label, exit_label))
-
-    // Body: save loop context, lower body, jump to header
-    s = set_block(s, body_idx)
+    // The condition runs on every backedge too. In particular, creating
+    // a signal here would overwrite the same frame-owned slot each time.
     let old_header: String = s.loop_header_label
     let old_exit: String = s.loop_exit_label
     s.loop_header_label = header_label
     s.loop_exit_label = exit_label
+    let cond_r: LowerResult = lower_expr(s, cond)
+    s = cond_r.state
+    s = emit_instr(s, Instruction::Branch(cond_r.value, body_label, exit_label))
+
+    // Body: lower with the same loop context, then jump to the header.
+    s = set_block(s, body_idx)
     s = lower_push_scope(s)
     let body_result: LowerResult = lower_block(s, body)
     s = body_result.state
@@ -8829,13 +8894,15 @@ fn lower_assert(st: LowerState, cond_expr: Expr, msg: Option<String>) -> LowerSt
 // Signal / stream declarations
 // ---------------------------------------------------------------------------
 
-fn lower_signal_decl(st: LowerState, name: String, mutable: Bool, type_ann: Option<TypeExpr>, value: Expr) -> LowerState:
-    let init_r: LowerResult = lower_expr(st, value)
-    let sig_type: MIRType = lower_resolve_type_opt(type_ann)
-    let dest_r: LowerResult = make_value(init_r.state, mir_signal(), "sig")
-    let mut s: LowerState = emit_instr(dest_r.state, Instruction::SignalInit(dest_r.value, sig_type, init_r.value))
-    s = define_var(s, name, dest_r.value, mutable)
-    s
+fn lower_signal_decl(st: LowerState, name: String, mutable: Bool, type_ann: Option<TypeExpr>, value: Expr, computed: Bool) -> LowerState:
+    let mut ann: Option<TypeExpr> = none
+    match type_ann:
+        Some(payload) =>:
+            let mut args: List<TypeExpr> = []
+            args.push(payload)
+            ann = Some(TypeExpr::Generic("Signal", args))
+        _ => {}
+    return lower_let(st, name, mutable, ann, Expr::SignalVal(value, computed))
 
 fn lower_stream_decl(st: LowerState, name: String, value: Expr) -> LowerState:
     let r: LowerResult = lower_expr(st, value)
@@ -8879,7 +8946,11 @@ fn lower_expr(st: LowerState, expr: Expr) -> LowerResult:
         let s_none: LowerState = emit_instr(r_none.state, Instruction::WrapNone(r_none.value, mir_option()))
         return new_lower_result(r_none.value, s_none)
     if ek == "ident":
-        return lower_identifier(st, expr_ident_name(expr))
+        let binding: LowerResult = lower_identifier(st, expr_ident_name(expr))
+        if binding.value.ty.kind == TK_AGENT():
+            __mn_str_eprint("error: agent handles cannot escape their local binding\n")
+            __mn_exit(1)
+        return binding
     if ek == "binary":
         return lower_binary(st, expr_binary_left(expr), expr_binary_op(expr), expr_binary_right(expr))
     if ek == "chained_cmp":
@@ -8907,7 +8978,8 @@ fn lower_expr(st: LowerState, expr: Expr) -> LowerResult:
     if ek == "lambda":
         return lower_lambda(st, expr_lambda_params(expr), expr_lambda_body(expr))
     if ek == "spawn":
-        return lower_spawn(st, expr_spawn_callee(expr), expr_spawn_args(expr))
+        __mn_str_eprint("error: bind spawn to a local agent handle with let\n")
+        __mn_exit(1)
     if ek == "sync":
         return lower_sync(st, expr_sync_inner(expr))
     if ek == "await":
@@ -8969,6 +9041,8 @@ fn lower_expr(st: LowerState, expr: Expr) -> LowerResult:
         let s_err2: LowerState = emit_instr(s_err, Instruction::Move(r_err.value))
         return new_lower_result(dr_err.value, s_err2)
     if ek == "signal_val":
+        if expr_signal_computed(expr):
+            return lower_computed_signal(st, expr_signal_inner(expr))
         return lower_signal_expr(st, expr_signal_inner(expr))
     if ek == "assign":
         return lower_assign(st, expr_assign_target(expr), expr_assign_op(expr), expr_assign_value(expr))
@@ -10316,6 +10390,8 @@ fn map_method_return_type(method: String) -> MIRType:
 fn lower_method_call(st: LowerState, obj: Expr, method: String, arg_exprs: List<Expr>) -> LowerResult:
     let obj_r: LowerResult = lower_expr(st, obj)
     let mut s: LowerState = obj_r.state
+    if method == "value" && len(arg_exprs) == 0 && obj_r.value.ty.kind == TK_SIGNAL():
+        return lower_signal_read(s, obj_r.value)
 
     // Special handling for push: pass the list ALLOCA address (not the loaded value)
     // so the emitter can push directly to the alloca, avoiding copy semantics.
@@ -10558,9 +10634,7 @@ fn lower_field_access(st: LowerState, obj: Expr, field_name: String) -> LowerRes
 
     // Only emit SignalGet for actual signal types, not for struct .value fields
     if field_name == "value" && obj_r.value.ty.kind == TK_SIGNAL():
-        let dr_sig: LowerResult = make_value(obj_r.state, mir_unknown(), "t")
-        let s_sig: LowerState = emit_instr(dr_sig.state, Instruction::SignalGet(dr_sig.value, obj_r.value))
-        return new_lower_result(dr_sig.value, s_sig)
+        return lower_signal_read(obj_r.state, obj_r.value)
 
     // Resolve field type from struct registry
     let field_ty: MIRType = lookup_struct_field_type(obj_r.state, obj_r.value.ty.name, field_name)
@@ -11066,14 +11140,32 @@ fn lower_spawn(st: LowerState, callee: Expr, arg_exprs: List<Expr>) -> LowerResu
     let new_s: LowerState = emit_instr(dest_r.state, Instruction::AgentSpawn(dest_r.value, agent_ty, args))
     return new_lower_result(dest_r.value, new_s)
 
+fn agent_channel_type(st: LowerState, ty: MIRType, channel: String, sending: Bool) -> MIRType:
+    for i in 0..len(st.module.agents):
+        let info: AgentInfo = st.module.agents[i]
+        if info.name == ty.name:
+            if sending && len(info.inputs) == 1:
+                if channel == "" || info.inputs[0] == channel: return info.input_type
+            if !sending && len(info.outputs) == 1:
+                if channel == "" || info.outputs[0] == channel: return info.output_type
+    __mn_str_eprint("error: unknown or ambiguous agent channel " + ty.name + "." + channel + "\n")
+    __mn_exit(1)
+    return mir_unknown()
+
+fn lower_local_worker(st: LowerState, expr: Expr) -> LowerResult:
+    if expr_kind(expr) == "ident": return lower_identifier(st, expr_ident_name(expr))
+    return lower_expr(st, expr)
+
 fn lower_sync(st: LowerState, inner: Expr) -> LowerResult:
     if expr_kind(inner) == "field_access":
-        let obj_r: LowerResult = lower_expr(st, expr_field_obj(inner))
-        let dr_sync_fa: LowerResult = make_value(obj_r.state, mir_unknown(), "t")
+        let obj_r: LowerResult = lower_local_worker(st, expr_field_obj(inner))
+        let reply_ty: MIRType = agent_channel_type(obj_r.state, obj_r.value.ty, expr_field_name(inner), false)
+        let dr_sync_fa: LowerResult = make_value(obj_r.state, reply_ty, "t")
         let s_sync_fa: LowerState = emit_instr(dr_sync_fa.state, Instruction::AgentSync(dr_sync_fa.value, obj_r.value, expr_field_name(inner)))
         return new_lower_result(dr_sync_fa.value, s_sync_fa)
-    let val_r: LowerResult = lower_expr(st, inner)
-    let dr_sync_bare: LowerResult = make_value(val_r.state, mir_unknown(), "t")
+    let val_r: LowerResult = lower_local_worker(st, inner)
+    let bare_ty: MIRType = agent_channel_type(val_r.state, val_r.value.ty, "", false)
+    let dr_sync_bare: LowerResult = make_value(val_r.state, bare_ty, "t")
     let s_sync_bare: LowerState = emit_instr(dr_sync_bare.state, Instruction::AgentSync(dr_sync_bare.value, val_r.value, ""))
     return new_lower_result(dr_sync_bare.value, s_sync_bare)
 
@@ -11081,12 +11173,20 @@ fn lower_send(st: LowerState, target: Expr, value: Expr) -> LowerResult:
     let val_r: LowerResult = lower_expr(st, value)
 
     if expr_kind(target) == "field_access":
-        let obj_r: LowerResult = lower_expr(val_r.state, expr_field_obj(target))
+        let obj_r: LowerResult = lower_local_worker(val_r.state, expr_field_obj(target))
+        let expected_input: MIRType = agent_channel_type(obj_r.state, obj_r.value.ty, expr_field_name(target), true)
+        if val_r.value.ty.kind != expected_input.kind:
+            __mn_str_eprint("error: agent message type mismatch, expected " + expected_input.name + "\n")
+            __mn_exit(1)
         let s_field: LowerState = emit_instr(obj_r.state, Instruction::AgentSend(obj_r.value, expr_field_name(target), val_r.value))
         let dr_field: LowerResult = make_value(s_field, mir_void(), "t")
         let s2_field: LowerState = emit_instr(dr_field.state, Instruction::Const(dr_field.value, mir_void(), ""))
         return new_lower_result(dr_field.value, s2_field)
-    let target_r: LowerResult = lower_expr(val_r.state, target)
+    let target_r: LowerResult = lower_local_worker(val_r.state, target)
+    let expected_bare: MIRType = agent_channel_type(target_r.state, target_r.value.ty, "", true)
+    if val_r.value.ty.kind != expected_bare.kind:
+        __mn_str_eprint("error: agent message type mismatch, expected " + expected_bare.name + "\n")
+        __mn_exit(1)
     let s_plain: LowerState = emit_instr(target_r.state, Instruction::AgentSend(target_r.value, "", val_r.value))
     let dr_plain: LowerResult = make_value(s_plain, mir_void(), "t")
     let s2_plain: LowerState = emit_instr(dr_plain.state, Instruction::Const(dr_plain.value, mir_void(), ""))
@@ -11852,11 +11952,116 @@ fn lower_struct_new_into(st: LowerState, struct_name: String, arg_exprs: List<Ex
 // Signal expression lowering
 // ---------------------------------------------------------------------------
 
+fn signal_scalar(ty: MIRType) -> Bool:
+    return ty.kind == TK_INT() || ty.kind == TK_BOOL() || ty.kind == TK_FLOAT()
+
+fn signal_payload(ty: MIRType) -> MIRType:
+    if ty.kind == TK_SIGNAL() && len(ty.args) == 1:
+        return ty.args[0]
+    __mn_str_eprint("error: expected a signal with a known payload type\n")
+    __mn_exit(1)
+    return mir_unknown()
+
+fn lower_signal_read(st: LowerState, handle: Value) -> LowerResult:
+    let dest: LowerResult = make_value(st, signal_payload(handle.ty), "t")
+    let s: LowerState = emit_instr(dest.state, Instruction::SignalGet(dest.value, handle))
+    return new_lower_result(dest.value, s)
+
+fn lower_signal_write(st: LowerState, handle: Value, op: String, value: Value) -> LowerResult:
+    let payload: MIRType = signal_payload(handle.ty)
+    if payload.kind != value.ty.kind:
+        __mn_str_eprint("error: signal assignment does not match its payload type\n")
+        __mn_exit(1)
+    let mut s: LowerState = st
+    let mut result: Value = value
+    if op != "=":
+        let old: LowerResult = lower_signal_read(s, handle)
+        let dest: LowerResult = make_value(old.state, payload, "t")
+        let operation: Option<BinOpKind> = binop_from_str(strip_assign_op(op))
+        match operation:
+            Some(binop) =>:
+                result = dest.value
+                s = emit_instr(dest.state, Instruction::BinOp(result, binop, old.value, value))
+            _ =>:
+                __mn_str_eprint("error: unsupported compound signal assignment\n")
+                __mn_exit(1)
+    s = emit_instr(s, Instruction::SignalSet(handle, result))
+    return new_lower_result(result, s)
+
+// A creation site owns one handle and, for computed signals, one callback
+// context in the creating frame. Aliases borrow those resources.
+fn check_signal_scope(st: LowerState):
+    if st.loop_header_label != "" || (st.current_fn_ret.kind != TK_VOID() && !signal_scalar(st.current_fn_ret)):
+        __mn_str_eprint("error: signals require a local, non-loop scalar or void function\n")
+        __mn_exit(1)
+
 fn lower_signal_expr(st: LowerState, inner: Expr) -> LowerResult:
+    check_signal_scope(st)
     let init_r: LowerResult = lower_expr(st, inner)
-    let dest_r: LowerResult = make_value(init_r.state, mir_signal(), "t")
-    let s: LowerState = emit_instr(dest_r.state, Instruction::SignalInit(dest_r.value, mir_signal(), init_r.value))
-    new_lower_result(dest_r.value, s)
+    let payload: MIRType = init_r.value.ty
+    if !signal_scalar(payload):
+        __mn_str_eprint("error: native source and computed signals require Int, Float or Bool payloads\n")
+        __mn_exit(1)
+    let dest_r: LowerResult = make_value(init_r.state, mir_signal_of(payload), "t")
+    let s: LowerState = emit_instr(dest_r.state, Instruction::SignalInit(dest_r.value, payload, init_r.value))
+    return new_lower_result(dest_r.value, s)
+
+// Only capture explicitly read signal handles. The runtime subscribes to
+// each capture once, even if a computation reads it several times.
+fn signal_captures(body: Expr, names: List<String>) -> List<String>:
+    let kind: String = expr_kind(body)
+    if kind == "int_lit" || kind == "float_lit" || kind == "bool_lit": return names
+    if kind == "binary":
+        let left: List<String> = signal_captures(expr_binary_left(body), names)
+        return signal_captures(expr_binary_right(body), left)
+    if kind == "unary": return signal_captures(expr_unary_operand(body), names)
+    let mut name: String = ""
+    if kind == "field_access":
+        if expr_field_name(body) == "value": name = extract_ident_name(expr_field_obj(body))
+    if kind == "method_call":
+        if expr_method_name(body) == "value" && len(expr_method_args(body)) == 0:
+            name = extract_ident_name(expr_method_obj(body))
+    if name == "":
+        __mn_str_eprint("error: computed signals require scalar operations on signal.value\n")
+        __mn_exit(1)
+    let mut result: List<String> = names
+    if !list_contains_str(names, name): result.push(name)
+    return result
+
+fn lower_computed_signal(st: LowerState, body: Expr) -> LowerResult:
+    check_signal_scope(st)
+    let empty: List<String> = []
+    let names: List<String> = signal_captures(body, empty)
+    let mut deps: List<Value> = []
+    let mut params: List<Param> = []
+    let mut s: LowerState = st
+    for i in 0..len(names):
+        let dep: LowerResult = lower_identifier(s, names[i])
+        s = dep.state
+        if !signal_scalar(signal_payload(dep.value.ty)):
+            __mn_str_eprint("error: computed signals require Int, Float or Bool signal dependencies\n")
+            __mn_exit(1)
+        deps.push(dep.value)
+        let ann: TypeExpr = concrete_type_expr(dep.value.ty)
+        params.push(new Param { span: new_span(0, 0, 0, 0), name: names[i], type_annotation: Some(ann) })
+
+    // Lower the expression normally in an isolated function so the same
+    // operator rules determine the callback's result type as for a direct read.
+    let name: String = "__mn_signal_expr." + toString(len(s.module.functions))
+    let frame: LowerState = add_block(new_lower_state(name), "entry")
+    let bound: LowerState = bind_fn_params(frame, params)
+    let result: LowerResult = lower_expr(bound, body)
+    let ty: MIRType = result.value.ty
+    if !signal_scalar(ty):
+        __mn_str_eprint("error: computed signals require an Int, Float or Bool result\n")
+        __mn_exit(1)
+    let done: LowerState = emit_instr(result.state, Instruction::Return(Some(result.value)))
+    let mut helper: MIRFunction = new_mir_function(name, build_mir_params(frame, params), ty, empty, false)
+    helper.blocks = done.fn_blocks
+    s.module = module_push_function(s.module, helper)
+    let dest: LowerResult = make_value(s, mir_signal_of(ty), "t")
+    s = emit_instr(dest.state, Instruction::SignalComputed(dest.value, name, deps))
+    return new_lower_result(dest.value, s)
 
 // ---------------------------------------------------------------------------
 // Assignment lowering
@@ -11935,6 +12140,8 @@ fn lower_assign(st: LowerState, target: Expr, op: String, value: Expr) -> LowerR
         // can GEP+store directly to the struct field.
         let fa_obj: Expr = expr_field_obj(target)
         let obj_r_fa: LowerResult = lower_expr(s, fa_obj)
+        if expr_field_name(target) == "value" && obj_r_fa.value.ty.kind == TK_SIGNAL():
+            return lower_signal_write(obj_r_fa.state, obj_r_fa.value, op, val_r.value)
         let obj_alloca: Value = find_expr_alloca(obj_r_fa.state, fa_obj, obj_r_fa)
         s = emit_instr(obj_r_fa.state, Instruction::FieldSet(obj_alloca, expr_field_name(target), val_r.value))
         return new_lower_result(val_r.value, s)
@@ -12870,6 +13077,7 @@ fn format_instruction(inst: Instruction) -> String:
     if k == "agent_send": return "agent_send"
     if k == "agent_sync": return "agent_sync"
     if k == "signal_init": return d.name + " = signal_init " + format_type(instr_signal_type(inst)) + " " + instr_signal_val(inst).name
+    if k == "signal_computed": return d.name + " = signal_computed " + instr_signal_helper(inst)
     if k == "signal_get": return d.name + " = signal_get " + instr_signalget_sig(inst).name
     if k == "signal_set": return "signal_set " + instr_signalset_sig(inst).name + " = " + instr_signalset_val(inst).name
     if k == "stream_op": return "stream_op"
@@ -13994,8 +14202,16 @@ fn replace_uses_in_instr(inst: Instruction, old_name: String, new_name: String) 
         return Instruction::WrapOk(instr_dest(inst), replace_use(instr_wrap_val(inst), old_name, new_name))
     if ik == "wrap_err":
         return Instruction::WrapErr(instr_dest(inst), replace_use(instr_wrap_val(inst), old_name, new_name))
+    if ik == "signal_init":
+        return Instruction::SignalInit(instr_dest(inst), instr_signal_type(inst), replace_use(instr_signal_val(inst), old_name, new_name))
     if ik == "signal_get":
-        return Instruction::SignalGet(instr_dest(inst), replace_use(instr_agentsync_agent(inst), old_name, new_name))
+        return Instruction::SignalGet(instr_dest(inst), replace_use(instr_signalget_sig(inst), old_name, new_name))
+    if ik == "signal_computed":
+        let deps: List<Value> = instr_signal_deps(inst)
+        let mut replaced: List<Value> = []
+        for di in 0..len(deps):
+            replaced.push(replace_use(deps[di], old_name, new_name))
+        return Instruction::SignalComputed(instr_dest(inst), instr_signal_helper(inst), replaced)
     // Two-use instructions
     if ik == "binop":
         return Instruction::BinOp(instr_dest(inst), instr_binop_op(inst), replace_use(instr_binop_lhs(inst), old_name, new_name), replace_use(instr_binop_rhs(inst), old_name, new_name))
@@ -14010,7 +14226,7 @@ fn replace_uses_in_instr(inst: Instruction, old_name: String, new_name: String) 
     if ik == "index_set":
         return Instruction::IndexSet(replace_use(instr_indexset_obj(inst), old_name, new_name), replace_use(instr_indexset_idx(inst), old_name, new_name), replace_use(instr_indexset_val(inst), old_name, new_name))
     if ik == "signal_set":
-        return Instruction::SignalSet(replace_use(instr_agentsync_agent(inst), old_name, new_name), replace_use(instr_agentsend_val(inst), old_name, new_name))
+        return Instruction::SignalSet(replace_use(instr_signalset_sig(inst), old_name, new_name), replace_use(instr_signalset_val(inst), old_name, new_name))
     // Branch/switch — condition value
     if ik == "branch":
         return Instruction::Branch(replace_use(instr_branch_cond(inst), old_name, new_name), instr_branch_true(inst), instr_branch_false(inst))
@@ -14099,7 +14315,7 @@ fn replace_uses_in_instr(inst: Instruction, old_name: String, new_name: String) 
     if ik == "block_on":
         return Instruction::BlockOn(instr_dest(inst), replace_use(instr_block_on_future(inst), old_name, new_name))
     // For remaining rare types (agent_spawn, agent_send, agent_sync,
-    // signal_init, stream_op, tensor_init, map_init), keep as-is.
+    // stream_op, tensor_init, map_init), keep as-is.
     return inst
 
 // Clone a single instruction with renamed values
@@ -14405,6 +14621,15 @@ fn clone_instr_for_inline(inst: Instruction, prefix: String, renames: List<Const
         let new_dest: Value = rename_value(instr_dest(inst), prefix, renames)
         let new_val: Value = rename_value(instr_signal_val(inst), prefix, renames)
         result.push(Instruction::SignalInit(new_dest, instr_signal_type(inst), new_val))
+        return result
+
+    // SignalComputed — rename the captures, keeping the helper symbol.
+    if ik == "signal_computed":
+        let deps: List<Value> = instr_signal_deps(inst)
+        let mut renamed: List<Value> = []
+        for di in 0..len(deps):
+            renamed.push(rename_value(deps[di], prefix, renames))
+        result.push(Instruction::SignalComputed(rename_value(instr_dest(inst), prefix, renames), instr_signal_helper(inst), renamed))
         return result
 
     // SignalGet — dest + sig
@@ -15382,6 +15607,8 @@ struct EmitState:
     // *running* compiler emits IR for its own host.
     is_windows: Bool
     win_arch: Int
+    signal_slots: List<String>
+    agent_slots: List<String>
 
 fn new_emit_state(module_name: String) -> EmitState:
     let lines: List<String> = []
@@ -15415,7 +15642,9 @@ fn new_emit_state(module_name: String) -> EmitState:
     let owned_struct_string_indices: List<Int> = []
     let owned_struct_map_names: List<String> = []
     let owned_struct_map_indices: List<Int> = []
-    return new EmitState { lines: lines, counter: 0, functions: functions, structs: structs, module_name: module_name, str_counter: 0, str_globals: str_globals, current_ret_type: "void", enum_names: enum_names, enum_infos: enum_infos, enum_inline_slots: enum_inline_slots, str_owned: str_owned, list_owned: list_owned, boxed_owned: boxed_owned, tensor_owned: tensor_owned, moved_locals: moved_locals, entry_prelude_lines: entry_prelude_lines, entry_block_body: entry_block_body, in_entry_block: false, loop_depth: 0, str_owned_source: str_owned_source, list_owned_source: list_owned_source, boxed_owned_source: boxed_owned_source, tensor_owned_source: tensor_owned_source, map_owned: map_owned, map_owned_source: map_owned_source, fresh_struct_values: fresh_struct_values, boxed_payload_ty: boxed_payload_ty, owned_struct_names: owned_struct_names, owned_struct_list_indices: owned_struct_list_indices, owned_struct_string_names: owned_struct_string_names, owned_struct_string_indices: owned_struct_string_indices, owned_struct_map_names: owned_struct_map_names, owned_struct_map_indices: owned_struct_map_indices, current_ret_kind: 0, is_windows: false, win_arch: 0 }
+    let signal_slots: List<String> = []
+    let agent_slots: List<String> = []
+    return new EmitState { lines: lines, counter: 0, functions: functions, structs: structs, module_name: module_name, str_counter: 0, str_globals: str_globals, current_ret_type: "void", enum_names: enum_names, enum_infos: enum_infos, enum_inline_slots: enum_inline_slots, str_owned: str_owned, list_owned: list_owned, boxed_owned: boxed_owned, tensor_owned: tensor_owned, moved_locals: moved_locals, entry_prelude_lines: entry_prelude_lines, entry_block_body: entry_block_body, in_entry_block: false, loop_depth: 0, str_owned_source: str_owned_source, list_owned_source: list_owned_source, boxed_owned_source: boxed_owned_source, tensor_owned_source: tensor_owned_source, map_owned: map_owned, map_owned_source: map_owned_source, fresh_struct_values: fresh_struct_values, boxed_payload_ty: boxed_payload_ty, owned_struct_names: owned_struct_names, owned_struct_list_indices: owned_struct_list_indices, owned_struct_string_names: owned_struct_string_names, owned_struct_string_indices: owned_struct_string_indices, owned_struct_map_names: owned_struct_map_names, owned_struct_map_indices: owned_struct_map_indices, current_ret_kind: 0, is_windows: false, win_arch: 0, signal_slots: signal_slots, agent_slots: agent_slots }
 
 fn build_internal_struct_list() -> List<StructEntry>:
     let mut list: List<StructEntry> = []
@@ -15425,7 +15654,7 @@ fn build_internal_struct_list() -> List<StructEntry>:
     list.push(make_entry("StructEntry", ["name", "field_names", "field_types", "llvm_type"]))
     list.push(make_entry("MIRModule", ["name", "functions", "structs", "enums", "extern_fns", "agents", "pipes", "imports", "trait_names", "consts"]))
     list.push(make_entry("LowerState", ["module", "current_fn", "current_block_idx", "tmp_counter", "block_counter", "vars", "scope_stack", "impl_methods", "struct_fields", "enum_variants", "lambda_vars", "fn_blocks", "generic_fns", "generic_structs", "generic_enums", "loop_header_label", "loop_exit_label", "comp_type_hint", "map_type_hint", "struct_update_counter", "chain_compare_counter", "expected_enum_name", "current_fn_ret"]))
-    list.push(make_entry("EmitState", ["lines", "counter", "functions", "structs", "module_name", "str_counter", "str_globals", "current_ret_type", "enum_names", "enum_infos", "enum_inline_slots", "str_owned", "list_owned", "boxed_owned", "tensor_owned", "moved_locals", "entry_prelude_lines", "entry_block_body", "in_entry_block", "loop_depth", "str_owned_source", "list_owned_source", "boxed_owned_source", "tensor_owned_source", "map_owned", "map_owned_source", "fresh_struct_values", "boxed_payload_ty", "owned_struct_names", "owned_struct_list_indices", "owned_struct_string_names", "owned_struct_string_indices", "owned_struct_map_names", "owned_struct_map_indices", "current_ret_kind", "is_windows", "win_arch"]))
+    list.push(make_entry("EmitState", ["lines", "counter", "functions", "structs", "module_name", "str_counter", "str_globals", "current_ret_type", "enum_names", "enum_infos", "enum_inline_slots", "str_owned", "list_owned", "boxed_owned", "tensor_owned", "moved_locals", "entry_prelude_lines", "entry_block_body", "in_entry_block", "loop_depth", "str_owned_source", "list_owned_source", "boxed_owned_source", "tensor_owned_source", "map_owned", "map_owned_source", "fresh_struct_values", "boxed_payload_ty", "owned_struct_names", "owned_struct_list_indices", "owned_struct_string_names", "owned_struct_string_indices", "owned_struct_map_names", "owned_struct_map_indices", "current_ret_kind", "is_windows", "win_arch", "signal_slots", "agent_slots"]))
     list.push(make_entry("LowerResult", ["value", "state"]))
     list.push(make_entry("CompileResult", ["success", "ir_text", "errors"]))
     list.push(make_entry("MatchBuildResult", ["state", "arm_labels", "arm_indices", "cases_text", "default_label"]))
@@ -15440,7 +15669,7 @@ fn build_internal_struct_list() -> List<StructEntry>:
     list.push(make_entry("ImplEntry", ["key", "mir_name"]))
     list.push(make_entry("ImportInfo", ["path", "items"]))
     list.push(make_entry("ModuleConst", ["name", "type_name", "int_value", "str_value", "is_string"]))
-    list.push(make_entry("AgentInfo", ["name", "inputs", "outputs", "method_names"]))
+    list.push(make_entry("AgentInfo", ["name", "inputs", "outputs", "method_names", "input_type", "output_type"]))
     list.push(make_entry("PipeInfo", ["name", "stages"]))
     list.push(make_entry("MIRFunction", ["name", "params", "return_type", "blocks", "decorators", "is_public"]))
     list.push(make_entry("BasicBlock", ["label", "instructions"]))
@@ -15466,8 +15695,8 @@ fn register_all_internal_structs(st: EmitState) -> EmitState:
     s = register_internal_struct(s, "MIRModule", ["name", "functions", "structs", "enums", "extern_fns", "agents", "pipes", "imports", "trait_names", "consts"])
     // LowerState: module, current_fn, current_block_idx, tmp_counter, block_counter, vars, scope_stack, impl_methods, struct_fields, enum_variants, lambda_vars, fn_blocks, generic_fns, generic_structs, generic_enums, loop_header_label, loop_exit_label, comp_type_hint, map_type_hint, struct_update_counter, chain_compare_counter, expected_enum_name, current_fn_ret
     s = register_internal_struct(s, "LowerState", ["module", "current_fn", "current_block_idx", "tmp_counter", "block_counter", "vars", "scope_stack", "impl_methods", "struct_fields", "enum_variants", "lambda_vars", "fn_blocks", "generic_fns", "generic_structs", "generic_enums", "loop_header_label", "loop_exit_label", "comp_type_hint", "map_type_hint", "struct_update_counter", "chain_compare_counter", "expected_enum_name", "current_fn_ret"])
-    // EmitState: lines, counter, functions, structs, module_name, str_counter, str_globals, current_ret_type, enum_names, enum_infos, enum_inline_slots, str_owned, list_owned, boxed_owned, tensor_owned, moved_locals, entry_prelude_lines, entry_block_body, in_entry_block, loop_depth, str_owned_source, list_owned_source, boxed_owned_source, tensor_owned_source, map_owned, map_owned_source, boxed_payload_ty, owned_struct_names, owned_struct_list_indices, owned_struct_string_names, owned_struct_string_indices, owned_struct_map_names, owned_struct_map_indices, current_ret_kind, is_windows, win_arch
-    s = register_internal_struct(s, "EmitState", ["lines", "counter", "functions", "structs", "module_name", "str_counter", "str_globals", "current_ret_type", "enum_names", "enum_infos", "enum_inline_slots", "str_owned", "list_owned", "boxed_owned", "tensor_owned", "moved_locals", "entry_prelude_lines", "entry_block_body", "in_entry_block", "loop_depth", "str_owned_source", "list_owned_source", "boxed_owned_source", "tensor_owned_source", "map_owned", "map_owned_source", "fresh_struct_values", "boxed_payload_ty", "owned_struct_names", "owned_struct_list_indices", "owned_struct_string_names", "owned_struct_string_indices", "owned_struct_map_names", "owned_struct_map_indices", "current_ret_kind", "is_windows", "win_arch"])
+    // EmitState: lines, counter, functions, structs, module_name, str_counter, str_globals, current_ret_type, enum_names, enum_infos, enum_inline_slots, str_owned, list_owned, boxed_owned, tensor_owned, moved_locals, entry_prelude_lines, entry_block_body, in_entry_block, loop_depth, str_owned_source, list_owned_source, boxed_owned_source, tensor_owned_source, map_owned, map_owned_source, boxed_payload_ty, owned_struct_names, owned_struct_list_indices, owned_struct_string_names, owned_struct_string_indices, owned_struct_map_names, owned_struct_map_indices, current_ret_kind, is_windows, win_arch, signal_slots, agent_slots
+    s = register_internal_struct(s, "EmitState", ["lines", "counter", "functions", "structs", "module_name", "str_counter", "str_globals", "current_ret_type", "enum_names", "enum_infos", "enum_inline_slots", "str_owned", "list_owned", "boxed_owned", "tensor_owned", "moved_locals", "entry_prelude_lines", "entry_block_body", "in_entry_block", "loop_depth", "str_owned_source", "list_owned_source", "boxed_owned_source", "tensor_owned_source", "map_owned", "map_owned_source", "fresh_struct_values", "boxed_payload_ty", "owned_struct_names", "owned_struct_list_indices", "owned_struct_string_names", "owned_struct_string_indices", "owned_struct_map_names", "owned_struct_map_indices", "current_ret_kind", "is_windows", "win_arch", "signal_slots", "agent_slots"])
     // LowerResult: value, state
     s = register_internal_struct(s, "LowerResult", ["value", "state"])
     // CompileResult: success, ir_text, errors
@@ -15496,8 +15725,7 @@ fn register_all_internal_structs(st: EmitState) -> EmitState:
     s = register_internal_struct(s, "ImportInfo", ["path", "items"])
     // ModuleConst: name, type_name, int_value, str_value, is_string
     s = register_internal_struct(s, "ModuleConst", ["name", "type_name", "int_value", "str_value", "is_string"])
-    // AgentInfo: name, inputs, outputs, method_names
-    s = register_internal_struct(s, "AgentInfo", ["name", "inputs", "outputs", "method_names"])
+    s = register_internal_struct(s, "AgentInfo", ["name", "inputs", "outputs", "method_names", "input_type", "output_type"])
     // PipeInfo: name, stages
     s = register_internal_struct(s, "PipeInfo", ["name", "stages"])
     // MIRFunction: name, params, return_type, blocks, decorators, is_public
@@ -16332,9 +16560,6 @@ fn get_fn_attrs(name: String) -> String:
     if name == "mapanare_agent_recv_blocking": return " nounwind"
     if name == "mapanare_agent_stop": return " nounwind willreturn"
     if name == "mapanare_agent_destroy": return " nounwind willreturn"
-    if name == "__mn_agent_spawn": return " nounwind willreturn"
-    if name == "__mn_agent_send": return " nounwind willreturn"
-    if name == "__mn_agent_sync": return " nounwind willreturn"
     // -- Signal runtime --
     if name == "__mn_signal_get": return " nounwind"
     if name == "__mn_signal_set": return " nounwind willreturn"
@@ -16593,14 +16818,18 @@ fn declare_all_runtime(st: EmitState) -> EmitState:
     s = declare_runtime_fn(s, "__mn_tensor_step_slice", "ptr", "ptr, ptr, ptr, ptr, i64")
 
     // Agent runtime
-    s = declare_runtime_fn(s, "__mn_agent_spawn", "ptr", "ptr, ptr")
-    s = declare_runtime_fn(s, "__mn_agent_send", "void", "ptr, ptr, ptr")
-    s = declare_runtime_fn(s, "__mn_agent_sync", "ptr", "ptr, ptr")
+    s = declare_runtime_fn(s, "mapanare_agent_new_worker", "ptr", "ptr, i64")
+    s = declare_runtime_fn(s, "mapanare_agent_spawn_worker", "void", "ptr")
+    s = declare_runtime_fn(s, "mapanare_agent_send_copy", "void", "ptr, ptr, i64")
+    s = declare_runtime_fn(s, "mapanare_agent_recv_blocking_copy", "void", "ptr, ptr, i64")
+    s = declare_runtime_fn(s, "mapanare_agent_close", "void", "ptr")
 
     // Signal runtime
-    s = declare_runtime_fn(s, "__mn_signal_new", "ptr", "ptr")
+    s = declare_runtime_fn(s, "__mn_signal_new", "ptr", "ptr, i64")
+    s = declare_runtime_fn(s, "__mn_signal_computed", "ptr", "ptr, ptr, ptr, i64, i64")
     s = declare_runtime_fn(s, "__mn_signal_get", "ptr", "ptr")
     s = declare_runtime_fn(s, "__mn_signal_set", "void", "ptr, ptr")
+    s = declare_runtime_fn(s, "__mn_signal_free", "void", "ptr")
 
     // I/O builtins (v3.41.0)
     s = declare_runtime_fn(s, "__mn_read_line", llvm_string(), "")
@@ -17013,7 +17242,7 @@ fn emit_mir_by_kind(st: EmitState, inst: Instruction, kind: String) -> EmitState
         if call_dest.ty.kind == TK_STRING() || is_string_returning_builtin(call_fn_name):
             s_call = emit_track_string(s_call, call_dest.name)
         return s_call
-    if kind == "return": return emit_mir_return(st, instr_return_val(inst))
+    if kind == "return": return emit_mir_return(emit_agent_cleanup(st), instr_return_val(inst))
     if kind == "jump": return emit_line(st, emit_br(instr_jump_target(inst)))
     if kind == "branch": return emit_mir_branch(st, inst)
     if kind == "switch": return emit_mir_switch(st, instr_switch_tag(inst), instr_switch_cases(inst), instr_switch_default(inst))
@@ -17021,6 +17250,7 @@ fn emit_mir_by_kind(st: EmitState, inst: Instruction, kind: String) -> EmitState
     if kind == "agent_send": return emit_agent_send(st, instr_agentsend_agent(inst), instr_agentsend_channel(inst), instr_agentsend_val(inst))
     if kind == "agent_sync": return emit_agent_sync(st, instr_dest(inst), instr_agentsync_agent(inst), instr_agentsync_channel(inst))
     if kind == "signal_init": return emit_signal_init(st, instr_dest(inst), instr_signal_type(inst), instr_signal_val(inst))
+    if kind == "signal_computed": return emit_signal_computed(st, instr_dest(inst), instr_signal_helper(inst), instr_signal_deps(inst))
     if kind == "signal_get": return emit_signal_get(st, instr_dest(inst), instr_signalget_sig(inst))
     if kind == "signal_set": return emit_signal_set(st, instr_signalset_sig(inst), instr_signalset_val(inst))
     if kind == "stream_op": return emit_stream_op(st, instr_dest(inst), instr_streamop_kind(inst), instr_streamop_source(inst), instr_streamop_args(inst))
@@ -18668,6 +18898,15 @@ fn emit_load(st: EmitState, dest: Value, ptr: Value) -> EmitState:
 fn emit_store(st: EmitState, ptr: Value, val: Value) -> EmitState:
     let val_ty: String = resolve_type(st, val.ty)
     let ptr_ty: String = resolve_type(st, ptr.ty)
+    // The next sync can replace its String before another local finishes
+    // reading the previous reply. Give each loop store its own snapshot.
+    if st.loop_depth > 0 && len(st.agent_slots) > 0 && val.ty.kind == TK_STRING() && ptr.ty.kind == TK_STRING() && ptr.name.ends_with(".addr"):
+        let mut s: EmitState = st
+        let snapshot: String = "%agent.snapshot." + toString(s.counter)
+        s.counter = s.counter + 1
+        s = emit_rt_call(s, snapshot, llvm_string(), "__mn_str_copy", llvm_string() + " " + val.name)
+        s = emit_track_string(s, snapshot)
+        return emit_line(s, llvm_store(val_ty, snapshot, ptr.name))
     // A struct parameter is a shallow copy. Unlike a standalone borrowed
     // argument, its mutable list fields have local owner slots. Give each
     // slot a share before a push can detach it or replace the handle.
@@ -20626,6 +20865,18 @@ fn register_struct_owner_slots(st: EmitState, f: MIRFunction) -> EmitState:
         for ii in 0..len(bb.instructions):
             let inst: Instruction = bb.instructions[ii]
             let kind: String = instr_kind(inst)
+            // The creation site owns a handle. Stores and loads are aliases.
+            // Zeroing slots in the entry block covers untaken branches.
+            if kind == "agent_spawn":
+                let owner: String = instr_dest(inst).name + ".agent.owner"
+                s.agent_slots.push(owner)
+                s.entry_prelude_lines.push("  " + owner + " = alloca ptr, align 8")
+                s.entry_prelude_lines.push("  store ptr null, ptr " + owner)
+            if kind == "signal_init" || kind == "signal_computed":
+                let slot: String = instr_dest(inst).name + ".signal.owner"
+                s.signal_slots.push(slot)
+                s.entry_prelude_lines.push("  " + slot + " = alloca ptr, align 8")
+                s.entry_prelude_lines.push("  store ptr null, ptr " + slot)
             if kind == "call" || kind == "copy" || kind == "struct_init" || kind == "store":
                 let mut dest: Value = instr_dest(inst)
                 if kind == "store": dest = instr_store_ptr(inst)
@@ -21377,7 +21628,7 @@ fn ret_ty_is_aggregate(st: EmitState, ret_ty: String) -> Bool:
 
 fn emit_drop_glue(st: EmitState, ret_val: String, ret_ty: String) -> EmitState:
     // Fast path: no owners means nothing to drop.
-    if len(st.str_owned) == 0 && len(st.list_owned) == 0 && len(st.boxed_owned) == 0 && len(st.tensor_owned) == 0 && len(st.map_owned) == 0:
+    if len(st.str_owned) == 0 && len(st.list_owned) == 0 && len(st.boxed_owned) == 0 && len(st.tensor_owned) == 0 && len(st.map_owned) == 0 && len(st.signal_slots) == 0:
         return st
 
     // v5.6.9 Ve.3 — List return multi-level UAF: when the function returns
@@ -21405,6 +21656,13 @@ fn emit_drop_glue(st: EmitState, ret_val: String, ret_ty: String) -> EmitState:
         return st
 
     let mut s: EmitState = st
+    // Each computed signal unsubscribes from live dependencies on drop.
+    for offset in 0..len(st.signal_slots):
+        let slot: String = st.signal_slots[len(st.signal_slots) - offset - 1]
+        let ptr_name: String = "%signal.drop." + toString(s.counter)
+        s.counter = s.counter + 1
+        s = emit_line(s, "  " + ptr_name + " = load ptr, ptr " + slot)
+        s = emit_rt_call_void(s, "__mn_signal_free", "ptr " + ptr_name)
     let mut ret_str_ptrs: List<String> = []
     let mut ret_list_ptrs: List<String> = []
     let mut ret_box_ptrs: List<String> = []
@@ -21753,35 +22011,145 @@ fn emit_mir_switch(st: EmitState, tag: Value, cases_text: String, default_bb: St
 // Agent instructions
 // ---------------------------------------------------------------------------
 
-fn emit_agent_spawn(st: EmitState, dest: Value, ty: MIRType, args: List<Value>) -> EmitState:
-    let dn: String = dest.name
-    let mut s: EmitState = st
-    // Call agent spawn runtime function
-    s = emit_rt_call(s, dn, "ptr", "__mn_agent_spawn", "ptr null, ptr null")
-    s
+fn agent_payload_size(ty: String) -> String:
+    if ty == "i1" || ty == "i8": return "1"
+    if ty == "i64" || ty == "double": return "8"
+    if ty == llvm_string(): return "-1"
+    __mn_str_eprint("error: unsupported agent payload " + ty + "\n")
+    __mn_exit(1)
+    return "0"
 
-fn emit_agent_send(st: EmitState, ag: Value, channel: String, val: Value) -> EmitState = emit_rt_call_void(st, "__mn_agent_send", "ptr " + ag.name + ", ptr null, ptr null")
+// Only pointers and widths cross the C ABI. The typed handler and its
+// trampoline share the internal calling convention of this module.
+fn emit_agent_worker(st: EmitState, info: AgentInfo) -> EmitState:
+    let method: String = info.name + "_handle"
+    let handler: Option<FnEntry> = find_function(st, method)
+    match handler:
+        Some(sig) =>:
+            if len(sig.param_types) == 1 && len(info.inputs) == 1 && len(info.outputs) == 1:
+                let inp: String = resolve_mir_type(info.input_type)
+                let out: String = resolve_mir_type(info.output_type)
+                agent_payload_size(inp)
+                agent_payload_size(out)
+                if inp != sig.param_types[0] || out != sig.ret_type:
+                    __mn_str_eprint("error: agent " + info.name + " handler does not match its channels\n")
+                    __mn_exit(1)
+                let mut s: EmitState = emit_line(st, "define private void @.mn.worker." + info.name + "(ptr %slot) {")
+                s = emit_line(s, "  %input = load " + inp + ", ptr %slot")
+                if use_sret_return(s, out):
+                    s = emit_line(s, "  call void @" + method + "(ptr sret(" + out + ") %slot, " + inp + " %input)")
+                else:
+                    s = emit_line(s, "  %reply = call " + out + " @" + method + "(" + inp + " %input)")
+                    s = emit_line(s, "  store " + out + " %reply, ptr %slot")
+                s = emit_line(s, "  ret void")
+                return emit_line(s, "}")
+        _ => {}
+    __mn_str_eprint("error: agent " + info.name + " requires one input, one output and a unary handle method\n")
+    __mn_exit(1)
+    return st
+
+fn emit_agent_cleanup(st: EmitState) -> EmitState:
+    if len(st.agent_slots) == 0: return st
+    let mut s: EmitState = st
+    for i in 0..len(st.agent_slots):
+        let worker: String = "%agent.drop." + toString(s.counter)
+        s.counter = s.counter + 1
+        s = emit_line(s, "  " + worker + " = load ptr, ptr " + st.agent_slots[i])
+        s = emit_rt_call_void(s, "mapanare_agent_close", "ptr " + worker)
+    return s
+
+fn emit_agent_spawn(st: EmitState, dest: Value, ty: MIRType, args: List<Value>) -> EmitState:
+    let handler: Option<FnEntry> = find_function(st, ty.name + "_handle")
+    match handler:
+        Some(sig) =>:
+            if len(args) != 0 || len(sig.param_types) != 1:
+                __mn_str_eprint("error: expected a stateless agent with a unary handle method\n")
+                __mn_exit(1)
+            let size: String = agent_payload_size(sig.ret_type)
+            let owner: String = dest.name + ".agent.owner"
+            let old: String = dest.name + ".agent.old"
+            let mut s: EmitState = emit_line(st, "  " + old + " = load ptr, ptr " + owner)
+            s = emit_rt_call_void(s, "mapanare_agent_close", "ptr " + old)
+            s = emit_rt_call(s, dest.name, "ptr", "mapanare_agent_new_worker", "ptr @.mn.worker." + ty.name + ", i64 " + size)
+            s = emit_rt_call_void(s, "mapanare_agent_spawn_worker", "ptr " + dest.name)
+            return emit_line(s, "  store ptr " + dest.name + ", ptr " + owner)
+        _ =>:
+            __mn_str_eprint("error: missing agent handler for " + ty.name + "\n")
+            __mn_exit(1)
+    return st
+
+fn emit_agent_send(st: EmitState, ag: Value, channel: String, val: Value) -> EmitState:
+    let ty: String = resolve_mir_type(val.ty)
+    let slot: String = "%agent.send." + toString(st.counter)
+    let mut s: EmitState = st
+    s.counter = s.counter + 1
+    s.entry_prelude_lines.push("  " + slot + " = alloca " + ty + ", align 8")
+    s = emit_line(s, "  store " + ty + " " + val.name + ", ptr " + slot)
+    return emit_rt_call_void(s, "mapanare_agent_send_copy", "ptr " + ag.name + ", ptr " + slot + ", i64 " + agent_payload_size(ty))
 
 fn emit_agent_sync(st: EmitState, dest: Value, ag: Value, channel: String) -> EmitState:
-    let dn: String = dest.name
-    let s2: EmitState = emit_rt_call(st, dn, "ptr", "__mn_agent_sync", "ptr " + ag.name + ", ptr null")
-    s2
+    let ty: String = resolve_mir_type(dest.ty)
+    let slot: String = dest.name + ".agent.reply"
+    let mut s: EmitState = st
+    s.entry_prelude_lines.push("  " + slot + " = alloca " + ty + ", align 8")
+    s = emit_rt_call_void(s, "mapanare_agent_recv_blocking_copy", "ptr " + ag.name + ", ptr " + slot + ", i64 " + agent_payload_size(ty))
+    s = emit_line(s, "  " + dest.name + " = load " + ty + ", ptr " + slot)
+    if dest.ty.kind == TK_STRING(): return emit_track_string(s, dest.name)
+    return s
 
 // ---------------------------------------------------------------------------
 // Signal instructions
 // ---------------------------------------------------------------------------
 
 fn emit_signal_init(st: EmitState, dest: Value, ty: MIRType, val: Value) -> EmitState:
-    let dn: String = dest.name
-    let s2: EmitState = emit_rt_call(st, dn, "ptr", "__mn_signal_new", "ptr null")
-    s2
+    let payload: String = resolve_mir_type(ty)
+    let slot: String = dest.name + ".init"
+    let mut s: EmitState = emit_line(st, "  " + slot + " = alloca " + payload)
+    s = emit_line(s, "  store " + payload + " " + val.name + ", ptr " + slot)
+    s = emit_rt_call(s, dest.name, "ptr", "__mn_signal_new", "ptr " + slot + ", i64 " + toString(llvm_type_size(payload)))
+    return emit_line(s, "  store ptr " + dest.name + ", ptr " + dest.name + ".signal.owner")
 
 fn emit_signal_get(st: EmitState, dest: Value, sig: Value) -> EmitState:
-    let dn: String = dest.name
-    let s2: EmitState = emit_rt_call(st, dn, "ptr", "__mn_signal_get", "ptr " + sig.name)
-    s2
+    let raw: String = dest.name + ".raw"
+    let s: EmitState = emit_rt_call(st, raw, "ptr", "__mn_signal_get", "ptr " + sig.name)
+    return emit_line(s, "  " + dest.name + " = load " + resolve_mir_type(dest.ty) + ", ptr " + raw)
 
-fn emit_signal_set(st: EmitState, sig: Value, val: Value) -> EmitState = emit_rt_call_void(st, "__mn_signal_set", "ptr " + sig.name + ", ptr null")
+fn emit_signal_set(st: EmitState, sig: Value, val: Value) -> EmitState:
+    let slot: String = "%signal.write." + toString(st.counter)
+    let payload: String = resolve_mir_type(val.ty)
+    let mut s: EmitState = emit_line(st, "  " + slot + " = alloca " + payload)
+    s.counter = s.counter + 1
+    s = emit_line(s, "  store " + payload + " " + val.name + ", ptr " + slot)
+    return emit_rt_call_void(s, "__mn_signal_set", "ptr " + sig.name + ", ptr " + slot)
+
+// Adapt a normal typed MIR helper to MnSignalComputeFn(out, user_data).
+// The array doubles as callback context and remains live until frame exit.
+fn emit_signal_computed(st: EmitState, dest: Value, helper: String, deps: List<Value>) -> EmitState:
+    let payload: String = resolve_mir_type(signal_payload(dest.ty))
+    let n: String = toString(len(deps))
+    let callback: String = "@" + helper + ".apply"
+    let mut s: EmitState = emit_global(st, "define private void " + callback + "(ptr %out, ptr %ctx) {")
+    let mut context: String = "null"
+    let mut args: String = ""
+    if len(deps) > 0:
+        context = dest.name + ".deps"
+        s = emit_line(s, "  " + context + " = alloca [" + n + " x ptr], align 8")
+    for i in 0..len(deps):
+        let index: String = toString(i)
+        let slot: String = context + "." + index
+        s = emit_line(s, "  " + slot + " = getelementptr ptr, ptr " + context + ", i64 " + index)
+        s = emit_line(s, "  store ptr " + deps[i].name + ", ptr " + slot)
+        s = emit_global(s, "  %p" + index + " = getelementptr ptr, ptr %ctx, i64 " + index)
+        s = emit_global(s, "  %d" + index + " = load ptr, ptr %p" + index)
+        if i > 0: args = args + ", "
+        args = args + "ptr %d" + index
+    s = emit_global(s, "  %result = call " + payload + " @" + helper + "(" + args + ")")
+    s = emit_global(s, "  store " + payload + " %result, ptr %out")
+    s = emit_global(s, "  ret void")
+    s = emit_global(s, "}")
+    let params: String = "ptr " + callback + ", ptr " + context + ", ptr " + context + ", i64 " + n + ", i64 " + toString(llvm_type_size(payload))
+    s = emit_rt_call(s, dest.name, "ptr", "__mn_signal_computed", params)
+    return emit_line(s, "  store ptr " + dest.name + ", ptr " + dest.name + ".signal.owner")
 
 // ---------------------------------------------------------------------------
 // StreamOp instruction
@@ -22016,6 +22384,40 @@ fn unsupported_range_flow(f: MIRFunction) -> Bool:
             if kind == "phi" && instr_dest(inst).ty.kind == TK_RANGE(): return true
     return false
 
+fn has_signal_handle(values: List<Value>) -> Bool:
+    for i in 0..len(values):
+        if values[i].ty.kind == TK_SIGNAL(): return true
+    return false
+
+// Until signal handles are reference counted, a callback may only borrow
+// handles from the same frame. Reject sinks that can keep the handle alive
+// after its creating frame drops the owner and callback context.
+fn signal_handle_escapes(inst: Instruction) -> Bool:
+    let kind: String = instr_kind(inst)
+    if kind == "return":
+        let ret: Option<Value> = instr_return_val(inst)
+        match ret:
+            Some(v) => return v.ty.kind == TK_SIGNAL()
+            _ => return false
+    if kind == "call": return has_signal_handle(instr_call_args(inst))
+    if kind == "agent_spawn": return has_signal_handle(instr_agent_args(inst))
+    if kind == "agent_send": return instr_agentsend_val(inst).ty.kind == TK_SIGNAL()
+    if kind == "field_set": return instr_fieldset_val(inst).ty.kind == TK_SIGNAL()
+    if kind == "index_set": return instr_indexset_val(inst).ty.kind == TK_SIGNAL() || instr_indexset_idx(inst).ty.kind == TK_SIGNAL()
+    if kind == "list_init": return has_signal_handle(instr_list_elements(inst))
+    if kind == "enum_init": return has_signal_handle(instr_enum_payload(inst))
+    if kind == "wrap_some" || kind == "wrap_ok" || kind == "wrap_err":
+        return instr_wrap_val(inst).ty.kind == TK_SIGNAL()
+    if kind == "map_init":
+        let pairs: List<KVPair> = instr_map_pairs(inst)
+        for mi in 0..len(pairs):
+            if pairs[mi].key.ty.kind == TK_SIGNAL() || pairs[mi].val.ty.kind == TK_SIGNAL(): return true
+    if kind == "struct_init":
+        let fields: List<FieldPair> = instr_struct_fields(inst)
+        for fi in 0..len(fields):
+            if fields[fi].val.ty.kind == TK_SIGNAL(): return true
+    return false
+
 fn emit_mir_function(st: EmitState, f: MIRFunction, module: MIRModule) -> EmitState:
     if unsupported_range_flow(f):
         __mn_str_eprint("error: Range ownership in ")
@@ -22115,6 +22517,10 @@ fn emit_mir_function(st: EmitState, f: MIRFunction, module: MIRModule) -> EmitSt
     s.boxed_owned = fresh_boxed_owned
     s.moved_locals = fresh_moved_locals
     s.entry_prelude_lines = fresh_prelude
+    let fresh_signal_slots: List<String> = []
+    let fresh_agent_slots: List<String> = []
+    s.signal_slots = fresh_signal_slots
+    s.agent_slots = fresh_agent_slots
     s.entry_block_body = fresh_body
     s.in_entry_block = false
     // v5.4.3 — reset loop depth per function; nested-loop tracking is
@@ -22144,6 +22550,13 @@ fn emit_mir_function(st: EmitState, f: MIRFunction, module: MIRModule) -> EmitSt
     s.map_owned_source = fresh_map_owned_src
     s.current_ret_kind = f.return_type.kind
     s = register_struct_owner_slots(s, f)
+    if len(s.signal_slots) > 0:
+        for bi in 0..len(f.blocks):
+            let block: BasicBlock = f.blocks[bi]
+            for ii in 0..len(block.instructions):
+                if signal_handle_escapes(block.instructions[ii]):
+                    __mn_str_eprint("error: signal handles must remain local to " + f.name + ", pass the scalar .value instead\n")
+                    __mn_exit(1)
 
     // Emit function header
     let fn_name: String = strip_percent(f.name)
@@ -22512,6 +22925,9 @@ pub fn emit_mir_module(module: MIRModule, module_name: String) -> String:
             let fe: FnEntry = new_fn_entry(f_decl.name, ret_ty, fn_types, function_borrows_strings(f_decl))
             st.functions.push(fe)
             dix = dix + 1
+
+    for ai in 0..len(module.agents):
+        st = emit_agent_worker(st, module.agents[ai])
 
     // Emit function bodies
     for fi in 0..len(module.functions):

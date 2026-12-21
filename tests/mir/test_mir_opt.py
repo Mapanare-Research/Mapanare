@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import pytest
+
 from mapanare.mir import (
     AgentSend,
     AgentSpawn,
@@ -23,6 +25,7 @@ from mapanare.mir import (
     MapInit,
     MIRFunction,
     MIRModule,
+    MIRParam,
     MIRType,
     Phi,
     Return,
@@ -44,7 +47,6 @@ from mapanare.mir import (
 from mapanare.mir_opt import (
     MIROptLevel,
     MIRPassStats,
-    agent_inlining,
     analyze_escapes,
     branch_simplification,
     constant_folding,
@@ -53,6 +55,7 @@ from mapanare.mir_opt import (
     dead_code_elimination,
     dead_function_elimination,
     escape_analysis_promotion,
+    optimize_function,
     optimize_module,
     stream_fusion,
     unreachable_block_elimination,
@@ -753,86 +756,30 @@ class TestDeadFunctionElimination:
         assert stats.dead_fns_removed == 3
 
 
-# ===================================================================
-# Task 6: Agent Inlining
-# ===================================================================
-
-
-class TestAgentInlining:
-    """Test agent inlining on MIR."""
-
-    def test_inline_simple_agent(self) -> None:
-        """Single spawn + send + sync should be inlined to a direct call."""
-        agent_ty = MIRType(TypeInfo(kind=TypeKind.AGENT, name="Worker"))
-        fn = _simple_fn(
-            "test",
-            [
-                BasicBlock(
-                    label="bb0",
-                    instructions=[
-                        _const_int("%val", 42),
-                        AgentSpawn(dest=_v("%agent"), agent_type=agent_ty, args=[]),
-                        AgentSend(agent=_v("%agent"), channel="process", val=_v("%val")),
-                        AgentSync(dest=_v("%result"), agent=_v("%agent"), channel="process"),
-                        Return(val=_v("%result")),
-                    ],
-                )
-            ],
-        )
-        stats = MIRPassStats()
-        changed = agent_inlining(fn, stats)
-        assert changed
-        assert stats.agents_inlined == 1
-        # The sync should have been replaced with a Call
-        insts = fn.blocks[0].instructions
-        call_found = False
-        for inst in insts:
-            if isinstance(inst, Call) and inst.fn_name == "Worker_process":
-                call_found = True
-                break
-        assert call_found
-
-    def test_no_inline_multiple_sends(self) -> None:
-        """Agent with multiple sends should not be inlined."""
-        agent_ty = MIRType(TypeInfo(kind=TypeKind.AGENT, name="Worker"))
-        fn = _simple_fn(
-            "test",
-            [
-                BasicBlock(
-                    label="bb0",
-                    instructions=[
-                        _const_int("%v1", 1),
-                        _const_int("%v2", 2),
-                        AgentSpawn(dest=_v("%agent"), agent_type=agent_ty, args=[]),
-                        AgentSend(agent=_v("%agent"), channel="ch", val=_v("%v1")),
-                        AgentSend(agent=_v("%agent"), channel="ch", val=_v("%v2")),
-                        AgentSync(dest=_v("%result"), agent=_v("%agent"), channel="ch"),
-                        Return(val=_v("%result")),
-                    ],
-                )
-            ],
-        )
-        stats = MIRPassStats()
-        changed = agent_inlining(fn, stats)
-        assert not changed
-
-    def test_no_inline_without_spawn(self) -> None:
-        """No spawn instruction means no inlining."""
-        fn = _simple_fn(
-            "test",
-            [
-                BasicBlock(
-                    label="bb0",
-                    instructions=[
-                        _const_int("%0", 42),
-                        Return(val=_v("%0")),
-                    ],
-                )
-            ],
-        )
-        stats = MIRPassStats()
-        changed = agent_inlining(fn, stats)
-        assert not changed
+@pytest.mark.parametrize("sends", [1, 2])
+@pytest.mark.parametrize("local_spawn", [True, False])
+def test_optimizer_preserves_agent_dispatch(sends: int, local_spawn: bool) -> None:
+    """A channel name is not a method, even for a single send and sync."""
+    agent_ty = MIRType(TypeInfo(kind=TypeKind.AGENT, name="Worker"))
+    worker = _v("%agent", agent_ty)
+    block = BasicBlock(label="bb0")
+    if local_spawn:
+        block.instructions.append(AgentSpawn(dest=worker, agent_type=agent_ty, args=[]))
+    for i in range(sends):
+        block.instructions.append(_const_int(f"%v{i}", i))
+        block.instructions.append(AgentSend(agent=worker, channel="messages", val=_v(f"%v{i}")))
+    block.instructions.append(AgentSync(dest=_v("%result"), agent=worker, channel="replies"))
+    block.instructions.append(Return(val=_v("%result")))
+    fn = _simple_fn("test", [block])
+    if not local_spawn:
+        fn.params.append(MIRParam(name=worker.name, ty=agent_ty))
+    optimize_function(fn, MIROptLevel.O3, MIRPassStats())
+    dispatch = [
+        type(inst)
+        for inst in fn.blocks[0].instructions
+        if isinstance(inst, (AgentSpawn, AgentSend, AgentSync, Call))
+    ]
+    assert dispatch == ([AgentSpawn] if local_spawn else []) + [AgentSend] * sends + [AgentSync]
 
 
 # ===================================================================

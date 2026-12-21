@@ -13,7 +13,6 @@ Passes:
 - Unreachable block elimination: remove blocks with no predecessors
 - Branch simplification: constant conditions become Jump
 - Function inlining: small functions (< 20 instr, not recursive) inlined at call site
-- Agent inlining: single-spawn agents become direct calls
 - Stream fusion: fuse adjacent StreamOp instructions
 """
 
@@ -89,7 +88,7 @@ class MIROptLevel(IntEnum):
 
     O0 = 0  # No optimization
     O1 = 1  # Basic: constant folding, constant propagation
-    O2 = 2  # Standard: + DCE, dead fn elimination, agent inlining,
+    O2 = 2  # Standard: + DCE, dead fn elimination,
     #          copy propagation, unreachable block elim, branch simplification
     O3 = 3  # Aggressive: + stream fusion
 
@@ -110,7 +109,6 @@ class MIRPassStats:
     dead_fns_removed: int = 0
     unreachable_blocks_removed: int = 0
     branches_simplified: int = 0
-    agents_inlined: int = 0
     streams_fused: int = 0
     functions_inlined: int = 0
     licm_hoisted: int = 0
@@ -127,7 +125,6 @@ class MIRPassStats:
             + self.dead_fns_removed
             + self.unreachable_blocks_removed
             + self.branches_simplified
-            + self.agents_inlined
             + self.streams_fused
             + self.functions_inlined
             + self.licm_hoisted
@@ -1057,77 +1054,6 @@ def branch_simplification(fn: MIRFunction, stats: MIRPassStats) -> bool:
                 bb.instructions[-1] = Jump(target=term.false_block)
                 stats.branches_simplified += 1
                 changed = True
-    return changed
-
-
-# ---------------------------------------------------------------------------
-# Pass 8: Agent Inlining
-# ---------------------------------------------------------------------------
-
-
-def agent_inlining(fn: MIRFunction, stats: MIRPassStats) -> bool:
-    """Inline single-spawn agents as direct calls.
-
-    When an agent is spawned exactly once and only has simple send/sync
-    patterns, replace the AgentSpawn/AgentSend/AgentSync sequence with
-    direct Call instructions.
-
-    Returns True if any changes were made.
-    """
-    # Find AgentSpawn instructions and track their uses
-    spawns: dict[str, AgentSpawn] = {}  # dest name -> spawn instruction
-    for bb in fn.blocks:
-        for inst in bb.instructions:
-            if isinstance(inst, AgentSpawn):
-                spawns[inst.dest.name] = inst
-
-    if not spawns:
-        return False
-
-    # Count uses of each spawned agent
-    agent_sends: dict[str, list[tuple[BasicBlock, int, AgentSend]]] = {}
-    agent_syncs: dict[str, list[tuple[BasicBlock, int, AgentSync]]] = {}
-
-    for bb in fn.blocks:
-        for i, inst in enumerate(bb.instructions):
-            if isinstance(inst, AgentSend) and inst.agent.name in spawns:
-                agent_sends.setdefault(inst.agent.name, []).append((bb, i, inst))
-            elif isinstance(inst, AgentSync) and inst.agent.name in spawns:
-                agent_syncs.setdefault(inst.agent.name, []).append((bb, i, inst))
-
-    changed = False
-    for agent_name, spawn in spawns.items():
-        sends = agent_sends.get(agent_name, [])
-        syncs = agent_syncs.get(agent_name, [])
-
-        # Only inline simple patterns: exactly one send followed by one sync
-        if len(sends) == 1 and len(syncs) == 1:
-            send_bb, send_idx, send_inst = sends[0]
-            sync_bb, sync_idx, sync_inst = syncs[0]
-
-            # Get the agent type name for the method call
-            agent_type = spawn.agent_type.name
-
-            # Replace send with a call: %result = call AgentType_channel(send_val)
-            call_name = f"{agent_type}_{send_inst.channel}"
-            call_inst = Call(
-                dest=sync_inst.dest,
-                fn_name=call_name,
-                args=[send_inst.val],
-            )
-
-            # Replace the sync with the call
-            sync_bb.instructions[sync_idx] = call_inst
-
-            # Remove the send (replace with nothing — just remove it)
-            send_bb.instructions[send_idx] = Copy(
-                dest=Value(name=f"%_dead_{agent_name}"),
-                src=send_inst.val,
-            )
-
-            stats.agents_inlined += 1
-            changed = True
-
     return changed
 
 
@@ -2424,7 +2350,7 @@ def optimize_function(
         if level >= MIROptLevel.O1:
             changed |= constant_folding(fn, stats)
             changed |= constant_propagation(fn, stats)
-        # O2+: copy propagation, branch simplification, unreachable blocks, DCE, agent inlining
+        # O2+: copy propagation, branch simplification, unreachable blocks, DCE
         if level >= MIROptLevel.O2:
             changed |= copy_propagation(fn, stats)
             # v4.87.0: function inlining after copy propagation — inlined
@@ -2451,7 +2377,8 @@ def optimize_function(
             changed |= escape_analysis_promotion(fn, stats)
             # v4.95.0: loop string concat → StringBuilder
             changed |= string_concat_optimization(fn, stats)
-            changed |= agent_inlining(fn, stats)
+            # Preserve worker dispatch. A channel name does not identify a
+            # callable method, and one send in the IR can run many times.
         # O3+: stream fusion. Folded into the fixpoint loop in v4.30.0
         # so fused stream chains can feed back into constant folding
         # and DCE in the same iteration. Stream fusion is structural

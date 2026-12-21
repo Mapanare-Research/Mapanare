@@ -1149,15 +1149,14 @@ fn parse_impl_def(tokens: List<Token>, pos: Int, filename: String) -> DefResult:
     return new_def_result(Definition::ImplDef(target, trait_name, methods), p)
 
 // ---------------------------------------------------------------------------
-// Agent definition (brace-skip for bootstrap)
+// Agent definition
 // ---------------------------------------------------------------------------
 
 fn parse_agent_def(tokens: List<Token>, pos: Int, filename: String) -> DefResult:
-    // Pre-create typed empty lists for AgentDefData constructor
-    let no_inputs: List<AgentInput> = []
-    let no_outputs: List<AgentOutput> = []
-    let no_state: List<Stmt> = []
-    let no_methods: List<FnDefData> = []
+    let mut inputs: List<AgentInput> = []
+    let mut outputs: List<AgentOutput> = []
+    let mut state: List<Stmt> = []
+    let mut methods: List<FnDefData> = []
     let no_adecs: List<Decorator> = []
     let mut p: Int = pos
     let mut is_pub: Bool = false
@@ -1168,21 +1167,35 @@ fn parse_agent_def(tokens: List<Token>, pos: Int, filename: String) -> DefResult
     let name: String = peek_value(tokens, p)
     p = p + 1
     p = expect(tokens, p, "LBRACE")
-    let mut depth: Int = 1
-    for _ in 0..100000:
-        if p >= len(tokens):
-            let ad_eof: AgentDefData = new_agent_def_data(name, is_pub, no_inputs, no_outputs, no_state, no_methods, no_adecs)
-            return new_def_result(Definition::AgentDef(ad_eof), p)
+    for _ in 0..len(tokens):
+        p = skip_semis(tokens, p)
         let tt: String = peek_type(tokens, p)
-        if tt == "LBRACE": depth = depth + 1
         if tt == "RBRACE":
-            depth = depth - 1
-            if depth == 0:
-                p = p + 1
-                let ad_close: AgentDefData = new_agent_def_data(name, is_pub, no_inputs, no_outputs, no_state, no_methods, no_adecs)
-                return new_def_result(Definition::AgentDef(ad_close), p)
-        p = p + 1
-    let ad_end: AgentDefData = new_agent_def_data(name, is_pub, no_inputs, no_outputs, no_state, no_methods, no_adecs)
+            let data: AgentDefData = new_agent_def_data(name, is_pub, inputs, outputs, state, methods, no_adecs)
+            return new_def_result(Definition::AgentDef(data), p + 1)
+        if tt == "KW_INPUT" || tt == "KW_OUTPUT":
+            let channel: String = peek_value(tokens, p + 1)
+            p = expect(tokens, p + 2, "COLON")
+            let tr: TypeResult = parse_type_expr(tokens, p, filename)
+            if tt == "KW_INPUT":
+                let inp: AgentInput = new AgentInput { span: new_span(0, 0, 0, 0), name: channel, type_annotation: tr.type_expr }
+                inputs.push(inp)
+            else:
+                let out: AgentOutput = new AgentOutput { span: new_span(0, 0, 0, 0), name: channel, type_annotation: tr.type_expr }
+                outputs.push(out)
+            p = tr.pos
+        else if tt == "KW_FN" || tt == "KW_PUB":
+            let method: FnDataResult = parse_fn_def_as_data(tokens, p, filename)
+            methods.push(method.data)
+            p = method.pos
+        else if tt == "KW_LET":
+            let binding: StmtResult = parse_let_stmt(tokens, p, filename)
+            state.push(binding.stmt)
+            p = binding.pos
+        else:
+            __mn_str_eprint("error: expected an agent channel, binding or method in " + name + "\n")
+            __mn_exit(1)
+    let ad_end: AgentDefData = new_agent_def_data(name, is_pub, inputs, outputs, state, methods, no_adecs)
     return new_def_result(Definition::AgentDef(ad_end), p)
 
 // ---------------------------------------------------------------------------
@@ -2299,6 +2312,12 @@ fn parse_signal_expr(tokens: List<Token>, pos: Int, filename: String) -> ExprRes
 
     if peek_type(tokens, p) == "LBRACE":
         let br: BlockResult = parse_block(tokens, p, filename)
+        if len(br.block.stmts) == 1:
+            let stmt: Stmt = br.block.stmts[0]
+            if stmt_kind(stmt) == "expr_stmt":
+                return new_expr_result(Expr::SignalVal(stmt_expr(stmt), true), br.pos)
+        __mn_str_eprint("error: computed signals require one scalar expression\n")
+        __mn_exit(1)
         return new_expr_result(Expr::SignalVal(Expr::NoneLit, true), br.pos)
 
     return new_expr_result(Expr::NoneLit, p)

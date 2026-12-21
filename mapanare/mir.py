@@ -892,6 +892,8 @@ class MIRAgentInfo:
     outputs: list[str] = field(default_factory=list)
     state: list[tuple[str, Any]] = field(default_factory=list)  # (name, initial_value)
     method_names: list[str] = field(default_factory=list)  # MIR function names
+    input_types: dict[str, MIRType] = field(default_factory=dict)
+    output_types: dict[str, MIRType] = field(default_factory=dict)
 
 
 @dataclass(slots=True)

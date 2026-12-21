@@ -34,6 +34,11 @@ import os
 import re
 from dataclasses import dataclass, field
 
+from mapanare.agent_ownership import (
+    _agent_string_copies,
+    _private_agent_spawns,
+    _worker_channel_types,
+)
 from mapanare.mir import (
     AgentSend,
     AgentSpawn,
@@ -429,6 +434,8 @@ class CEmitter:
         self._w()
         self._emit_extern_decls(module)
         self._w()
+        self._agents = module.agents
+        self._emit_worker_callbacks(module)
 
         # Emit function bodies
         for fn in module.functions:
@@ -976,6 +983,12 @@ class CEmitter:
         self._local_types = {}
         self._declared_locals = set()
         self._signal_locals: list[str] = []
+        self._worker_owners = _private_agent_spawns(fn)
+        self._worker_strings = (
+            self._worker_string_owners(fn)
+            if self._worker_owners or fn.name in self._worker_handlers
+            else set()
+        )
         self._signal_adapters: dict[str, str] = {}
         for block in fn.blocks:
             for inst in block.instructions:
@@ -1179,6 +1192,8 @@ class CEmitter:
     # ------------------------------------------------------------------
 
     def _emit_instruction(self, inst: Instruction, block_label: str) -> None:  # noqa: C901
+        if isinstance(inst, (AgentSync, BinOp, Call)) and inst.dest.name in self._worker_strings:
+            self._w(f"__mn_str_free_v({self._val(inst.dest)});")
         if isinstance(inst, Const):
             self._emit_const(inst)
         elif isinstance(inst, Copy):
@@ -1357,6 +1372,11 @@ class CEmitter:
     def _emit_copy(self, inst: Copy) -> None:
         dest_name = self._val(inst.dest)
         src_name = self._val(inst.src)
+        if inst.dest.name in self._worker_strings:
+            self._w(f"{{ MnString __mn_snapshot = __mn_str_copy({src_name});")
+            self._w(f"  __mn_str_free_v({dest_name});")
+            self._w(f"  {dest_name} = __mn_snapshot; }}")
+            return
         dest_ct = self._local_types.get(dest_name, "int64_t")
         src_ct = self._local_types.get(src_name, "int64_t")
         if dest_ct != src_ct and dest_ct not in ("int64_t", "double", "void"):
@@ -1863,7 +1883,10 @@ class CEmitter:
                 elif kind == TypeKind.BOOL:
                     self._w(f"{dest} = __mn_str_from_bool({av});")
                 elif kind == TypeKind.STRING:
-                    self._w(f"{dest} = {av};")
+                    if inst.dest.name in self._worker_strings:
+                        self._w(f"{dest} = __mn_str_copy({av});")
+                    else:
+                        self._w(f"{dest} = {av};")
                 else:
                     self._w(f"{dest} = __mn_str_from_int((int64_t){av});")
             return
@@ -2073,6 +2096,11 @@ class CEmitter:
 
     def _emit_return(self, inst: Return, block_label: str) -> None:
         self._emit_phi_stores(block_label)
+        for name in self._worker_owners:
+            self._w(f"mapanare_agent_close({_safe_name(name)});")
+        for name in sorted(self._worker_strings):
+            if inst.val is None or name != inst.val.name:
+                self._w(f"__mn_str_free_v({_safe_name(name)});")
         if self._cur_fn and self._cur_fn.return_type.kind in (
             TypeKind.VOID,
             TypeKind.INT,
@@ -2260,28 +2288,98 @@ class CEmitter:
 
     # --- Agents ---
 
+    @staticmethod
+    def _worker_string_owners(fn: MIRFunction) -> set[str]:
+        # Keep numeric conversions and concatenations used to build requests
+        # alive through send_copy, then retire them on reassignment or return.
+        owned = {
+            inst.dest.name
+            for block in fn.blocks
+            for inst in block.instructions
+            if (
+                isinstance(inst, BinOp)
+                and inst.op == BinOpKind.ADD
+                and inst.dest.ty.kind == TypeKind.STRING
+            )
+            or (isinstance(inst, Call) and inst.fn_name in ("str", "toString"))
+        }
+        return _agent_string_copies(fn, owned)
+
+    def _worker_payload_type(self, ty: MIRType) -> tuple[str, str]:
+        # C uses int64_t for Bool and Char. The worker slot uses one byte.
+        if ty.kind in (TypeKind.BOOL, TypeKind.CHAR):
+            return "uint8_t", "1"
+        if ty.kind == TypeKind.STRING:
+            return "MnString", "-1"
+        return self._c_type(ty), "8"
+
+    def _emit_worker_callbacks(self, module: MIRModule) -> None:
+        self._worker_handlers: set[str] = set()
+        spawns = (
+            inst
+            for fn in module.functions
+            for block in fn.blocks
+            for inst in block.instructions
+            if isinstance(inst, AgentSpawn)
+        )
+        for inst in spawns:
+            name = inst.agent_type.type_info.name
+            info = module.agents.get(name)
+            if info is None or inst.args:
+                raise ValueError(f"expected a locally defined agent without arguments, got {name}")
+            handle = f"{name}_handle"
+            if handle in self._worker_handlers:
+                continue
+            inp, out = _worker_channel_types(info)
+            method = self._fn_map.get(handle)
+            if (
+                method is None
+                or [p.ty for p in method.params] != [inp]
+                or method.return_type != out
+            ):
+                raise ValueError(f"agent {name} handle signature must match its channels")
+            self._worker_handlers.add(handle)
+            in_type, _ = self._worker_payload_type(inp)
+            out_type, _ = self._worker_payload_type(out)
+            self._w(f"static void __mn_worker_{_safe_name(name)}(void *slot) {{")
+            self._w(f"    {in_type} input;")
+            self._w("    memcpy(&input, slot, sizeof(input));")
+            self._w(f"    {out_type} result = {self._fn_c_name(handle)}(input);")
+            self._w("    memcpy(slot, &result, sizeof(result));")
+            self._w("}")
+
     def _emit_agent_spawn(self, inst: AgentSpawn) -> None:
         dest = self._val(inst.dest)
-        agent_name = inst.agent_type.type_info.name or "agent"
-        escaped = _escape_c_string(agent_name)
-        self._w(f'{dest} = mapanare_agent_new("{escaped}");')
-        self._w(f"mapanare_agent_spawn({dest});")
+        info = self._agents[inst.agent_type.type_info.name]
+        _, size = self._worker_payload_type(info.output_types[info.outputs[0]])
+        worker = f"__mn_worker_{_safe_name(info.name)}"
+        self._w(f"mapanare_agent_close({dest});")
+        self._w(f"{dest} = mapanare_agent_new_worker({worker}, {size});")
+        self._w(f"mapanare_agent_spawn_worker({dest});")
 
     def _emit_agent_send(self, inst: AgentSend) -> None:
         agent = self._val(inst.agent)
         val = self._val(inst.val)
-        ct = self._c_type(inst.val.ty)
-        self._w(f"{{ {ct} *__msg = malloc(sizeof({ct}));")
-        self._w(f"  *__msg = {val};")
-        self._w(f"  mapanare_agent_send({agent}, __msg); }}")
+        info = self._agents.get(inst.agent.ty.type_info.name)
+        if info is None or inst.channel not in info.input_types:
+            raise ValueError(f"unknown agent input channel '{inst.channel}'")
+        ty = info.input_types[inst.channel]
+        if ty != inst.val.ty:
+            raise ValueError(f"message type does not match agent input '{inst.channel}'")
+        ct, size = self._worker_payload_type(ty)
+        self._w(f"{{ {ct} __msg = {val};")
+        self._w(f"  mapanare_agent_send_copy({agent}, &__msg, {size}); }}")
 
     def _emit_agent_sync(self, inst: AgentSync) -> None:
         dest = self._val(inst.dest)
         agent = self._val(inst.agent)
-        ct = self._c_type(inst.dest.ty)
-        self._w("{ void *__out = NULL;")
-        self._w(f"  mapanare_agent_recv_blocking({agent}, &__out);")
-        self._w(f"  if (__out) {dest} = *({ct}*)__out; }}")
+        info = self._agents.get(inst.agent.ty.type_info.name)
+        if info is None or inst.channel not in info.output_types:
+            raise ValueError(f"unknown agent output channel '{inst.channel}'")
+        ct, size = self._worker_payload_type(info.output_types[inst.channel])
+        self._w(f"{{ {ct} __out;")
+        self._w(f"  mapanare_agent_recv_blocking_copy({agent}, &__out, {size});")
+        self._w(f"  {dest} = __out; }}")
 
     # --- Signals ---
 

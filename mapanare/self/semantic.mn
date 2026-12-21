@@ -436,6 +436,9 @@ fn types_compatible(a: TypeInfo, b: TypeInfo) -> Bool:
             return true
         return false
     if a.name != b.name: return false
+    // A handle's payload width is fixed by the runtime allocation.
+    if a.name == "Signal" && len(a.args) == 1 && len(b.args) == 1:
+        return types_compatible(a.args[0], b.args[0])
     return true
 
 fn is_numeric_type(name: String) -> Bool:
@@ -613,6 +616,8 @@ fn infer_expr(st: SemState, expr: Expr) -> InferResult:
                 // unknown_type and `view[i, j] = val` multi-index writes fail
                 // semantic ("multi-index not supported for UNKNOWN").
                 let m_name: String = expr_method_name(expr)
+                if m_name == "value" && len(args) == 0 && obj_r.type_info.name == "Signal" && len(obj_r.type_info.args) == 1:
+                    return new_infer_result(obj_r.type_info.args[0], st_method)
                 if obj_r.type_info.name == "Tensor":
                     if m_name == "view" || m_name == "reshape":
                         return new_infer_result(obj_r.type_info, st_method)
@@ -627,6 +632,8 @@ fn infer_expr(st: SemState, expr: Expr) -> InferResult:
         let obj_r_field: InferResult = infer_expr(st, expr_field_obj(expr))
         // v4.53.0: cascade suppression — ERROR receiver propagates
         if type_is_error(obj_r_field.type_info): return new_infer_result(error_type(), obj_r_field.st)
+        if expr_field_name(expr) == "value" && obj_r_field.type_info.name == "Signal" && len(obj_r_field.type_info.args) == 1:
+            return new_infer_result(obj_r_field.type_info.args[0], obj_r_field.st)
         return new_infer_result(unknown_type(), obj_r_field.st)
 
     if ek == "namespace_access":
@@ -843,7 +850,8 @@ fn infer_expr(st: SemState, expr: Expr) -> InferResult:
 
     if ek == "signal_val":
         let vr_signal: InferResult = infer_expr(st, expr_signal_inner(expr))
-        let args_signal: List<TypeInfo> = []
+        let mut args_signal: List<TypeInfo> = []
+        args_signal.push(vr_signal.type_info)
         return new_infer_result(make_generic_type("Signal", args_signal), vr_signal.st)
 
     if ek == "assign": return check_assign_expr(st, expr_assign_target(expr), expr_assign_op(expr), expr_assign_value(expr))
@@ -1182,6 +1190,15 @@ fn check_assign_expr(st: SemState, target: Expr, op: String, value: Expr) -> Inf
             _ =>:
                 let st_assign_undef: SemState = add_error_here(vr.st, "Undefined variable '" + name + "'")
                 return new_infer_result(void_type(), st_assign_undef)
+    if expr_kind(target) == "field_access":
+        if expr_field_name(target) == "value":
+            let owner: InferResult = infer_expr(vr.st, expr_field_obj(target))
+            if owner.type_info.name == "Signal" && len(owner.type_info.args) == 1:
+                let actual: String = vr.type_info.name
+                let expected: String = owner.type_info.args[0].name
+                if !type_should_skip(actual) && !type_should_skip(expected) && actual != expected:
+                    return new_infer_result(void_type(), add_error_here(owner.st, "Cannot assign " + actual + " to signal of type " + expected))
+            return new_infer_result(void_type(), owner.st)
     // Field or index target — infer both sides
     let tr: InferResult = infer_expr(vr.st, target)
     return new_infer_result(void_type(), tr.st)

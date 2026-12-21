@@ -11,6 +11,11 @@ import struct as pystruct
 from typing import Any
 
 from mapanare.abi import classify_return  # v4.149.0 E5
+from mapanare.agent_ownership import (
+    _agent_string_copies,
+    _private_agent_spawns,
+    _worker_channel_types,
+)
 from mapanare.borrow import function_borrows_arguments
 from mapanare.container_policy import list_copies_inputs, list_owned_constructor, map_copies_inputs
 from mapanare.list_ownership import owned_list_factories
@@ -49,6 +54,7 @@ from mapanare.mir import (
     ListInit,
     ListPush,
     MapInit,
+    MIRAgentInfo,
     MIRFunction,
     MIRModule,
     MIRPipeInfo,
@@ -1108,12 +1114,16 @@ class LLVMTextEmitter:
         self._option_readers = _option_readers(mir.functions)
         self._owned_map_factories = owned_map_factories(mir.functions)
         self._owned_list_factories = owned_list_factories(mir.functions)
+        # Resolve worker signatures before emitting any function that spawns one.
+        self._agents = mir.agents
+        self._worker_callbacks: dict[str, str] = {}
         # 5) emit bodies
         fns: list[str] = []
         for f in mir.functions:
             if f.blocks:
                 fns.append(self._emit_fn(f))
         # 6) agent wrappers
+        fns.extend(self._worker_callbacks.values())
         for aname, ainfo in mir.agents.items():
             fns.append(self._emit_agent_wrap(aname, ainfo))
         # 7) pipe defs
@@ -2240,6 +2250,10 @@ class LLVMTextEmitter:
         # them even when the function owns no other tracked resource.
         self._emit_drop_glue_map_iterators()
         self._emit_drop_glue_ranges()
+        for slot in self._agent_owners.values():
+            worker = self._f("drop.agent")
+            self._L(f"{worker} = load ptr, ptr {slot}")
+            self._rt("mapanare_agent_close", VOID, [PTR], [(worker, PTR)])
         has_any = (
             (self._local_strings)
             or (self._local_closures)
@@ -2906,6 +2920,12 @@ class LLVMTextEmitter:
         self._list_vars = []
         self._map_vars = []
         self._range_owners: dict[str, str] = {}
+        self._agent_owners: dict[str, str] = {}
+        for name in _private_agent_spawns(fn):
+            slot = self._alloca(PTR, "agent_owner")
+            self._ent.append(f"  store ptr null, ptr {slot}")
+            self._agent_owners[name] = slot
+        self._agent_strings = _agent_string_copies(fn) if self._agent_owners else set()
         private_ranges = private_range_results(fn)
         range_results = {
             inst.dest.name
@@ -2954,7 +2974,7 @@ class LLVMTextEmitter:
         # including exits whose block is emitted before the copy site (nested
         # loops place the outer exit before the inner body).
         self._copied_string_views: dict[str, str] = {}
-        copied: set[str] = set()
+        copied = self._agent_strings.copy()
         written_fields = {
             (inst.obj.name, inst.field_name)
             for block in fn.blocks
@@ -3702,6 +3722,12 @@ class LLVMTextEmitter:
 
     def _do_copy(self, i: Copy) -> None:
         v, t = self._get(i.src)
+        if t == STR and i.dest.name in self._agent_strings:
+            # Snapshot before retiring the destination's previous payload.
+            value = self._rt("__mn_str_copy", STR, [STR], [(v, t)])
+            self._track_copied_string(i.dest.name, value)
+            self._put(i.dest, value, STR)
+            return
         # A copied enum handle still points at the original payload. If
         # this alias escapes, clear the same owner slot as the constructor.
         if i.src.name in self._boxed_slots:
@@ -6861,50 +6887,93 @@ ok:
         self._put(i.dest, r, ft)
 
     # --- Agent ---
+    @staticmethod
+    def _agent_payload_size(ty: str) -> str:
+        # The runtime owns a deep copy of each String crossing the queue.
+        if ty == STR:
+            return "-1"
+        if ty not in (I1, I8, I64, DBL):
+            raise ValueError("agent channels support Int, Bool, Char, Float and String")
+        return str(_tsz(ty))
+
+    def _emit_worker_callback(self, info: MIRAgentInfo) -> str:
+        """Adapt handle(input) -> output to the runtime's owned message slot."""
+        handle = f"{info.name}_handle"
+        input_type, output_type = _worker_channel_types(info)
+        inp = self._rty(input_type)
+        out = self._rty(output_type)
+        if handle not in self._sigs or self._sigs[handle][:2] != (out, [inp]):
+            raise ValueError(f"agent {info.name} handle signature must match its channels")
+        lines = [
+            f"define internal void @__mn_worker_{info.name}(ptr %slot) {{",
+            "entry:",
+            f"  %input = load {inp}, ptr %slot",
+        ]
+        if self._use_sret(out):
+            lines.append(f"  call void @{handle}(ptr sret({out}) %slot, {inp} %input)")
+        else:
+            lines.append(f"  %result = call {out} @{handle}({inp} %input)")
+            lines.append(f"  store {out} %result, ptr %slot")
+        lines.extend(["  ret void", "}", ""])
+        return "\n".join(lines)
+
     def _do_agent_spawn(self, i: AgentSpawn) -> None:
-        atn = i.agent_type.type_info.name or "agent"
-        ns, _ = self._mkstr(atn)
-        np = self._f("anp")
-        self._L(f"{np} = extractvalue {{ptr, i64}} {ns}, 0")
-        hn = f"__mn_handler_{atn}"
-        hp = "null"
-        if hn in self._sigs:
-            hp = f"@{hn}"  # function is already ptr
-        self._ensure("mapanare_agent_new", PTR, [PTR, PTR, PTR, I32, I32])
-        self._ensure("mapanare_agent_spawn", I32, [PTR])
+        name = i.agent_type.type_info.name
+        info = self._agents.get(name)
+        if info is None or i.args:
+            raise ValueError(f"expected a locally defined agent without arguments, got {name}")
+        if name not in self._worker_callbacks:
+            self._worker_callbacks[name] = self._emit_worker_callback(info)
+        size = self._agent_payload_size(self._rty(info.output_types[info.outputs[0]]))
+        # A spawn site inside a loop can replace its previous worker.
+        slot = self._agent_owners[i.dest.name]
+        previous = self._f("agent.prev")
+        self._L(f"{previous} = load ptr, ptr {slot}")
+        self._rt("mapanare_agent_close", VOID, [PTR], [(previous, PTR)])
         ap = self._rt(
-            "mapanare_agent_new",
+            "mapanare_agent_new_worker",
             PTR,
-            [PTR, PTR, PTR, I32, I32],
-            [(np, PTR), (hp, PTR), ("null", PTR), ("256", I32), ("256", I32)],
+            [PTR, I64],
+            [(f"@__mn_worker_{name}", PTR), (size, I64)],
         )
-        self._rt("mapanare_agent_spawn", I32, [PTR], [(ap, PTR)])
+        self._rt("mapanare_agent_spawn_worker", VOID, [PTR], [(ap, PTR)])
+        self._L(f"store ptr {ap}, ptr {slot}")
         self._put(i.dest, ap, PTR)
 
     def _do_agent_send(self, i: AgentSend) -> None:
+        info = self._agents.get(i.agent.ty.type_info.name)
+        if info is None or i.channel not in info.input_types:
+            raise ValueError(f"unknown agent input channel '{i.channel}'")
         av, at = self._get(i.agent)
         vv, vt = self._get(i.val)
+        if vt != self._rty(info.input_types[i.channel]):
+            raise ValueError(f"message type does not match agent input '{i.channel}'")
+        size = self._agent_payload_size(vt)
         va = self._alloca(vt, "as")
         self._L(f"store {vt} {vv}, ptr {va}")
-        vp = va  # opaque ptr, no bitcast
-        self._ensure("mapanare_agent_send", I32, [PTR, PTR])
-        self._rt("mapanare_agent_send", I32, [PTR, PTR], [(av, at), (vp, PTR)])
+        self._rt(
+            "mapanare_agent_send_copy", VOID, [PTR, PTR, I64], [(av, at), (va, PTR), (size, I64)]
+        )
 
     def _do_agent_sync(self, i: AgentSync) -> None:
+        info = self._agents.get(i.agent.ty.type_info.name)
+        if info is None or i.channel not in info.output_types:
+            raise ValueError(f"unknown agent output channel '{i.channel}'")
         av, at = self._get(i.agent)
-        op = self._alloca(PTR, "ao")
-        self._ensure("mapanare_agent_recv_blocking", I32, [PTR, "ptr"])
-        self._rt("mapanare_agent_recv_blocking", I32, [PTR, "ptr"], [(av, at), (op, "ptr")])
-        raw = self._f("ar")
-        self._L(f"{raw} = load ptr, ptr {op}")
-        tt = self._rty(i.dest.ty)
-        if tt == VOID:
-            self._put(i.dest, "0", I1)
-        else:
-            tp = raw  # opaque ptr, no bitcast
-            r = self._f("arv")
-            self._L(f"{r} = load {tt}, ptr {tp}")
-            self._put(i.dest, r, tt)
+        ty = self._rty(info.output_types[i.channel])
+        size = self._agent_payload_size(ty)
+        op = self._alloca(ty, "ao")
+        self._rt(
+            "mapanare_agent_recv_blocking_copy",
+            VOID,
+            [PTR, PTR, I64],
+            [(av, at), (op, PTR), (size, I64)],
+        )
+        result = self._f("arv")
+        self._L(f"{result} = load {ty}, ptr {op}")
+        if ty == STR:
+            self._track_copied_string(i.dest.name, result)
+        self._put(i.dest, result, ty)
 
     # --- Signal ---
     def _do_sig_init(self, i: SignalInit) -> None:
@@ -7371,7 +7440,7 @@ ok:
             )
         in_ty = param_tys[0]
 
-        large_ret = self._is_large_struct(ret_ty)
+        large_ret = self._use_sret(ret_ty)
         ret_sz = max(_tsz(ret_ty), 1)  # malloc(0) is implementation-defined
 
         # Ensure malloc is available to the wrapper.

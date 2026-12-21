@@ -25,7 +25,7 @@ English | [Español](docs/README.es.md) | [中文版](docs/README.zh-CN.md) | [P
 [![Discord](https://img.shields.io/discord/1480688663674359810?style=for-the-badge&logo=discord&logoColor=white&label=Discord&color=5865F2)](https://discord.gg/5hpGBm3WXf)
 
 [![License](https://img.shields.io/badge/license-MIT-green.svg?style=flat-square)](LICENSE)
-[![Version](https://img.shields.io/badge/version-5.54.2-blue.svg?style=flat-square)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-5.55.0-blue.svg?style=flat-square)](CHANGELOG.md)
 [![Goldens](https://img.shields.io/badge/goldens-104_fixtures-blue.svg?style=flat-square)](tests/golden)
 [![CI](https://github.com/Mapanare-Research/Mapanare/actions/workflows/ci.yml/badge.svg?branch=dev)](https://github.com/Mapanare-Research/Mapanare/actions/workflows/ci.yml?query=branch%3Adev)
 [![GitHub Stars](https://img.shields.io/github/stars/Mapanare-Research/Mapanare?style=flat-square&color=f5c542)](https://github.com/Mapanare-Research/Mapanare/stargazers)
@@ -139,16 +139,29 @@ mnc build your_script.py -o your_script
 ## Language Features
 
 ```mn
-// Agents — first-class concurrent actors
-agent Counter:
-    state count: Int = 0
-    on increment: count = count + 1
-    on get_count -> Int = count
+agent Doubler:
+    input messages: Int
+    output results: Int
+    fn handle(x: Int) -> Int:
+        return x * 2
 
-// Signals — reactive state
-let temperature = signal(72.0)
-let alert = computed(|| temperature.get() > 100.0)
+fn main():
+    let worker = spawn Doubler()
+    worker.messages <- 21
+    let result = sync worker.results
+    print(result)                    // 42
 
+    let mut count = signal(1)
+    let doubled = signal { count.value * 2 }
+    count.value = 5
+    print(doubled.value)             // 10
+```
+
+Run `mnc run examples/agents/doubler.mn` and `mnc run examples/signals/counter.mn`
+to try the two features. See the [agent](docs/SPEC.md#91-overview) and [signal](docs/SPEC.md#101-overview)
+sections for the native compiler's current limits.
+
+```mn
 // Streams — composable data pipelines
 let results = data_stream
     |> filter(|x| x > 0)

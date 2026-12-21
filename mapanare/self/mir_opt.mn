@@ -683,8 +683,16 @@ fn replace_uses_in_instr(inst: Instruction, old_name: String, new_name: String) 
         return Instruction::WrapOk(instr_dest(inst), replace_use(instr_wrap_val(inst), old_name, new_name))
     if ik == "wrap_err":
         return Instruction::WrapErr(instr_dest(inst), replace_use(instr_wrap_val(inst), old_name, new_name))
+    if ik == "signal_init":
+        return Instruction::SignalInit(instr_dest(inst), instr_signal_type(inst), replace_use(instr_signal_val(inst), old_name, new_name))
     if ik == "signal_get":
-        return Instruction::SignalGet(instr_dest(inst), replace_use(instr_agentsync_agent(inst), old_name, new_name))
+        return Instruction::SignalGet(instr_dest(inst), replace_use(instr_signalget_sig(inst), old_name, new_name))
+    if ik == "signal_computed":
+        let deps: List<Value> = instr_signal_deps(inst)
+        let mut replaced: List<Value> = []
+        for di in 0..len(deps):
+            replaced.push(replace_use(deps[di], old_name, new_name))
+        return Instruction::SignalComputed(instr_dest(inst), instr_signal_helper(inst), replaced)
     // Two-use instructions
     if ik == "binop":
         return Instruction::BinOp(instr_dest(inst), instr_binop_op(inst), replace_use(instr_binop_lhs(inst), old_name, new_name), replace_use(instr_binop_rhs(inst), old_name, new_name))
@@ -699,7 +707,7 @@ fn replace_uses_in_instr(inst: Instruction, old_name: String, new_name: String) 
     if ik == "index_set":
         return Instruction::IndexSet(replace_use(instr_indexset_obj(inst), old_name, new_name), replace_use(instr_indexset_idx(inst), old_name, new_name), replace_use(instr_indexset_val(inst), old_name, new_name))
     if ik == "signal_set":
-        return Instruction::SignalSet(replace_use(instr_agentsync_agent(inst), old_name, new_name), replace_use(instr_agentsend_val(inst), old_name, new_name))
+        return Instruction::SignalSet(replace_use(instr_signalset_sig(inst), old_name, new_name), replace_use(instr_signalset_val(inst), old_name, new_name))
     // Branch/switch — condition value
     if ik == "branch":
         return Instruction::Branch(replace_use(instr_branch_cond(inst), old_name, new_name), instr_branch_true(inst), instr_branch_false(inst))
@@ -788,7 +796,7 @@ fn replace_uses_in_instr(inst: Instruction, old_name: String, new_name: String) 
     if ik == "block_on":
         return Instruction::BlockOn(instr_dest(inst), replace_use(instr_block_on_future(inst), old_name, new_name))
     // For remaining rare types (agent_spawn, agent_send, agent_sync,
-    // signal_init, stream_op, tensor_init, map_init), keep as-is.
+    // stream_op, tensor_init, map_init), keep as-is.
     return inst
 
 // Clone a single instruction with renamed values
@@ -1094,6 +1102,15 @@ fn clone_instr_for_inline(inst: Instruction, prefix: String, renames: List<Const
         let new_dest: Value = rename_value(instr_dest(inst), prefix, renames)
         let new_val: Value = rename_value(instr_signal_val(inst), prefix, renames)
         result.push(Instruction::SignalInit(new_dest, instr_signal_type(inst), new_val))
+        return result
+
+    // SignalComputed — rename the captures, keeping the helper symbol.
+    if ik == "signal_computed":
+        let deps: List<Value> = instr_signal_deps(inst)
+        let mut renamed: List<Value> = []
+        for di in 0..len(deps):
+            renamed.push(rename_value(deps[di], prefix, renames))
+        result.push(Instruction::SignalComputed(rename_value(instr_dest(inst), prefix, renames), instr_signal_helper(inst), renamed))
         return result
 
     // SignalGet — dest + sig

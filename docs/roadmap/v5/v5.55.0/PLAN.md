@@ -1,4 +1,11 @@
-# v5.55.0 — Ai.1 + Nu.2 — `_specialize_fn` body-walk fix + macOS notarization
+# v5.55.0 — Agents, signals and memory ownership
+
+The dev milestone now covers typed worker dispatch, computed signal
+updates and safe scheduler shutdown. The [specification](../../../SPEC.md#9-agent-model)
+documents the supported subset. The original generics and macOS signing
+items below remain deferred.
+
+## Original proposal — Ai.1 + Nu.2
 
 **Status:** PLANNING
 **Type:** Final v5.x drain release. Closes the two remaining MEDIUM

@@ -57,6 +57,13 @@ def _failing_handler() -> HANDLER_FN:
 class TestAgentLifecycle:
     """Agent creation, spawn, and stop."""
 
+    def test_destroy_discards_pending_integer_messages(self) -> None:
+        agent = NativeAgent("pending", _echo_handler())
+        # With no worker, these tokens must still be in the inbox at teardown.
+        assert agent.send(1)
+        assert agent.send(42)
+        agent.destroy()
+
     def test_init_state_idle(self) -> None:
         h = _echo_handler()
         agent = NativeAgent("test_idle", h)
@@ -200,15 +207,17 @@ class TestAgentMetrics:
         h = _echo_handler()
         agent = NativeAgent("metrics_count", h)
         agent.spawn()
-        time.sleep(0.05)
-
-        for i in range(5):
-            agent.send(i + 1)
-
-        time.sleep(0.3)
-        assert agent.messages_processed == 5
-        agent.stop()
-        agent.destroy()
+        try:
+            for i in range(5):
+                assert agent.send(i + 1)
+            deadline = time.monotonic() + 5
+            while agent.messages_processed < 5 and time.monotonic() < deadline:
+                time.sleep(0.001)
+            assert agent.messages_processed == 5
+        finally:
+            # The outbox still contains all five borrowed integer tokens.
+            agent.stop()
+            agent.destroy()
 
     def test_initial_metrics_zero(self) -> None:
         h = _echo_handler()

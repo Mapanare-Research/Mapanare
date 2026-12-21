@@ -263,13 +263,8 @@ typedef struct mapanare_agent {
      * and never double-joins when stop() was already called. */
     mapanare_atomic_i32      needs_join;
 
-    /* v4.33.0 Phase 4.3 (Viper M5, 2nd cycle): optional destructor for
-     * in-flight messages. If non-NULL, mapanare_agent_destroy calls
-     * message_dtor(msg) for every message still in the inbox/outbox
-     * before discarding it. Set by the compiler's agent wrapper at
-     * spawn time when the message type is heap-allocated. NULL means
-     * "caller owns lifetime" (backwards-compatible with all existing
-     * agents). */
+    /* Defaults to free for queued heap messages. NULL leaves ownership
+     * with the caller, e.g. for opaque integer tokens. */
     void (*message_dtor)(void *msg);
 
     /* v5.42.0 As.6: supervision hooks. APPEND-ONLY — old binaries
@@ -295,6 +290,11 @@ typedef struct mapanare_agent {
 MAPANARE_EXPORT int  mapanare_agent_init(mapanare_agent_t *agent, const char *name,
                                   mapanare_handler_fn handler, void *agent_data,
                                   uint32_t inbox_cap, uint32_t outbox_cap);
+
+/** Override the default free() for discarded messages after init and before
+ *  spawn. Pass NULL for caller-owned messages. */
+MAPANARE_EXPORT void mapanare_agent_set_message_dtor(mapanare_agent_t *agent,
+                                                    void (*dtor)(void *));
 
 /** Spawn (start) the agent on its own thread.  Returns 0 on success. */
 MAPANARE_EXPORT int  mapanare_agent_spawn(mapanare_agent_t *agent);
@@ -336,6 +336,18 @@ MAPANARE_EXPORT mapanare_agent_t *mapanare_agent_new(const char *name,
 /** Blocking receive from agent's outbox. Waits until message available or agent stopped.
  *  Returns 0 on success, -1 if agent stopped with no more messages. */
 MAPANARE_EXPORT int mapanare_agent_recv_blocking(mapanare_agent_t *agent, void **out);
+
+/* Typed compiler workers. A callback borrows the input and replaces it with
+ * its result. Widths are bytes for scalars, -1 for an owned MnString. */
+typedef void (*mapanare_worker_fn)(void *slot);
+MAPANARE_EXPORT mapanare_agent_t *mapanare_agent_new_worker(mapanare_worker_fn handler,
+                                                           int64_t result_size);
+MAPANARE_EXPORT void mapanare_agent_spawn_worker(mapanare_agent_t *agent);
+MAPANARE_EXPORT void mapanare_agent_send_copy(mapanare_agent_t *agent,
+                                             const void *value, int64_t size);
+MAPANARE_EXPORT void mapanare_agent_recv_blocking_copy(mapanare_agent_t *agent,
+                                                       void *dest, int64_t size);
+MAPANARE_EXPORT void mapanare_agent_close(mapanare_agent_t *agent);
 
 /** Set the restart policy for an agent. Must be called before spawn. */
 MAPANARE_EXPORT void mapanare_agent_set_restart_policy(mapanare_agent_t *agent,

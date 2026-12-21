@@ -249,6 +249,8 @@ struct EmitState:
     // *running* compiler emits IR for its own host.
     is_windows: Bool
     win_arch: Int
+    signal_slots: List<String>
+    agent_slots: List<String>
 
 fn new_emit_state(module_name: String) -> EmitState:
     let lines: List<String> = []
@@ -282,7 +284,9 @@ fn new_emit_state(module_name: String) -> EmitState:
     let owned_struct_string_indices: List<Int> = []
     let owned_struct_map_names: List<String> = []
     let owned_struct_map_indices: List<Int> = []
-    return new EmitState { lines: lines, counter: 0, functions: functions, structs: structs, module_name: module_name, str_counter: 0, str_globals: str_globals, current_ret_type: "void", enum_names: enum_names, enum_infos: enum_infos, enum_inline_slots: enum_inline_slots, str_owned: str_owned, list_owned: list_owned, boxed_owned: boxed_owned, tensor_owned: tensor_owned, moved_locals: moved_locals, entry_prelude_lines: entry_prelude_lines, entry_block_body: entry_block_body, in_entry_block: false, loop_depth: 0, str_owned_source: str_owned_source, list_owned_source: list_owned_source, boxed_owned_source: boxed_owned_source, tensor_owned_source: tensor_owned_source, map_owned: map_owned, map_owned_source: map_owned_source, fresh_struct_values: fresh_struct_values, boxed_payload_ty: boxed_payload_ty, owned_struct_names: owned_struct_names, owned_struct_list_indices: owned_struct_list_indices, owned_struct_string_names: owned_struct_string_names, owned_struct_string_indices: owned_struct_string_indices, owned_struct_map_names: owned_struct_map_names, owned_struct_map_indices: owned_struct_map_indices, current_ret_kind: 0, is_windows: false, win_arch: 0 }
+    let signal_slots: List<String> = []
+    let agent_slots: List<String> = []
+    return new EmitState { lines: lines, counter: 0, functions: functions, structs: structs, module_name: module_name, str_counter: 0, str_globals: str_globals, current_ret_type: "void", enum_names: enum_names, enum_infos: enum_infos, enum_inline_slots: enum_inline_slots, str_owned: str_owned, list_owned: list_owned, boxed_owned: boxed_owned, tensor_owned: tensor_owned, moved_locals: moved_locals, entry_prelude_lines: entry_prelude_lines, entry_block_body: entry_block_body, in_entry_block: false, loop_depth: 0, str_owned_source: str_owned_source, list_owned_source: list_owned_source, boxed_owned_source: boxed_owned_source, tensor_owned_source: tensor_owned_source, map_owned: map_owned, map_owned_source: map_owned_source, fresh_struct_values: fresh_struct_values, boxed_payload_ty: boxed_payload_ty, owned_struct_names: owned_struct_names, owned_struct_list_indices: owned_struct_list_indices, owned_struct_string_names: owned_struct_string_names, owned_struct_string_indices: owned_struct_string_indices, owned_struct_map_names: owned_struct_map_names, owned_struct_map_indices: owned_struct_map_indices, current_ret_kind: 0, is_windows: false, win_arch: 0, signal_slots: signal_slots, agent_slots: agent_slots }
 
 fn build_internal_struct_list() -> List<StructEntry>:
     let mut list: List<StructEntry> = []
@@ -292,7 +296,7 @@ fn build_internal_struct_list() -> List<StructEntry>:
     list.push(make_entry("StructEntry", ["name", "field_names", "field_types", "llvm_type"]))
     list.push(make_entry("MIRModule", ["name", "functions", "structs", "enums", "extern_fns", "agents", "pipes", "imports", "trait_names", "consts"]))
     list.push(make_entry("LowerState", ["module", "current_fn", "current_block_idx", "tmp_counter", "block_counter", "vars", "scope_stack", "impl_methods", "struct_fields", "enum_variants", "lambda_vars", "fn_blocks", "generic_fns", "generic_structs", "generic_enums", "loop_header_label", "loop_exit_label", "comp_type_hint", "map_type_hint", "struct_update_counter", "chain_compare_counter", "expected_enum_name", "current_fn_ret"]))
-    list.push(make_entry("EmitState", ["lines", "counter", "functions", "structs", "module_name", "str_counter", "str_globals", "current_ret_type", "enum_names", "enum_infos", "enum_inline_slots", "str_owned", "list_owned", "boxed_owned", "tensor_owned", "moved_locals", "entry_prelude_lines", "entry_block_body", "in_entry_block", "loop_depth", "str_owned_source", "list_owned_source", "boxed_owned_source", "tensor_owned_source", "map_owned", "map_owned_source", "fresh_struct_values", "boxed_payload_ty", "owned_struct_names", "owned_struct_list_indices", "owned_struct_string_names", "owned_struct_string_indices", "owned_struct_map_names", "owned_struct_map_indices", "current_ret_kind", "is_windows", "win_arch"]))
+    list.push(make_entry("EmitState", ["lines", "counter", "functions", "structs", "module_name", "str_counter", "str_globals", "current_ret_type", "enum_names", "enum_infos", "enum_inline_slots", "str_owned", "list_owned", "boxed_owned", "tensor_owned", "moved_locals", "entry_prelude_lines", "entry_block_body", "in_entry_block", "loop_depth", "str_owned_source", "list_owned_source", "boxed_owned_source", "tensor_owned_source", "map_owned", "map_owned_source", "fresh_struct_values", "boxed_payload_ty", "owned_struct_names", "owned_struct_list_indices", "owned_struct_string_names", "owned_struct_string_indices", "owned_struct_map_names", "owned_struct_map_indices", "current_ret_kind", "is_windows", "win_arch", "signal_slots", "agent_slots"]))
     list.push(make_entry("LowerResult", ["value", "state"]))
     list.push(make_entry("CompileResult", ["success", "ir_text", "errors"]))
     list.push(make_entry("MatchBuildResult", ["state", "arm_labels", "arm_indices", "cases_text", "default_label"]))
@@ -307,7 +311,7 @@ fn build_internal_struct_list() -> List<StructEntry>:
     list.push(make_entry("ImplEntry", ["key", "mir_name"]))
     list.push(make_entry("ImportInfo", ["path", "items"]))
     list.push(make_entry("ModuleConst", ["name", "type_name", "int_value", "str_value", "is_string"]))
-    list.push(make_entry("AgentInfo", ["name", "inputs", "outputs", "method_names"]))
+    list.push(make_entry("AgentInfo", ["name", "inputs", "outputs", "method_names", "input_type", "output_type"]))
     list.push(make_entry("PipeInfo", ["name", "stages"]))
     list.push(make_entry("MIRFunction", ["name", "params", "return_type", "blocks", "decorators", "is_public"]))
     list.push(make_entry("BasicBlock", ["label", "instructions"]))
@@ -333,8 +337,8 @@ fn register_all_internal_structs(st: EmitState) -> EmitState:
     s = register_internal_struct(s, "MIRModule", ["name", "functions", "structs", "enums", "extern_fns", "agents", "pipes", "imports", "trait_names", "consts"])
     // LowerState: module, current_fn, current_block_idx, tmp_counter, block_counter, vars, scope_stack, impl_methods, struct_fields, enum_variants, lambda_vars, fn_blocks, generic_fns, generic_structs, generic_enums, loop_header_label, loop_exit_label, comp_type_hint, map_type_hint, struct_update_counter, chain_compare_counter, expected_enum_name, current_fn_ret
     s = register_internal_struct(s, "LowerState", ["module", "current_fn", "current_block_idx", "tmp_counter", "block_counter", "vars", "scope_stack", "impl_methods", "struct_fields", "enum_variants", "lambda_vars", "fn_blocks", "generic_fns", "generic_structs", "generic_enums", "loop_header_label", "loop_exit_label", "comp_type_hint", "map_type_hint", "struct_update_counter", "chain_compare_counter", "expected_enum_name", "current_fn_ret"])
-    // EmitState: lines, counter, functions, structs, module_name, str_counter, str_globals, current_ret_type, enum_names, enum_infos, enum_inline_slots, str_owned, list_owned, boxed_owned, tensor_owned, moved_locals, entry_prelude_lines, entry_block_body, in_entry_block, loop_depth, str_owned_source, list_owned_source, boxed_owned_source, tensor_owned_source, map_owned, map_owned_source, boxed_payload_ty, owned_struct_names, owned_struct_list_indices, owned_struct_string_names, owned_struct_string_indices, owned_struct_map_names, owned_struct_map_indices, current_ret_kind, is_windows, win_arch
-    s = register_internal_struct(s, "EmitState", ["lines", "counter", "functions", "structs", "module_name", "str_counter", "str_globals", "current_ret_type", "enum_names", "enum_infos", "enum_inline_slots", "str_owned", "list_owned", "boxed_owned", "tensor_owned", "moved_locals", "entry_prelude_lines", "entry_block_body", "in_entry_block", "loop_depth", "str_owned_source", "list_owned_source", "boxed_owned_source", "tensor_owned_source", "map_owned", "map_owned_source", "fresh_struct_values", "boxed_payload_ty", "owned_struct_names", "owned_struct_list_indices", "owned_struct_string_names", "owned_struct_string_indices", "owned_struct_map_names", "owned_struct_map_indices", "current_ret_kind", "is_windows", "win_arch"])
+    // EmitState: lines, counter, functions, structs, module_name, str_counter, str_globals, current_ret_type, enum_names, enum_infos, enum_inline_slots, str_owned, list_owned, boxed_owned, tensor_owned, moved_locals, entry_prelude_lines, entry_block_body, in_entry_block, loop_depth, str_owned_source, list_owned_source, boxed_owned_source, tensor_owned_source, map_owned, map_owned_source, boxed_payload_ty, owned_struct_names, owned_struct_list_indices, owned_struct_string_names, owned_struct_string_indices, owned_struct_map_names, owned_struct_map_indices, current_ret_kind, is_windows, win_arch, signal_slots, agent_slots
+    s = register_internal_struct(s, "EmitState", ["lines", "counter", "functions", "structs", "module_name", "str_counter", "str_globals", "current_ret_type", "enum_names", "enum_infos", "enum_inline_slots", "str_owned", "list_owned", "boxed_owned", "tensor_owned", "moved_locals", "entry_prelude_lines", "entry_block_body", "in_entry_block", "loop_depth", "str_owned_source", "list_owned_source", "boxed_owned_source", "tensor_owned_source", "map_owned", "map_owned_source", "fresh_struct_values", "boxed_payload_ty", "owned_struct_names", "owned_struct_list_indices", "owned_struct_string_names", "owned_struct_string_indices", "owned_struct_map_names", "owned_struct_map_indices", "current_ret_kind", "is_windows", "win_arch", "signal_slots", "agent_slots"])
     // LowerResult: value, state
     s = register_internal_struct(s, "LowerResult", ["value", "state"])
     // CompileResult: success, ir_text, errors
@@ -363,8 +367,7 @@ fn register_all_internal_structs(st: EmitState) -> EmitState:
     s = register_internal_struct(s, "ImportInfo", ["path", "items"])
     // ModuleConst: name, type_name, int_value, str_value, is_string
     s = register_internal_struct(s, "ModuleConst", ["name", "type_name", "int_value", "str_value", "is_string"])
-    // AgentInfo: name, inputs, outputs, method_names
-    s = register_internal_struct(s, "AgentInfo", ["name", "inputs", "outputs", "method_names"])
+    s = register_internal_struct(s, "AgentInfo", ["name", "inputs", "outputs", "method_names", "input_type", "output_type"])
     // PipeInfo: name, stages
     s = register_internal_struct(s, "PipeInfo", ["name", "stages"])
     // MIRFunction: name, params, return_type, blocks, decorators, is_public
@@ -1199,9 +1202,6 @@ fn get_fn_attrs(name: String) -> String:
     if name == "mapanare_agent_recv_blocking": return " nounwind"
     if name == "mapanare_agent_stop": return " nounwind willreturn"
     if name == "mapanare_agent_destroy": return " nounwind willreturn"
-    if name == "__mn_agent_spawn": return " nounwind willreturn"
-    if name == "__mn_agent_send": return " nounwind willreturn"
-    if name == "__mn_agent_sync": return " nounwind willreturn"
     // -- Signal runtime --
     if name == "__mn_signal_get": return " nounwind"
     if name == "__mn_signal_set": return " nounwind willreturn"
@@ -1460,14 +1460,18 @@ fn declare_all_runtime(st: EmitState) -> EmitState:
     s = declare_runtime_fn(s, "__mn_tensor_step_slice", "ptr", "ptr, ptr, ptr, ptr, i64")
 
     // Agent runtime
-    s = declare_runtime_fn(s, "__mn_agent_spawn", "ptr", "ptr, ptr")
-    s = declare_runtime_fn(s, "__mn_agent_send", "void", "ptr, ptr, ptr")
-    s = declare_runtime_fn(s, "__mn_agent_sync", "ptr", "ptr, ptr")
+    s = declare_runtime_fn(s, "mapanare_agent_new_worker", "ptr", "ptr, i64")
+    s = declare_runtime_fn(s, "mapanare_agent_spawn_worker", "void", "ptr")
+    s = declare_runtime_fn(s, "mapanare_agent_send_copy", "void", "ptr, ptr, i64")
+    s = declare_runtime_fn(s, "mapanare_agent_recv_blocking_copy", "void", "ptr, ptr, i64")
+    s = declare_runtime_fn(s, "mapanare_agent_close", "void", "ptr")
 
     // Signal runtime
-    s = declare_runtime_fn(s, "__mn_signal_new", "ptr", "ptr")
+    s = declare_runtime_fn(s, "__mn_signal_new", "ptr", "ptr, i64")
+    s = declare_runtime_fn(s, "__mn_signal_computed", "ptr", "ptr, ptr, ptr, i64, i64")
     s = declare_runtime_fn(s, "__mn_signal_get", "ptr", "ptr")
     s = declare_runtime_fn(s, "__mn_signal_set", "void", "ptr, ptr")
+    s = declare_runtime_fn(s, "__mn_signal_free", "void", "ptr")
 
     // I/O builtins (v3.41.0)
     s = declare_runtime_fn(s, "__mn_read_line", llvm_string(), "")
@@ -1880,7 +1884,7 @@ fn emit_mir_by_kind(st: EmitState, inst: Instruction, kind: String) -> EmitState
         if call_dest.ty.kind == TK_STRING() || is_string_returning_builtin(call_fn_name):
             s_call = emit_track_string(s_call, call_dest.name)
         return s_call
-    if kind == "return": return emit_mir_return(st, instr_return_val(inst))
+    if kind == "return": return emit_mir_return(emit_agent_cleanup(st), instr_return_val(inst))
     if kind == "jump": return emit_line(st, emit_br(instr_jump_target(inst)))
     if kind == "branch": return emit_mir_branch(st, inst)
     if kind == "switch": return emit_mir_switch(st, instr_switch_tag(inst), instr_switch_cases(inst), instr_switch_default(inst))
@@ -1888,6 +1892,7 @@ fn emit_mir_by_kind(st: EmitState, inst: Instruction, kind: String) -> EmitState
     if kind == "agent_send": return emit_agent_send(st, instr_agentsend_agent(inst), instr_agentsend_channel(inst), instr_agentsend_val(inst))
     if kind == "agent_sync": return emit_agent_sync(st, instr_dest(inst), instr_agentsync_agent(inst), instr_agentsync_channel(inst))
     if kind == "signal_init": return emit_signal_init(st, instr_dest(inst), instr_signal_type(inst), instr_signal_val(inst))
+    if kind == "signal_computed": return emit_signal_computed(st, instr_dest(inst), instr_signal_helper(inst), instr_signal_deps(inst))
     if kind == "signal_get": return emit_signal_get(st, instr_dest(inst), instr_signalget_sig(inst))
     if kind == "signal_set": return emit_signal_set(st, instr_signalset_sig(inst), instr_signalset_val(inst))
     if kind == "stream_op": return emit_stream_op(st, instr_dest(inst), instr_streamop_kind(inst), instr_streamop_source(inst), instr_streamop_args(inst))
@@ -3535,6 +3540,15 @@ fn emit_load(st: EmitState, dest: Value, ptr: Value) -> EmitState:
 fn emit_store(st: EmitState, ptr: Value, val: Value) -> EmitState:
     let val_ty: String = resolve_type(st, val.ty)
     let ptr_ty: String = resolve_type(st, ptr.ty)
+    // The next sync can replace its String before another local finishes
+    // reading the previous reply. Give each loop store its own snapshot.
+    if st.loop_depth > 0 && len(st.agent_slots) > 0 && val.ty.kind == TK_STRING() && ptr.ty.kind == TK_STRING() && ptr.name.ends_with(".addr"):
+        let mut s: EmitState = st
+        let snapshot: String = "%agent.snapshot." + toString(s.counter)
+        s.counter = s.counter + 1
+        s = emit_rt_call(s, snapshot, llvm_string(), "__mn_str_copy", llvm_string() + " " + val.name)
+        s = emit_track_string(s, snapshot)
+        return emit_line(s, llvm_store(val_ty, snapshot, ptr.name))
     // A struct parameter is a shallow copy. Unlike a standalone borrowed
     // argument, its mutable list fields have local owner slots. Give each
     // slot a share before a push can detach it or replace the handle.
@@ -5493,6 +5507,18 @@ fn register_struct_owner_slots(st: EmitState, f: MIRFunction) -> EmitState:
         for ii in 0..len(bb.instructions):
             let inst: Instruction = bb.instructions[ii]
             let kind: String = instr_kind(inst)
+            // The creation site owns a handle. Stores and loads are aliases.
+            // Zeroing slots in the entry block covers untaken branches.
+            if kind == "agent_spawn":
+                let owner: String = instr_dest(inst).name + ".agent.owner"
+                s.agent_slots.push(owner)
+                s.entry_prelude_lines.push("  " + owner + " = alloca ptr, align 8")
+                s.entry_prelude_lines.push("  store ptr null, ptr " + owner)
+            if kind == "signal_init" || kind == "signal_computed":
+                let slot: String = instr_dest(inst).name + ".signal.owner"
+                s.signal_slots.push(slot)
+                s.entry_prelude_lines.push("  " + slot + " = alloca ptr, align 8")
+                s.entry_prelude_lines.push("  store ptr null, ptr " + slot)
             if kind == "call" || kind == "copy" || kind == "struct_init" || kind == "store":
                 let mut dest: Value = instr_dest(inst)
                 if kind == "store": dest = instr_store_ptr(inst)
@@ -6244,7 +6270,7 @@ fn ret_ty_is_aggregate(st: EmitState, ret_ty: String) -> Bool:
 
 fn emit_drop_glue(st: EmitState, ret_val: String, ret_ty: String) -> EmitState:
     // Fast path: no owners means nothing to drop.
-    if len(st.str_owned) == 0 && len(st.list_owned) == 0 && len(st.boxed_owned) == 0 && len(st.tensor_owned) == 0 && len(st.map_owned) == 0:
+    if len(st.str_owned) == 0 && len(st.list_owned) == 0 && len(st.boxed_owned) == 0 && len(st.tensor_owned) == 0 && len(st.map_owned) == 0 && len(st.signal_slots) == 0:
         return st
 
     // v5.6.9 Ve.3 — List return multi-level UAF: when the function returns
@@ -6272,6 +6298,13 @@ fn emit_drop_glue(st: EmitState, ret_val: String, ret_ty: String) -> EmitState:
         return st
 
     let mut s: EmitState = st
+    // Each computed signal unsubscribes from live dependencies on drop.
+    for offset in 0..len(st.signal_slots):
+        let slot: String = st.signal_slots[len(st.signal_slots) - offset - 1]
+        let ptr_name: String = "%signal.drop." + toString(s.counter)
+        s.counter = s.counter + 1
+        s = emit_line(s, "  " + ptr_name + " = load ptr, ptr " + slot)
+        s = emit_rt_call_void(s, "__mn_signal_free", "ptr " + ptr_name)
     let mut ret_str_ptrs: List<String> = []
     let mut ret_list_ptrs: List<String> = []
     let mut ret_box_ptrs: List<String> = []
@@ -6620,35 +6653,145 @@ fn emit_mir_switch(st: EmitState, tag: Value, cases_text: String, default_bb: St
 // Agent instructions
 // ---------------------------------------------------------------------------
 
-fn emit_agent_spawn(st: EmitState, dest: Value, ty: MIRType, args: List<Value>) -> EmitState:
-    let dn: String = dest.name
-    let mut s: EmitState = st
-    // Call agent spawn runtime function
-    s = emit_rt_call(s, dn, "ptr", "__mn_agent_spawn", "ptr null, ptr null")
-    s
+fn agent_payload_size(ty: String) -> String:
+    if ty == "i1" || ty == "i8": return "1"
+    if ty == "i64" || ty == "double": return "8"
+    if ty == llvm_string(): return "-1"
+    __mn_str_eprint("error: unsupported agent payload " + ty + "\n")
+    __mn_exit(1)
+    return "0"
 
-fn emit_agent_send(st: EmitState, ag: Value, channel: String, val: Value) -> EmitState = emit_rt_call_void(st, "__mn_agent_send", "ptr " + ag.name + ", ptr null, ptr null")
+// Only pointers and widths cross the C ABI. The typed handler and its
+// trampoline share the internal calling convention of this module.
+fn emit_agent_worker(st: EmitState, info: AgentInfo) -> EmitState:
+    let method: String = info.name + "_handle"
+    let handler: Option<FnEntry> = find_function(st, method)
+    match handler:
+        Some(sig) =>:
+            if len(sig.param_types) == 1 && len(info.inputs) == 1 && len(info.outputs) == 1:
+                let inp: String = resolve_mir_type(info.input_type)
+                let out: String = resolve_mir_type(info.output_type)
+                agent_payload_size(inp)
+                agent_payload_size(out)
+                if inp != sig.param_types[0] || out != sig.ret_type:
+                    __mn_str_eprint("error: agent " + info.name + " handler does not match its channels\n")
+                    __mn_exit(1)
+                let mut s: EmitState = emit_line(st, "define private void @.mn.worker." + info.name + "(ptr %slot) {")
+                s = emit_line(s, "  %input = load " + inp + ", ptr %slot")
+                if use_sret_return(s, out):
+                    s = emit_line(s, "  call void @" + method + "(ptr sret(" + out + ") %slot, " + inp + " %input)")
+                else:
+                    s = emit_line(s, "  %reply = call " + out + " @" + method + "(" + inp + " %input)")
+                    s = emit_line(s, "  store " + out + " %reply, ptr %slot")
+                s = emit_line(s, "  ret void")
+                return emit_line(s, "}")
+        _ => {}
+    __mn_str_eprint("error: agent " + info.name + " requires one input, one output and a unary handle method\n")
+    __mn_exit(1)
+    return st
+
+fn emit_agent_cleanup(st: EmitState) -> EmitState:
+    if len(st.agent_slots) == 0: return st
+    let mut s: EmitState = st
+    for i in 0..len(st.agent_slots):
+        let worker: String = "%agent.drop." + toString(s.counter)
+        s.counter = s.counter + 1
+        s = emit_line(s, "  " + worker + " = load ptr, ptr " + st.agent_slots[i])
+        s = emit_rt_call_void(s, "mapanare_agent_close", "ptr " + worker)
+    return s
+
+fn emit_agent_spawn(st: EmitState, dest: Value, ty: MIRType, args: List<Value>) -> EmitState:
+    let handler: Option<FnEntry> = find_function(st, ty.name + "_handle")
+    match handler:
+        Some(sig) =>:
+            if len(args) != 0 || len(sig.param_types) != 1:
+                __mn_str_eprint("error: expected a stateless agent with a unary handle method\n")
+                __mn_exit(1)
+            let size: String = agent_payload_size(sig.ret_type)
+            let owner: String = dest.name + ".agent.owner"
+            let old: String = dest.name + ".agent.old"
+            let mut s: EmitState = emit_line(st, "  " + old + " = load ptr, ptr " + owner)
+            s = emit_rt_call_void(s, "mapanare_agent_close", "ptr " + old)
+            s = emit_rt_call(s, dest.name, "ptr", "mapanare_agent_new_worker", "ptr @.mn.worker." + ty.name + ", i64 " + size)
+            s = emit_rt_call_void(s, "mapanare_agent_spawn_worker", "ptr " + dest.name)
+            return emit_line(s, "  store ptr " + dest.name + ", ptr " + owner)
+        _ =>:
+            __mn_str_eprint("error: missing agent handler for " + ty.name + "\n")
+            __mn_exit(1)
+    return st
+
+fn emit_agent_send(st: EmitState, ag: Value, channel: String, val: Value) -> EmitState:
+    let ty: String = resolve_mir_type(val.ty)
+    let slot: String = "%agent.send." + toString(st.counter)
+    let mut s: EmitState = st
+    s.counter = s.counter + 1
+    s.entry_prelude_lines.push("  " + slot + " = alloca " + ty + ", align 8")
+    s = emit_line(s, "  store " + ty + " " + val.name + ", ptr " + slot)
+    return emit_rt_call_void(s, "mapanare_agent_send_copy", "ptr " + ag.name + ", ptr " + slot + ", i64 " + agent_payload_size(ty))
 
 fn emit_agent_sync(st: EmitState, dest: Value, ag: Value, channel: String) -> EmitState:
-    let dn: String = dest.name
-    let s2: EmitState = emit_rt_call(st, dn, "ptr", "__mn_agent_sync", "ptr " + ag.name + ", ptr null")
-    s2
+    let ty: String = resolve_mir_type(dest.ty)
+    let slot: String = dest.name + ".agent.reply"
+    let mut s: EmitState = st
+    s.entry_prelude_lines.push("  " + slot + " = alloca " + ty + ", align 8")
+    s = emit_rt_call_void(s, "mapanare_agent_recv_blocking_copy", "ptr " + ag.name + ", ptr " + slot + ", i64 " + agent_payload_size(ty))
+    s = emit_line(s, "  " + dest.name + " = load " + ty + ", ptr " + slot)
+    if dest.ty.kind == TK_STRING(): return emit_track_string(s, dest.name)
+    return s
 
 // ---------------------------------------------------------------------------
 // Signal instructions
 // ---------------------------------------------------------------------------
 
 fn emit_signal_init(st: EmitState, dest: Value, ty: MIRType, val: Value) -> EmitState:
-    let dn: String = dest.name
-    let s2: EmitState = emit_rt_call(st, dn, "ptr", "__mn_signal_new", "ptr null")
-    s2
+    let payload: String = resolve_mir_type(ty)
+    let slot: String = dest.name + ".init"
+    let mut s: EmitState = emit_line(st, "  " + slot + " = alloca " + payload)
+    s = emit_line(s, "  store " + payload + " " + val.name + ", ptr " + slot)
+    s = emit_rt_call(s, dest.name, "ptr", "__mn_signal_new", "ptr " + slot + ", i64 " + toString(llvm_type_size(payload)))
+    return emit_line(s, "  store ptr " + dest.name + ", ptr " + dest.name + ".signal.owner")
 
 fn emit_signal_get(st: EmitState, dest: Value, sig: Value) -> EmitState:
-    let dn: String = dest.name
-    let s2: EmitState = emit_rt_call(st, dn, "ptr", "__mn_signal_get", "ptr " + sig.name)
-    s2
+    let raw: String = dest.name + ".raw"
+    let s: EmitState = emit_rt_call(st, raw, "ptr", "__mn_signal_get", "ptr " + sig.name)
+    return emit_line(s, "  " + dest.name + " = load " + resolve_mir_type(dest.ty) + ", ptr " + raw)
 
-fn emit_signal_set(st: EmitState, sig: Value, val: Value) -> EmitState = emit_rt_call_void(st, "__mn_signal_set", "ptr " + sig.name + ", ptr null")
+fn emit_signal_set(st: EmitState, sig: Value, val: Value) -> EmitState:
+    let slot: String = "%signal.write." + toString(st.counter)
+    let payload: String = resolve_mir_type(val.ty)
+    let mut s: EmitState = emit_line(st, "  " + slot + " = alloca " + payload)
+    s.counter = s.counter + 1
+    s = emit_line(s, "  store " + payload + " " + val.name + ", ptr " + slot)
+    return emit_rt_call_void(s, "__mn_signal_set", "ptr " + sig.name + ", ptr " + slot)
+
+// Adapt a normal typed MIR helper to MnSignalComputeFn(out, user_data).
+// The array doubles as callback context and remains live until frame exit.
+fn emit_signal_computed(st: EmitState, dest: Value, helper: String, deps: List<Value>) -> EmitState:
+    let payload: String = resolve_mir_type(signal_payload(dest.ty))
+    let n: String = toString(len(deps))
+    let callback: String = "@" + helper + ".apply"
+    let mut s: EmitState = emit_global(st, "define private void " + callback + "(ptr %out, ptr %ctx) {")
+    let mut context: String = "null"
+    let mut args: String = ""
+    if len(deps) > 0:
+        context = dest.name + ".deps"
+        s = emit_line(s, "  " + context + " = alloca [" + n + " x ptr], align 8")
+    for i in 0..len(deps):
+        let index: String = toString(i)
+        let slot: String = context + "." + index
+        s = emit_line(s, "  " + slot + " = getelementptr ptr, ptr " + context + ", i64 " + index)
+        s = emit_line(s, "  store ptr " + deps[i].name + ", ptr " + slot)
+        s = emit_global(s, "  %p" + index + " = getelementptr ptr, ptr %ctx, i64 " + index)
+        s = emit_global(s, "  %d" + index + " = load ptr, ptr %p" + index)
+        if i > 0: args = args + ", "
+        args = args + "ptr %d" + index
+    s = emit_global(s, "  %result = call " + payload + " @" + helper + "(" + args + ")")
+    s = emit_global(s, "  store " + payload + " %result, ptr %out")
+    s = emit_global(s, "  ret void")
+    s = emit_global(s, "}")
+    let params: String = "ptr " + callback + ", ptr " + context + ", ptr " + context + ", i64 " + n + ", i64 " + toString(llvm_type_size(payload))
+    s = emit_rt_call(s, dest.name, "ptr", "__mn_signal_computed", params)
+    return emit_line(s, "  store ptr " + dest.name + ", ptr " + dest.name + ".signal.owner")
 
 // ---------------------------------------------------------------------------
 // StreamOp instruction
@@ -6883,6 +7026,40 @@ fn unsupported_range_flow(f: MIRFunction) -> Bool:
             if kind == "phi" && instr_dest(inst).ty.kind == TK_RANGE(): return true
     return false
 
+fn has_signal_handle(values: List<Value>) -> Bool:
+    for i in 0..len(values):
+        if values[i].ty.kind == TK_SIGNAL(): return true
+    return false
+
+// Until signal handles are reference counted, a callback may only borrow
+// handles from the same frame. Reject sinks that can keep the handle alive
+// after its creating frame drops the owner and callback context.
+fn signal_handle_escapes(inst: Instruction) -> Bool:
+    let kind: String = instr_kind(inst)
+    if kind == "return":
+        let ret: Option<Value> = instr_return_val(inst)
+        match ret:
+            Some(v) => return v.ty.kind == TK_SIGNAL()
+            _ => return false
+    if kind == "call": return has_signal_handle(instr_call_args(inst))
+    if kind == "agent_spawn": return has_signal_handle(instr_agent_args(inst))
+    if kind == "agent_send": return instr_agentsend_val(inst).ty.kind == TK_SIGNAL()
+    if kind == "field_set": return instr_fieldset_val(inst).ty.kind == TK_SIGNAL()
+    if kind == "index_set": return instr_indexset_val(inst).ty.kind == TK_SIGNAL() || instr_indexset_idx(inst).ty.kind == TK_SIGNAL()
+    if kind == "list_init": return has_signal_handle(instr_list_elements(inst))
+    if kind == "enum_init": return has_signal_handle(instr_enum_payload(inst))
+    if kind == "wrap_some" || kind == "wrap_ok" || kind == "wrap_err":
+        return instr_wrap_val(inst).ty.kind == TK_SIGNAL()
+    if kind == "map_init":
+        let pairs: List<KVPair> = instr_map_pairs(inst)
+        for mi in 0..len(pairs):
+            if pairs[mi].key.ty.kind == TK_SIGNAL() || pairs[mi].val.ty.kind == TK_SIGNAL(): return true
+    if kind == "struct_init":
+        let fields: List<FieldPair> = instr_struct_fields(inst)
+        for fi in 0..len(fields):
+            if fields[fi].val.ty.kind == TK_SIGNAL(): return true
+    return false
+
 fn emit_mir_function(st: EmitState, f: MIRFunction, module: MIRModule) -> EmitState:
     if unsupported_range_flow(f):
         __mn_str_eprint("error: Range ownership in ")
@@ -6982,6 +7159,10 @@ fn emit_mir_function(st: EmitState, f: MIRFunction, module: MIRModule) -> EmitSt
     s.boxed_owned = fresh_boxed_owned
     s.moved_locals = fresh_moved_locals
     s.entry_prelude_lines = fresh_prelude
+    let fresh_signal_slots: List<String> = []
+    let fresh_agent_slots: List<String> = []
+    s.signal_slots = fresh_signal_slots
+    s.agent_slots = fresh_agent_slots
     s.entry_block_body = fresh_body
     s.in_entry_block = false
     // v5.4.3 — reset loop depth per function; nested-loop tracking is
@@ -7011,6 +7192,13 @@ fn emit_mir_function(st: EmitState, f: MIRFunction, module: MIRModule) -> EmitSt
     s.map_owned_source = fresh_map_owned_src
     s.current_ret_kind = f.return_type.kind
     s = register_struct_owner_slots(s, f)
+    if len(s.signal_slots) > 0:
+        for bi in 0..len(f.blocks):
+            let block: BasicBlock = f.blocks[bi]
+            for ii in 0..len(block.instructions):
+                if signal_handle_escapes(block.instructions[ii]):
+                    __mn_str_eprint("error: signal handles must remain local to " + f.name + ", pass the scalar .value instead\n")
+                    __mn_exit(1)
 
     // Emit function header
     let fn_name: String = strip_percent(f.name)
@@ -7379,6 +7567,9 @@ pub fn emit_mir_module(module: MIRModule, module_name: String) -> String:
             let fe: FnEntry = new_fn_entry(f_decl.name, ret_ty, fn_types, function_borrows_strings(f_decl))
             st.functions.push(fe)
             dix = dix + 1
+
+    for ai in 0..len(module.agents):
+        st = emit_agent_worker(st, module.agents[ai])
 
     // Emit function bodies
     for fi in 0..len(module.functions):

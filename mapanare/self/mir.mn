@@ -114,6 +114,10 @@ pub fn map_copies_inputs(key_kind: Int, val_kind: Int) -> Bool:
 pub fn list_copies_inputs(elem_kind: Int) -> Bool:
     return elem_kind == TK_STRING() || elem_kind == TK_LIST() || elem_kind == TK_STRUCT()
 fn mir_signal() -> MIRType: return new_mir_type("Signal", TK_SIGNAL())
+fn mir_signal_of(payload: MIRType) -> MIRType:
+    let mut t: MIRType = mir_signal()
+    t.args.push(payload)
+    return t
 fn mir_range() -> MIRType: return new_mir_type("Range", TK_RANGE())
 fn mir_fn_type() -> MIRType: return new_mir_type("<fn>", TK_FN())
 
@@ -244,6 +248,8 @@ enum Instruction:
     // coroutine to completion via __mn_coro_scheduler_run, then extract T.
     AwaitSuspend(Value, Value)
     BlockOn(Value, Value)
+    // Typed scalar helper and the distinct signal handles it reads.
+    SignalComputed(Value, String, List<Value>)
 
 // ---------------------------------------------------------------------------
 // Basic block
@@ -328,8 +334,10 @@ struct AgentInfo:
     inputs: List<String>
     outputs: List<String>
     method_names: List<String>
+    input_type: MIRType
+    output_type: MIRType
 
-fn new_agent_info(name: String, inputs: List<String>, outputs: List<String>, methods: List<String>) -> AgentInfo = new AgentInfo { name: name, inputs: inputs, outputs: outputs, method_names: methods }
+fn new_agent_info(name: String, inputs: List<String>, outputs: List<String>, methods: List<String>, input_type: MIRType, output_type: MIRType) -> AgentInfo = new AgentInfo { name: name, inputs: inputs, outputs: outputs, method_names: methods, input_type: input_type, output_type: output_type }
 
 struct PipeInfo:
     name: String
@@ -495,6 +503,7 @@ pub fn instr_kind(i: Instruction) -> String:
         AgentSend(_, _, _) => return "agent_send"
         AgentSync(_, _, _) => return "agent_sync"
         SignalInit(_, _, _) => return "signal_init"
+        SignalComputed(_, _, _) => return "signal_computed"
         SignalGet(_, _) => return "signal_get"
         SignalSet(_, _) => return "signal_set"
         StreamOp(_, _, _, _) => return "stream_op"
@@ -536,6 +545,7 @@ pub fn instr_dest(i: Instruction) -> Value:
         AgentSpawn(d, _, _) => return d
         AgentSync(d, _, _) => return d
         SignalInit(d, _, _) => return d
+        SignalComputed(d, _, _) => return d
         SignalGet(d, _) => return d
         StreamOp(d, _, _, _) => return d
         InterpConcat(d, _) => return d
@@ -737,6 +747,11 @@ pub fn instr_signal_type(i: Instruction) -> MIRType:
     match i { SignalInit(_, t, _) => return t, _ => return mir_void() }
 pub fn instr_signal_val(i: Instruction) -> Value:
     match i { SignalInit(_, _, v) => return v, _ => return void_value() }
+
+pub fn instr_signal_helper(i: Instruction) -> String:
+    match i { SignalComputed(_, name, _) => return name, _ => return "" }
+pub fn instr_signal_deps(i: Instruction) -> List<Value>:
+    match i { SignalComputed(_, _, deps) => return deps, _ => let empty: List<Value> = []; return empty }
 
 // SignalGet
 pub fn instr_signalget_sig(i: Instruction) -> Value:

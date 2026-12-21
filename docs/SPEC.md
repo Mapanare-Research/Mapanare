@@ -1,7 +1,7 @@
 # Mapanare Language Specification
 
-**Version:** 5.53.0
-**Status:** Live — synced to the v5.53.0 cut (2026-05-15)
+**Version:** 5.55.0
+**Status:** Live — updated native agent and signal support for v5.55.0.
 
 > **v5.53.0 — Te.3.F — nested single-line stmt-block recursive
 > migration. Sf.\* split to v5.53.1.** Phase 0 audit produced two
@@ -2625,6 +2625,20 @@ The compiler detects circular imports and reports an error. Circular dependencie
 
 ### 9.1 Overview
 
+**Native support in 5.55.0.** Both LLVM compilers run local, stateless
+workers with one input, one output and a matching `fn handle(x: T) -> U`.
+Use `Int`, `Bool`, `Float` or `String` for portable messages. Bind
+`spawn Name()` with `let` and use the handle within that function. The
+worker processes messages in order. Each send copies the input, and
+each `sync` consumes one reply. A worker permits up to 256 outstanding
+requests. Sending beyond that limit or syncing without a pending request
+is a runtime error. The creating function closes its workers on return
+and discards unread messages. Receive all required replies before returning.
+
+The following sections describe the wider language model. Stateful workers,
+multiple channels, lifecycle hooks and supervision are outside this compiler
+subset.
+
 Agents are the fundamental concurrency primitive in Mapanare. They are concurrent actors that encapsulate state, communicate exclusively through typed message channels, and run independently of each other. There is no shared mutable state between agents.
 
 ### 9.2 Definition
@@ -2717,6 +2731,14 @@ Supervision trees can be built by having agents spawn and monitor child agents.
 ## 10. Signal Model
 
 ### 10.1 Overview
+
+**Native support in 5.55.0.** Both LLVM compilers support local `Int`,
+`Float` and `Bool` sources and computed signals. A computation may use
+scalar literals, operations and reads of other signals. You can update a
+source through a local alias. The self-hosted compiler requires creation
+outside loops in a function returning a scalar or nothing. You can read
+and update those signals inside a loop. Keep handles within that function
+so the runtime can release dependents before their sources on return.
 
 Signals are reactive primitives that hold a value and automatically propagate changes to dependents. They enable declarative, reactive dataflow without manual event wiring.
 

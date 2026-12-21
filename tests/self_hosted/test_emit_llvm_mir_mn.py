@@ -267,7 +267,11 @@ class TestEmitLlvmMnRuntime:
             "__mn_list_get",
             "__mn_list_len",
             "__mn_panic",
-            "__mn_agent_spawn",
+            "mapanare_agent_new_worker",
+            "mapanare_agent_spawn_worker",
+            "mapanare_agent_send_copy",
+            "mapanare_agent_recv_blocking_copy",
+            "mapanare_agent_close",
             "__mn_signal_new",
         ],
     )

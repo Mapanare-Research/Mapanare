@@ -889,6 +889,20 @@ class MIRLowerer:
                         mir_name = f"{actual.target}_{method.name}"
                         self._impl_methods[(actual.target, method.name)] = mir_name
 
+            elif isinstance(actual, AgentDef):
+                # A function can use a channel before the agent's body is lowered.
+                self._module.agents[actual.name] = MIRAgentInfo(
+                    name=actual.name,
+                    inputs=[inp.name for inp in actual.inputs],
+                    outputs=[out.name for out in actual.outputs],
+                    input_types={
+                        inp.name: _resolve_type_expr(inp.type_annotation) for inp in actual.inputs
+                    },
+                    output_types={
+                        out.name: _resolve_type_expr(out.type_annotation) for out in actual.outputs
+                    },
+                )
+
             elif isinstance(actual, ImportDef):
                 self._module.imports.append((actual.path, actual.items))
 
@@ -1217,13 +1231,9 @@ class MIRLowerer:
                 val = s.value.value
             state_info.append((s.name, val))
 
-        self._module.agents[agent_def.name] = MIRAgentInfo(
-            name=agent_def.name,
-            inputs=[inp.name for inp in agent_def.inputs],
-            outputs=[out.name for out in agent_def.outputs],
-            state=state_info,
-            method_names=method_names,
-        )
+        info = self._module.agents[agent_def.name]
+        info.state = state_info
+        info.method_names = method_names
 
     def _lower_impl(self, impl_def: ImplDef) -> None:
         """Lower an impl block — each method becomes a standalone function."""
@@ -4898,7 +4908,9 @@ class MIRLowerer:
         if isinstance(expr.expr, FieldAccessExpr):
             agent = self._lower_expr(expr.expr.object)
             channel = expr.expr.field_name
-            dest = self._make_value()
+            info = self._module.agents.get(agent.ty.type_info.name)
+            ty = info.output_types.get(channel) if info else None
+            dest = self._make_value(ty=ty or mir_unknown())
             self._emit(AgentSync(dest=dest, agent=agent, channel=channel))
             return dest
         # Generic sync
