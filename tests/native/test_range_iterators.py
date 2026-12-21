@@ -10,7 +10,19 @@ from pathlib import Path
 
 import pytest
 
+from mapanare.cli import _compile_to_c
+from mapanare.mir_opt import MIROptLevel
+
 ROOT = Path(__file__).resolve().parents[2]
+
+
+@pytest.mark.parametrize("level", [MIROptLevel.O0, MIROptLevel.O2])
+def test_c_range_cleanup_is_a_statement(level: MIROptLevel) -> None:
+    source = "fn main():\n    for i in 0..5:\n        println(i)\n"
+    code = _compile_to_c(source, "range.mn", opt_level=level)
+    releases = [line.strip() for line in code.splitlines() if "__mn_range_free(" in line]
+    assert len(releases) == 1
+    assert releases[0].startswith("__mn_range_free(")
 
 
 @pytest.mark.parametrize("runtime", ["mapanare_core.c", "libmapanare_rt.a"])

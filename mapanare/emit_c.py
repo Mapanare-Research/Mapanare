@@ -1920,6 +1920,12 @@ class CEmitter:
             self._w(f"{dest} = {fn_name}({args_str});")
             return
 
+        # MIR uses an ignored Bool sentinel for range cleanup. The runtime
+        # function returns void, so emit the release as a statement.
+        if fn_name == "__mn_range_free":
+            self._w(f"__mn_range_free({args[0]});")
+            return
+
         # Some/Ok/Err constructors
         if fn_name == "Some" and inst.args:
             ct = self._c_type(inst.dest.ty)
