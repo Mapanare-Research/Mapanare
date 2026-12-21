@@ -22,7 +22,7 @@
 //   clang counter.ll runtime/native/libmapanare_rt.a -lm -lpthread -o counter
 //   ./counter
 
-fn main() {
+fn main():
     let mut count = signal(0)
     let doubled = signal { count.value * 2 }
 
@@ -40,4 +40,3 @@ fn main() {
     count.value = 10
     print(count.value)     // 10
     print(doubled.value)   // 20
-}

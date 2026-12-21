@@ -9,6 +9,7 @@ from pathlib import Path
 
 import pytest
 
+from mapanare import cli
 from mapanare.cli import _compile_to_c, _compile_to_llvm_ir
 from mapanare.mir_opt import MIROptLevel
 
@@ -68,6 +69,22 @@ fn main():
         print(yes)
         print(no)
 """
+
+
+def test_bootstrap_run_example(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str]
+) -> None:
+    """A fresh source clone can run the example before make build-rt."""
+    if sys.platform != "linux" or not (shutil.which("gcc") or shutil.which("clang")):
+        pytest.skip("requires a host C compiler on Linux")
+    for name in ("core.c", "core.h", "runtime.c", "runtime.h", "platform.h"):
+        shutil.copyfile(RUNTIME.parent / f"mapanare_{name}", tmp_path / f"mapanare_{name}")
+    monkeypatch.setattr(cli, "_runtime_native_dir", lambda: str(tmp_path))
+    with pytest.raises(SystemExit) as status:
+        cli._run_c_source(_compile_to_c(DOUBLER, "doubler.mn"), "doubler.mn")
+    stdout, stderr = capfd.readouterr()
+    assert status.value.code == 0, stderr
+    assert stdout == "42\n"
 
 
 @pytest.mark.parametrize("backend", ["llvm", "c"])
