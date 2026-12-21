@@ -2,7 +2,7 @@
 
 16 December 2026 · [Original findings](README.md) · [Acceptance criteria](roadmap.md) · [Python migration guide](../../guides/python_to_native.md)
 
-**Linux x86-64 self-hosting passed on 21 December 2026 UTC.** The optimized compiler reproduced the entire input LLVM byte for byte. The release decision remains open until the independent bootstrap and platform checks are complete. No release was published.
+**Linux x86-64 self-hosting passed on 21 December 2026 UTC.** The optimized compiler reproduced the entire input LLVM byte for byte. A clean Python bootstrap independently reproduced the same LLVM. Windows and macOS packaging still need validation. No release was published.
 
 ## 21 December native compiler update
 
@@ -19,11 +19,14 @@ The [strict verifier](../../../scripts/verify_fixed_point.py) assembled 104 prog
 | Combined compiler source SHA-256 | `1c1a18ad7f3ab00194d22755442e04f0fb31822f4aa2ed4d9abcb53d558d28cb` |
 | Runtime archive SHA-256 | `817762f1e77d5bad4cf222bb32ae12f4daa94bf021a172cbe00c682bbca52c84` |
 | Optimized successor SHA-256 | `3b7bd1818ed77ea19df485bc244144775fb1c955f7667bc1dc250e1ad7eb34bd` |
+| Stripped Linux seed SHA-256 | `8dda8d877db2c1e4b22f726d732426c404953c1ee37f2ff75a8db0ae6559aab4` |
 | Stage 2 and 3 LLVM SHA-256 | `db466b1ef62f629206a744511a84b548a25c3962016db00c60e31b8cab593133` for 1,277,648 lines each |
 
-The initial compiler for this verification came from the retained native build. A separate Python bootstrap at `MNC_BUILD_OPT=-O0` also emitted the identical full compiler LLVM. The two paths need separate checks because an intermediate compiler can reproduce the source while still getting a smaller input wrong.
+The initial compiler for this verification came from the retained native build. A separate Python bootstrap with `STRIP=0 MNC_BUILD_OPT=-O0` produced a first-stage compiler with SHA-256 `14c8351e31b9c42487c482d00b0fd3b271a4feffc2874d3f7e00f24376d98999`. It also passed 104 LLVM checks and 49 exact output comparisons before emitting identical full compiler LLVM. An earlier intermediate reproduced the whole compiler but failed on six method and list comprehension examples. The ownership transfer fix in `6326fc5e` closed those failures.
 
-**Remaining memory work.** Valgrind found no invalid accesses in the development compiler on the function, closure, trait and repeated optional-value probes. It reported 225,048 to 656,116 bytes definitely lost per process. Do not infer that long-running compiler processes have bounded memory use.
+The old Linux seed rejected the cache calls. Its replacement is the stripped optimized successor verified above. In a clean scratch tree, `bash scripts/build_from_seed.sh --verify` needed no Python. It reproduced the same LLVM hash in all three stages and assembled 104 fixtures with zero failures. Five programs built with this compiler also printed the recorded results, including `11_closure`, `28_traits` and `104_for_continue`. The script now checks the candidate before replacing `./mnc` and passes the version from `VERSION` into the runtime.
+
+**Remaining memory work.** Valgrind found no invalid accesses in the development compiler on the function, closure, trait and repeated optional-value probes. It reported 225,048 to 656,116 bytes definitely lost per process. Two further Python-emitter probes exposed leaked nested optional payloads and a string alias kept past the iteration that owned the call result. Long-running compiler memory use remains open.
 
 ## 16 December investigation
 
