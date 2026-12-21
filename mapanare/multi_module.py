@@ -618,6 +618,8 @@ def compile_multi_module_mir(
     skip_check: bool = False,
     no_verify: bool = False,
     resolver: ModuleResolver | None = None,
+    *,
+    root_program: Program | None = None,
 ) -> str:
     """Compile a root .mn file and all its imports into a single LLVM IR string.
 
@@ -644,7 +646,9 @@ def compile_multi_module_mir(
     # callers in mapanare/cli.py pass the package-aware one (Ps.3).
     if resolver is None:
         resolver = ModuleResolver()
-    ast = parse(root_source, filename=root_file)
+    # A binding build has already marked the root's exported functions public.
+    # Reparsing would lose those flags before dead-function elimination.
+    ast = root_program if root_program is not None else parse(root_source, filename=root_file)
     if skip_check:
         # Run check for import resolution but ignore semantic errors
         from mapanare.semantic import check

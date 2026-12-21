@@ -2,9 +2,18 @@
 
 from __future__ import annotations
 
+import shutil
+import subprocess
+import sys
+from decimal import Decimal
+from pathlib import Path
+
 import pytest
 
 from mapanare.from_python import TranslateError, translate_to_mn
+from mapanare.parser import count_user_brace_block_openers, parse
+
+ROOT = Path(__file__).resolve().parents[2]
 
 # ---------------------------------------------------------------------------
 # Functions
@@ -138,7 +147,7 @@ def check(x: int) -> str:
 """
         mn = translate_to_mn(src, "<test>")
         assert "if (x > 10)" in mn
-        assert "} else {" in mn
+        assert "else:" in mn
         assert 'return "big"' in mn
         assert 'return "small"' in mn
 
@@ -154,8 +163,8 @@ def grade(score: int) -> str:
 """
         mn = translate_to_mn(src, "<test>")
         assert "if (score >= 90)" in mn
-        assert "} else if (score >= 80) {" in mn
-        assert "} else {" in mn
+        assert "else if (score >= 80):" in mn
+        assert "else:" in mn
 
     def test_for_range(self) -> None:
         src = """
@@ -404,22 +413,6 @@ def main():
 
 
 # ---------------------------------------------------------------------------
-# Imports
-# ---------------------------------------------------------------------------
-
-
-class TestImports:
-    def test_import_becomes_comment(self) -> None:
-        src = """
-import os
-from sys import argv
-"""
-        mn = translate_to_mn(src, "<test>")
-        assert "// import os" in mn
-        assert "// from sys import argv" in mn
-
-
-# ---------------------------------------------------------------------------
 # Error handling
 # ---------------------------------------------------------------------------
 
@@ -443,34 +436,171 @@ def f(x):
 # ---------------------------------------------------------------------------
 
 
-class TestUnsupported:
-    def test_try_except_becomes_comment(self) -> None:
-        src = """
-def f():
-    try:
-        x = 1
-    except Exception as e:
-        x = 0
-"""
-        mn = translate_to_mn(src, "<test>")
-        assert "// try" in mn
+@pytest.mark.parametrize(
+    ("source", "feature"),
+    [
+        ("import os", "import"),
+        ("from sys import argv", "import"),
+        ("assert False\nprint(1)", "assert"),
+        ("try:\n    print(1)\nexcept ValueError:\n    print(2)", "try"),
+        ("with open('file.txt') as f:\n    pass", "with"),
+        ("raise ValueError('bad')", "raise"),
+        ("a = b = 1", "multiple assignment"),
+        ("x, y = [1, 2]", "assignment target"),
+        ("x = {**values}", "unpacking"),
+        ("print(1, 2, sep=',')", "keyword arguments"),
+        ("print(f'{3:02}')", "format specifications"),
+        ("for i in range(5, 0, -2):\n    print(i)", "range"),
+        ("for i in range(2):\n    pass\nelse:\n    print(i)", "for/else"),
+        ("while False:\n    pass\nelse:\n    print(1)", "while/else"),
+        ("def f(a=1):\n    return a", "parameter list"),
+        ("@cached\ndef f():\n    return 1", "decorator"),
+        ("async def f():\n    return 1", "async"),
+        ("class Sub(Base):\n    pass", "inheritance"),
+        ("print(1)\ndef main():\n    print(2)", "top-level"),
+        ("print(1 < x < 3)", "chained comparisons"),
+        ("print(7 // 0)", "zero"),
+        ("print(7 / -0.0)", "zero"),
+        ("print('7' / 2)", "non-numeric"),
+        ("print(-7.0 % 2)", "non-integer"),
+        ("print(9223372036854775808)", "64-bit"),
+    ],
+)
+def test_refuse_unsupported(source: str, feature: str) -> None:
+    with pytest.raises(TranslateError) as error:
+        translate_to_mn("\n" + source, "example.py")
+    assert str(error.value).startswith("example.py:2: ")
+    assert feature in error.value.message
 
-    def test_with_becomes_comment(self) -> None:
-        src = """
-def f():
-    with open("file.txt") as f:
-        pass
-"""
-        mn = translate_to_mn(src, "<test>")
-        assert "// with" in mn
 
-    def test_raise_becomes_err(self) -> None:
-        src = """
-def f():
-    raise ValueError("bad")
-"""
-        mn = translate_to_mn(src, "<test>")
-        assert "Err(" in mn
+@pytest.mark.parametrize("command", ["transpile", "build"])
+def test_no_generated_artifact(command: str, tmp_path: Path) -> None:
+    source = tmp_path / "unsafe.py"
+    source.write_text("def f():\n    assert False\n    return 7\nprint(f())\n")
+    target = tmp_path / "output"
+    result = subprocess.run(
+        [sys.executable, "-m", "mapanare", command, str(source), "-o", str(target)],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert result.returncode != 0
+    assert "unsafe.py:2:" in result.stderr and "assert" in result.stderr
+    assert not target.exists()
+
+
+def test_helpers_private() -> None:
+    from mapanare.bind import extract_binding_spec
+
+    mn = translate_to_mn("def mod(n: int) -> int:\n    return (n % 3) % 2")
+    assert [fn.name for fn in extract_binding_spec(mn).functions] == ["mod"]
+    assert mn.count("fn _py_mod(") == 1
+    assert "_py_floor_div" not in mn
+    assert "_py_" not in translate_to_mn("print(7 + 2)")
+
+
+def test_colon_blocks() -> None:
+    mn = translate_to_mn("""
+class Pair:
+    left: int
+    right: int
+
+    def largest(self) -> int:
+        return self.left if self.left > self.right else self.right
+
+print("{braces}")
+print(-7 // 3)
+print(-7 % 3)
+print(7 / 2)
+""")
+    assert count_user_brace_block_openers(mn) == 0
+    assert "struct Pair:\n    left: Int\n    right: Int" in mn
+    assert "impl Pair:\n    fn largest(self) -> Int:" in mn
+    assert "return if (self.left > self.right) { self.left } else { self.right }" in mn
+    assert 'print("{braces}")' in mn
+    assert "fn main():" in mn
+    for helper in ("_py_floor_div", "_py_mod", "_py_true_div"):
+        assert f"fn {helper}(" in mn
+    parse(mn)
+
+
+@pytest.mark.skipif(
+    sys.platform != "linux" or not shutil.which("clang"),
+    reason="requires Linux and clang",
+)
+@pytest.mark.parametrize(
+    ("source", "error"),
+    [
+        (
+            """
+def show(a: int, b: int):
+    print(a // b)
+    print(a % b)
+
+def ratio(a: int, b: int):
+    return a / b
+
+show(-7, 3)
+show(7, -3)
+show(-7, -3)
+show(7, 3)
+show(-6, 3)
+show(0, -1)
+print(7 / 2)
+print(ratio(-7, 2))
+print(-9223372036854775808 % -1)
+x = -7
+x //= 3
+print(x)
+x %= 2
+print(x)
+""",
+            "",
+        ),
+        ("d = 0\nprint(7 // d)", "ZeroDivisionError"),
+        ("d = 0\nprint(7 % d)", "ZeroDivisionError"),
+        ("d = 0\nprint(7 / d)", "ZeroDivisionError"),
+        ("print(-9223372036854775808 // -1)", "OverflowError"),
+    ],
+)
+def test_signed_arithmetic(tmp_path: Path, source: str, error: str) -> None:
+    path = tmp_path / "division.py"
+    path.write_text(source)
+    target = tmp_path / "division"
+    build = subprocess.run(
+        [sys.executable, "-m", "mapanare", "build", str(path), "-o", str(target)],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert build.returncode == 0, build.stderr
+    run = subprocess.run([str(target)], capture_output=True, text=True, timeout=10)
+    if error:
+        assert run.returncode != 0
+        assert error in run.stderr
+    else:
+        expected = subprocess.check_output([sys.executable, str(path)], text=True)
+        assert run.returncode == 0, run.stderr
+        # Native Float output includes trailing zeroes (3.500000 vs 3.5).
+        assert list(map(Decimal, run.stdout.splitlines())) == list(
+            map(Decimal, expected.splitlines())
+        )
+
+
+@pytest.mark.parametrize(
+    "path",
+    sorted((ROOT / "examples" / "python_to_native").glob("*.py"))
+    + sorted((ROOT / "examples" / "transpile").glob("*.py")),
+    ids=lambda p: p.name,
+)
+def test_python_examples(path: Path) -> None:
+    from mapanare.cli import _compile_to_llvm_ir
+
+    mn = translate_to_mn(path.read_text(encoding="utf-8"), str(path))
+    assert count_user_brace_block_openers(mn) == 0
+    assert "@main(" in _compile_to_llvm_ir(mn, str(path))
 
 
 # ---------------------------------------------------------------------------
@@ -498,8 +628,8 @@ def main():
         assert "fn fizzbuzz(n: Int) -> String" in mn
         assert "fn main()" in mn
         assert "for i in 1..16" in mn
-        assert "% 15" in mn
-        assert "} else if ((n % 3) == 0) {" in mn
+        assert "_py_mod(n, 15)" in mn
+        assert "else if (_py_mod(n, 3) == 0):" in mn
 
     def test_fibonacci(self) -> None:
         src = """

@@ -15,6 +15,8 @@ from __future__ import annotations
 import ast
 from dataclasses import dataclass, field
 
+from mapanare.format import to_terse
+
 # ---------------------------------------------------------------------------
 # Type mapping
 # ---------------------------------------------------------------------------
@@ -35,15 +37,69 @@ _BINOP_MAP: dict[type[ast.operator], str] = {
     ast.Add: "+",
     ast.Sub: "-",
     ast.Mult: "*",
-    ast.Div: "/",
-    ast.Mod: "%",
-    ast.FloorDiv: "/",  # truncating div (matches // for pos; neg differs: Py floors, Mn truncs)
     ast.Pow: "**",
     ast.BitAnd: "&",
     ast.BitOr: "|",
     ast.BitXor: "^",
     ast.LShift: "<<",
     ast.RShift: ">>",
+}
+
+# Use private functions so each operand is evaluated once. Mapanare integer
+# division truncates toward zero. Python floors and uses the divisor's sign
+# for the remainder. Avoid signed MIN / -1 (also invalid for LLVM srem).
+_DIVISION_HELPERS: dict[type[ast.operator], tuple[str, str]] = {
+    ast.Div: (
+        "_py_true_div",
+        """fn _py_true_div(a: Float, b: Float) -> Float {
+    if b == 0.0 {
+        __mn_str_eprint("ZeroDivisionError: division by zero")
+        __mn_exit(1)
+        return 0.0
+    }
+    return a / b
+}""",
+    ),
+    ast.FloorDiv: (
+        "_py_floor_div",
+        """fn _py_floor_div(a: Int, b: Int) -> Int {
+    if b == 0 {
+        __mn_str_eprint("ZeroDivisionError: integer division by zero")
+        __mn_exit(1)
+        return 0
+    }
+    if b == -1 {
+        if a == (-9223372036854775807 - 1) {
+            __mn_str_eprint("OverflowError: quotient exceeds signed 64-bit range")
+            __mn_exit(1)
+            return 0
+        }
+        return -a
+    }
+    let q = a / b
+    let r = a % b
+    if (r != 0) && ((r < 0) != (b < 0)) {
+        return q - 1
+    }
+    return q
+}""",
+    ),
+    ast.Mod: (
+        "_py_mod",
+        """fn _py_mod(a: Int, b: Int) -> Int {
+    if b == 0 {
+        __mn_str_eprint("ZeroDivisionError: integer modulo by zero")
+        __mn_exit(1)
+        return 0
+    }
+    if b == -1 { return 0 }
+    let r = a % b
+    if (r != 0) && ((r < 0) != (b < 0)) {
+        return r + b
+    }
+    return r
+}""",
+    ),
 }
 
 _CMPOP_MAP: dict[type[ast.cmpop], str] = {
@@ -128,6 +184,17 @@ class PythonTranslator:
     _declared_vars: list[set[str]] = field(default_factory=lambda: [set()])
     # Track function return types for call-site type inference
     _func_return_types: dict[str, str] = field(default_factory=dict)
+    _helpers_used: set[type[ast.operator]] = field(default_factory=set)
+
+    def _unsupported(self, node: ast.expr | ast.stmt, feature: str) -> TranslateError:
+        return TranslateError(
+            f"unsupported Python {feature}", lineno=node.lineno, filename=self.filename
+        )
+
+    def _validate_arguments(self, node: ast.FunctionDef | ast.Lambda) -> None:
+        args = node.args
+        if args.posonlyargs or args.kwonlyargs or args.vararg or args.kwarg or args.defaults:
+            raise self._unsupported(node, "parameter list (use simple positional parameters)")
 
     # -- Scope helpers --
 
@@ -201,6 +268,11 @@ class PythonTranslator:
 
     def _infer_type_from_value(self, node: ast.expr) -> str:
         """Infer a Mapanare type from a Python value expression."""
+        if isinstance(node, ast.BinOp):
+            if isinstance(node.op, ast.Div):
+                return "Float"
+            if isinstance(node.op, (ast.Mod, ast.FloorDiv)):
+                return "Int"
         if isinstance(node, ast.Constant):
             if isinstance(node.value, bool):
                 return "Bool"
@@ -243,12 +315,42 @@ class PythonTranslator:
 
     # -- Expression translation --
 
+    def _translate_binary(self, node: ast.BinOp | ast.AugAssign) -> str:
+        lhs = node.left if isinstance(node, ast.BinOp) else node.target
+        rhs = node.right if isinstance(node, ast.BinOp) else node.value
+        left, right = self._translate_expr(lhs), self._translate_expr(rhs)
+        kind = type(node.op)
+        if kind in _DIVISION_HELPERS:
+            for operand in (lhs, rhs):
+                value = operand
+                while isinstance(value, ast.UnaryOp) and isinstance(value.op, (ast.USub, ast.UAdd)):
+                    value = value.operand
+                if operand is rhs and isinstance(value, ast.Constant) and value.value == 0:
+                    raise self._unsupported(node, "division or modulo by zero")
+                value_type = self._infer_type_from_value(value)
+                if value_type == "String" or isinstance(value, (ast.List, ast.Dict)):
+                    raise self._unsupported(node, "non-numeric division or modulo")
+                if kind is not ast.Div and value_type == "Float":
+                    raise self._unsupported(node, "non-integer // or %")
+            if kind is ast.Div:
+                left, right = f"float({left})", f"float({right})"
+            self._helpers_used.add(kind)
+            name, _ = _DIVISION_HELPERS[kind]
+            return f"{name}({left}, {right})"
+        op = _BINOP_MAP.get(kind)
+        if op is None:
+            raise self._unsupported(node, f"binary operator {kind.__name__}")
+        expr = f"{left} {op} {right}"
+        return f"({expr})" if isinstance(node, ast.BinOp) else expr
+
     def _translate_expr(self, node: ast.expr) -> str:
         """Translate a Python expression to a Mapanare expression string."""
         if isinstance(node, ast.Constant):
             if isinstance(node.value, bool):
                 return "true" if node.value else "false"
             if isinstance(node.value, int):
+                if not -(2**63) <= node.value < 2**63:
+                    raise self._unsupported(node, "integer outside signed 64-bit range")
                 return str(node.value)
             if isinstance(node.value, float):
                 return str(node.value)
@@ -257,7 +359,7 @@ class PythonTranslator:
                 return f'"{escaped}"'
             if node.value is None:
                 return "None"
-            return repr(node.value)
+            raise self._unsupported(node, f"literal {type(node.value).__name__}")
 
         if isinstance(node, ast.Name):
             name = node.id
@@ -272,18 +374,16 @@ class PythonTranslator:
             return name
 
         if isinstance(node, ast.BinOp):
-            left = self._translate_expr(node.left)
-            right = self._translate_expr(node.right)
-            op = _BINOP_MAP.get(type(node.op))
-            if op is None:
-                raise TranslateError(
-                    f"unsupported binary operator: {type(node.op).__name__}",
-                    lineno=node.lineno,
-                    filename=self.filename,
-                )
-            return f"({left} {op} {right})"
+            return self._translate_binary(node)
 
         if isinstance(node, ast.UnaryOp):
+            if (
+                isinstance(node.op, ast.USub)
+                and isinstance(node.operand, ast.Constant)
+                and node.operand.value == 2**63
+                and isinstance(node.operand.value, int)
+            ):
+                return "(-9223372036854775807 - 1)"
             operand = self._translate_expr(node.operand)
             op = _UNARYOP_MAP.get(type(node.op))
             if op is None:
@@ -300,6 +400,8 @@ class PythonTranslator:
             return f" {op} ".join(parts)
 
         if isinstance(node, ast.Compare):
+            if len(node.ops) != 1:
+                raise self._unsupported(node, "chained comparisons")
             result = self._translate_expr(node.left)
             for cmp_op, comparator in zip(node.ops, node.comparators):
                 mn_op = _CMPOP_MAP.get(type(cmp_op))
@@ -317,16 +419,7 @@ class PythonTranslator:
                             lineno=node.lineno,
                             filename=self.filename,
                         )
-                    if isinstance(cmp_op, ast.Is):
-                        mn_op = "=="
-                    elif isinstance(cmp_op, ast.IsNot):
-                        mn_op = "!="
-                    else:
-                        raise TranslateError(
-                            f"unsupported comparison: {type(cmp_op).__name__}",
-                            lineno=node.lineno,
-                            filename=self.filename,
-                        )
+                    raise self._unsupported(node, f"comparison {type(cmp_op).__name__}")
                 right = self._translate_expr(comparator)
                 result = f"({result} {mn_op} {right})"
             return result
@@ -351,16 +444,11 @@ class PythonTranslator:
             pairs: list[str] = []
             for k, v in zip(node.keys, node.values):
                 if k is None:
-                    continue  # ** unpacking not supported
+                    raise self._unsupported(node, "dictionary unpacking")
                 ks = self._translate_expr(k)
                 vs = self._translate_expr(v)
                 pairs.append(f"{ks}: {vs}")
             return "{" + ", ".join(pairs) + "}"
-
-        if isinstance(node, ast.Tuple):
-            # Mapanare doesn't have tuples; emit as a list
-            elts = ", ".join(self._translate_expr(e) for e in node.elts)
-            return f"[{elts}]"
 
         if isinstance(node, ast.JoinedStr):
             # f-string → string concatenation
@@ -374,6 +462,7 @@ class PythonTranslator:
             return f"if {cond} {{ {body} }} else {{ {orelse} }}"
 
         if isinstance(node, ast.Lambda):
+            self._validate_arguments(node)
             params = ", ".join(a.arg for a in node.args.args)
             body = self._translate_expr(node.body)
             return f"({params}) => {body}"
@@ -390,6 +479,8 @@ class PythonTranslator:
 
     def _translate_call(self, node: ast.Call) -> str:
         """Translate a function call expression."""
+        if node.keywords:
+            raise self._unsupported(node, "keyword arguments")
         args = ", ".join(self._translate_expr(a) for a in node.args)
 
         if isinstance(node.func, ast.Name):
@@ -448,6 +539,8 @@ class PythonTranslator:
 
     def _translate_range(self, node: ast.Call) -> str:
         """Translate range() to Mapanare range expression (start..end)."""
+        if node.keywords:
+            raise self._unsupported(node, "range keyword arguments")
         nargs = len(node.args)
         if nargs == 1:
             end = self._translate_expr(node.args[0])
@@ -456,13 +549,7 @@ class PythonTranslator:
             start = self._translate_expr(node.args[0])
             end = self._translate_expr(node.args[1])
             return f"{start}..{end}"
-        if nargs == 3:
-            # range(start, end, step) — Mapanare doesn't have step in range syntax
-            start = self._translate_expr(node.args[0])
-            end = self._translate_expr(node.args[1])
-            # Emit just start..end with a comment about the step
-            return f"{start}..{end}  // WARNING: step ignored"
-        return "0..0"
+        raise self._unsupported(node, "range arguments (use range(end) or range(start, end))")
 
     def _translate_fstring(self, node: ast.JoinedStr) -> str:
         """Translate an f-string to Mapanare string concatenation."""
@@ -472,6 +559,8 @@ class PythonTranslator:
                 escaped = value.value.replace("\\", "\\\\").replace('"', '\\"')
                 parts.append(f'"{escaped}"')
             elif isinstance(value, ast.FormattedValue):
+                if value.conversion != -1 or value.format_spec is not None:
+                    raise self._unsupported(node, "f-string conversions or format specifications")
                 expr = self._translate_expr(value.value)
                 parts.append(f"str({expr})")
             else:
@@ -521,43 +610,14 @@ class PythonTranslator:
             self._emit("break")
         elif isinstance(node, ast.Continue):
             self._emit("continue")
-        elif isinstance(node, ast.Import):
-            self._translate_import(node)
-        elif isinstance(node, ast.ImportFrom):
-            self._translate_import_from(node)
-        elif isinstance(node, ast.Try):
-            self._translate_try(node)
-        elif isinstance(node, ast.Assert):
-            cond = self._translate_expr(node.test)
-            if node.msg:
-                msg = self._translate_expr(node.msg)
-                self._emit(f"// assert {cond}, {msg}")
-            else:
-                self._emit(f"// assert {cond}")
-        elif isinstance(node, ast.Delete):
-            self._emit("// del (not supported in Mapanare)")
-        elif isinstance(node, ast.Global):
-            self._emit(f"// global {', '.join(node.names)}")
-        elif isinstance(node, ast.Nonlocal):
-            self._emit(f"// nonlocal {', '.join(node.names)}")
-        elif isinstance(node, ast.With):
-            self._translate_with(node)
-        elif isinstance(node, ast.Raise):
-            self._translate_raise(node)
         else:
-            self._emit(
-                f"// TODO: unsupported Python statement: {type(node).__name__} "
-                f"(line {getattr(node, 'lineno', '?')})"
-            )
+            raise self._unsupported(node, f"statement {type(node).__name__.lower()}")
 
     def _infer_param_types(self, node: ast.FunctionDef | ast.AsyncFunctionDef) -> dict[str, str]:
         """Infer parameter types from function body usage when annotations are missing."""
         inferred: dict[str, str] = {}
         # Only infer for params that lack annotations
         unannotated = {a.arg for a in node.args.args if a.arg != "self" and not a.annotation}
-        if not unannotated:
-            return inferred
-
         for child in ast.walk(node):
             if isinstance(child, (ast.BinOp, ast.AugAssign)):
                 # Arithmetic with a param → Int or Float
@@ -625,18 +685,26 @@ class PythonTranslator:
 
     def _translate_function(self, node: ast.FunctionDef | ast.AsyncFunctionDef) -> None:
         """Translate a Python function definition."""
+        if isinstance(node, ast.AsyncFunctionDef):
+            raise self._unsupported(node, "async function")
+        if node.decorator_list:
+            raise self._unsupported(node.decorator_list[0], "function decorator")
+        self._validate_arguments(node)
         name = node.name
-        if name == "__init__":
-            # Skip __init__ in class context; handled by class translation
-            return
         if name.startswith("__") and name.endswith("__"):
-            # Dunder methods get a comment
-            self._emit(f"// skipped dunder method: {name}")
-            return
+            raise self._unsupported(node, f"special method {name}")
 
         inferred_types = self._infer_param_types(node)
         params = self._translate_params(node.args, inferred_types)
         ret_type = self._translate_type(node.returns)
+        if ret_type == "Int":
+            for child in ast.walk(node):
+                if (
+                    isinstance(child, ast.Return)
+                    and isinstance(child.value, ast.BinOp)
+                    and isinstance(child.value.op, ast.Div)
+                ):
+                    raise self._unsupported(child, "integer return annotation for / (use float)")
 
         # Use body-inferred return type if annotation is missing
         if ret_type in ("any", "Void") and name in self._func_return_types:
@@ -681,8 +749,7 @@ class PythonTranslator:
     def _translate_assign(self, node: ast.Assign) -> None:
         """Translate an assignment statement."""
         if len(node.targets) != 1:
-            self._emit(f"// TODO: multi-target assignment (line {node.lineno})")
-            return
+            raise self._unsupported(node, "multiple assignment targets")
 
         target = node.targets[0]
 
@@ -717,37 +784,26 @@ class PythonTranslator:
                 self._declare(name)
             return
 
-        if isinstance(target, ast.Tuple):
-            # Tuple unpacking: a, b = expr
-            val = self._translate_expr(node.value)
-            self._emit(f"// TODO: tuple unpacking not supported (line {node.lineno})")
-            self._emit(f"// {ast.dump(target)} = {val}")
-            return
-
-        self._emit(f"// TODO: unsupported assignment target: {type(target).__name__}")
+        raise self._unsupported(node, f"assignment target {type(target).__name__}")
 
     def _translate_aug_assign(self, node: ast.AugAssign) -> None:
         """Translate augmented assignment (+=, -=, etc.)."""
-        target = self._translate_expr(node.target)
-        val = self._translate_expr(node.value)
-        op = _BINOP_MAP.get(type(node.op), "?")
-        self._emit(f"{target} = {target} {op} {val}")
+        if not isinstance(node.target, ast.Name):
+            raise self._unsupported(node, "augmented assignment to a field or index")
+        if isinstance(node.op, ast.Div):
+            raise self._unsupported(node, "/= (use a fresh floating-point binding)")
+        self._emit(f"{node.target.id} = {self._translate_binary(node)}")
 
     def _translate_ann_assign(self, node: ast.AnnAssign) -> None:
         """Translate annotated assignment: x: int = 5."""
-        if node.target is None or not isinstance(node.target, ast.Name):
-            self._emit(f"// TODO: unsupported annotated assignment (line {node.lineno})")
-            return
+        if not isinstance(node.target, ast.Name) or node.value is None:
+            raise self._unsupported(node, "annotated assignment (initialize a named variable)")
 
         name = node.target.id
         ann_type = self._translate_type(node.annotation)
 
-        if node.value is not None:
-            val = self._translate_expr(node.value)
-            self._emit(f"let mut {name}: {ann_type} = {val}")
-        else:
-            # Declaration without value — emit as comment
-            self._emit(f"// {name}: {ann_type} (uninitialized)")
+        val = self._translate_expr(node.value)
+        self._emit(f"let mut {name}: {ann_type} = {val}")
         self._declare(name)
 
     def _translate_if(self, node: ast.If) -> None:
@@ -775,6 +831,8 @@ class PythonTranslator:
 
     def _translate_for(self, node: ast.For) -> None:
         """Translate a for loop."""
+        if node.orelse:
+            raise self._unsupported(node, "for/else")
         target = self._translate_expr(node.target)
 
         # Check if iterating over range()
@@ -795,6 +853,8 @@ class PythonTranslator:
 
     def _translate_while(self, node: ast.While) -> None:
         """Translate a while loop."""
+        if node.orelse:
+            raise self._unsupported(node, "while/else")
         cond = self._translate_expr(node.test)
         self._emit(f"while {cond} {{")
         self._translate_body(node.body)
@@ -802,6 +862,8 @@ class PythonTranslator:
 
     def _translate_class(self, node: ast.ClassDef) -> None:
         """Translate a Python class to a Mapanare struct + impl block."""
+        if node.bases or node.keywords or node.decorator_list:
+            raise self._unsupported(node, "class inheritance, keywords or decorators")
         name = node.name
         self._current_class = name
 
@@ -813,14 +875,33 @@ class PythonTranslator:
         for item in node.body:
             if isinstance(item, ast.FunctionDef):
                 if item.name == "__init__":
+                    if item.decorator_list:
+                        raise self._unsupported(item, "constructor decorator")
+                    self._validate_arguments(item)
+                    for stmt in item.body:
+                        if not (
+                            isinstance(stmt, ast.Assign)
+                            and len(stmt.targets) == 1
+                            and isinstance(stmt.targets[0], ast.Attribute)
+                            and isinstance(stmt.targets[0].value, ast.Name)
+                            and stmt.targets[0].value.id == "self"
+                            and isinstance(stmt.value, (ast.Name, ast.Constant))
+                        ):
+                            raise self._unsupported(stmt, "constructor logic")
                     init_method = item
-                elif not (item.name.startswith("__") and item.name.endswith("__")):
+                else:
                     methods.append(item)
-            elif isinstance(item, ast.AnnAssign) and isinstance(item.target, ast.Name):
+            elif (
+                isinstance(item, ast.AnnAssign)
+                and isinstance(item.target, ast.Name)
+                and item.value is None
+            ):
                 # Class-level annotated field
                 field_name = item.target.id
                 field_type = self._translate_type(item.annotation)
                 fields.append((field_name, field_type))
+            else:
+                raise self._unsupported(item, "class body statement")
 
         # Extract fields from __init__ (self.x = ... assignments)
         if init_method is not None:
@@ -885,50 +966,6 @@ class PythonTranslator:
 
         return fields
 
-    def _translate_import(self, node: ast.Import) -> None:
-        """Translate import statement to a comment (no direct equivalent)."""
-        for alias in node.names:
-            self._emit(f"// import {alias.name}")
-
-    def _translate_import_from(self, node: ast.ImportFrom) -> None:
-        """Translate from-import statement."""
-        module = node.module or ""
-        names = ", ".join(
-            a.name if a.asname is None else f"{a.name} as {a.asname}" for a in node.names
-        )
-        self._emit(f"// from {module} import {names}")
-
-    def _translate_try(self, node: ast.Try) -> None:
-        """Translate try/except to comments (Mapanare uses Result types)."""
-        self._emit("// try {")
-        self._translate_body(node.body)
-        for handler in node.handlers:
-            exc_type = ""
-            if handler.type:
-                exc_type = self._translate_expr(handler.type)
-            exc_name = handler.name or "_"
-            self._emit(f"// }} catch ({exc_type} {exc_name}) {{")
-            self._translate_body(handler.body)
-        if node.finalbody:
-            self._emit("// } finally {")
-            self._translate_body(node.finalbody)
-        self._emit("// }")
-
-    def _translate_with(self, node: ast.With) -> None:
-        """Translate with statement to a block with comment."""
-        items_str = ", ".join(self._translate_expr(item.context_expr) for item in node.items)
-        self._emit(f"// with {items_str} {{")
-        self._translate_body(node.body)
-        self._emit("// }")
-
-    def _translate_raise(self, node: ast.Raise) -> None:
-        """Translate raise to a comment (Mapanare uses Result types)."""
-        if node.exc:
-            exc = self._translate_expr(node.exc)
-            self._emit(f"return Err({exc})  // raise {exc}")
-        else:
-            self._emit("// raise (re-raise not supported)")
-
     # -- Top-level translation --
 
     def translate(self, source: str) -> str:
@@ -943,6 +980,7 @@ class PythonTranslator:
             ) from e
 
         self._lines = []
+        self._helpers_used.clear()
         self._emit_raw(f"// Translated from {self.filename} by mapanare transpile")
         self._emit_raw("")
 
@@ -959,11 +997,6 @@ class PythonTranslator:
             else:
                 global_stmts.append(node)
 
-        # Emit imports as comments
-        for stmt in global_stmts:
-            if isinstance(stmt, (ast.Import, ast.ImportFrom)):
-                self._translate_stmt(stmt)
-
         if classes or functions:
             self._emit_raw("")
 
@@ -975,22 +1008,33 @@ class PythonTranslator:
         for func in functions:
             self._translate_function(func)
 
-        # Gather remaining global statements (non-import) into fn main()
-        main_stmts = [s for s in global_stmts if not isinstance(s, (ast.Import, ast.ImportFrom))]
-
-        # Check if there's already a main function
-        has_main = any(
-            isinstance(f, (ast.FunctionDef, ast.AsyncFunctionDef)) and f.name == "main"
-            for f in functions
-        )
-
-        if main_stmts and not has_main:
+        if global_stmts and any(f.name == "main" for f in functions):
+            # Mapanare runs main automatically. Only a single explicit launch
+            # duplicates that behavior. Never discard other module-level work.
+            launch = global_stmts[0]
+            if isinstance(launch, ast.If) and not launch.orelse and len(launch.body) == 1:
+                if ast.unparse(launch.test) == "__name__ == '__main__'":
+                    launch = launch.body[0]
+            if len(global_stmts) != 1 or ast.unparse(launch) != "main()":
+                raise self._unsupported(global_stmts[0], "top-level statements alongside main()")
+        elif global_stmts:
             self._emit("fn main() {")
-            self._translate_body(main_stmts)
+            self._translate_body(global_stmts)
             self._emit("}")
             self._emit_raw("")
 
-        return "\n".join(self._lines) + "\n"
+        for kind, (name, implementation) in _DIVISION_HELPERS.items():
+            if kind in self._helpers_used:
+                for item in ast.walk(tree):
+                    if (
+                        isinstance(item, (ast.FunctionDef, ast.ClassDef)) and item.name == name
+                    ) or (isinstance(item, ast.Name) and item.id == name):
+                        raise self._unsupported(item, f"reserved helper name {name}")
+                self._emit_raw(implementation)
+                self._emit_raw("")
+
+        # Convert statement blocks, leaving expression-position braces intact.
+        return to_terse("\n".join(self._lines))
 
 
 # ---------------------------------------------------------------------------

@@ -4,20 +4,32 @@ Reads .mn function signatures and generates language-specific bindings:
 - Python: ctypes wrapper module
 - TypeScript: .d.ts type declarations + WASM loader
 - Go: cgo binding file
+- Rust: scalar C declarations and a versioned library manifest
 """
 
 from __future__ import annotations
 
+import hashlib
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
 from dataclasses import dataclass, field
+from pathlib import Path
 
 from mapanare.ast_nodes import (
+    AsyncFnDef,
     EnumDef,
     FnDef,
     NamedType,
     StructDef,
     TypeExpr,
 )
+from mapanare.docgen import _type_to_str
 from mapanare.parser import parse
+from mapanare.toolchain import detect_toolchain, invocation_env
 
 # ---------------------------------------------------------------------------
 # Binding spec extraction
@@ -87,40 +99,57 @@ class BindingSpec:
     enums: list[BindEnum] = field(default_factory=list)
 
 
-def _type_name(te: TypeExpr | None) -> str:
-    if te is None:
+def _type_name(
+    te: TypeExpr | None, context: str, structs: set[str], *, result: bool = False
+) -> str:
+    """Validate the AST before flattening a signature to foreign type names."""
+    if te is None and result:
         return "Void"
-    if isinstance(te, NamedType):
-        return te.name
-    return "Void"
+    if isinstance(te, NamedType) and not te.module_path:
+        if te.name == "Void" and result:
+            return "Void"
+        if te.name in {"Int", "Float", "Bool", "String"} or te.name in structs:
+            return te.name
+    name = _type_to_str(te) if te is not None else "<missing>"
+    if isinstance(te, NamedType) and te.module_path:
+        name = ".".join([*te.module_path, name])
+    location = f" at {te.span.line}:{te.span.column}" if te and te.span.line else ""
+    raise BindError(f"unsupported type '{name}' in {context}{location}")
 
 
 def extract_binding_spec(source: str, module_name: str = "module") -> BindingSpec:
     """Parse .mn source and extract public API for binding generation."""
     ast = parse(source, filename=module_name + ".mn")
     spec = BindingSpec(module_name=module_name)
+    structs = {
+        d.name for d in ast.definitions if isinstance(d, StructDef) and not d.name.startswith("_")
+    }
 
     for defn in ast.definitions:
+        if not isinstance(defn, (FnDef, AsyncFnDef, StructDef, EnumDef)):
+            continue
+        if defn.name.startswith("_") or defn.name == "main":
+            continue
+        if defn.type_params or isinstance(defn, AsyncFnDef):
+            raise BindError(f"unsupported generic or async binding '{defn.name}'")
         if isinstance(defn, FnDef):
-            if defn.name.startswith("_") or defn.name == "main":
-                continue
             params = [
-                BindParam(name=p.name, type_name=_type_name(p.type_annotation)) for p in defn.params
+                BindParam(p.name, _type_name(p.type_annotation, f"{defn.name}.{p.name}", structs))
+                for p in defn.params
             ]
-            ret = _type_name(defn.return_type)
+            ret = _type_name(defn.return_type, f"{defn.name} return", structs, result=True)
             spec.functions.append(BindFunction(name=defn.name, params=params, return_type=ret))
 
         elif isinstance(defn, StructDef):
-            if defn.name.startswith("_"):
-                continue
             fields = [
-                BindField(name=f.name, type_name=_type_name(f.type_annotation)) for f in defn.fields
+                BindField(f.name, _type_name(f.type_annotation, f"{defn.name}.{f.name}", structs))
+                for f in defn.fields
             ]
             spec.structs.append(BindStruct(name=defn.name, fields=fields))
 
         elif isinstance(defn, EnumDef):
-            if defn.name.startswith("_"):
-                continue
+            if any(v.fields for v in defn.variants):
+                raise BindError(f"unsupported payload enum '{defn.name}' in binding")
             variants = [v.name for v in defn.variants]
             spec.enums.append(BindEnum(name=defn.name, variants=variants))
 
@@ -157,8 +186,7 @@ def _py_ctype_for(type_name: str, known_structs: set[str]) -> str:
         return type_name
     if type_name == "Void":
         return "None"
-    # Enum variants reach the .so as i64 tag values.
-    return "ctypes.c_int64"
+    raise BindError(f"unsupported ctypes binding type '{type_name}'")
 
 
 class BindError(Exception):
@@ -270,42 +298,19 @@ def generate_python(spec: BindingSpec) -> str:
         "",
     ]
 
-    # Struct definitions must appear before any function that references them in
-    # argtypes / restype — ctypes needs the class to exist when we assign.
-    #
-    # v4.32.0 Phase 2.4 (Boa M2): for fields of type String, the ctypes
-    # field is prefixed with ``_`` so a Python @property can shadow it
-    # and auto-unwrap ``_MnString`` → ``str``.  Nested structs with
-    # String fields get the same treatment recursively (a nested struct
-    # is already a ctypes.Structure subclass that has its own properties).
+    # ctypes copies embedded string pointers without retaining their owners.
+    # Until a field-wise lifetime protocol exists, expose only value fields.
     for st in spec.structs:
         lines.append(f"class {st.name}(ctypes.Structure):")
         lines.append(f'    """Mapanare ``{st.name}`` — passed and returned by value."""')
         lines.append("")
         lines.append("    _fields_ = [")
-        string_fields: list[str] = []
         for f in st.fields:
+            if f.type_name == "String":
+                raise BindError(f"unsupported String field '{st.name}.{f.name}' in Python binding")
             ctype = _py_ctype_for(f.type_name, known_structs)
-            if ctype == "_MnString":
-                # Use ``_name`` in _fields_ so the property ``name`` can shadow.
-                lines.append(f'        ("_{f.name}", _MnString),')
-                string_fields.append(f.name)
-            elif ctype not in {"_MnString"} and not ctype.startswith("ctypes."):
-                # Nested struct — reference the class directly.
-                lines.append(f'        ("{f.name}", {ctype}),')
-            else:
-                lines.append(f'        ("{f.name}", {ctype}),')
+            lines.append(f'        ("{f.name}", {ctype}),')
         lines.append("    ]")
-        # Generate property accessors for String fields.
-        for fname in string_fields:
-            lines.append("")
-            lines.append("    @property")
-            lines.append(f"    def {fname}(self) -> str:")
-            lines.append(f"        return self._{fname}.to_str()")
-            lines.append("")
-            lines.append(f"    @{fname}.setter")
-            lines.append(f"    def {fname}(self, value: str) -> None:")
-            lines.append(f"        self._{fname} = _MnString.from_str(value)")
         lines.append("")
 
     for en in spec.enums:
@@ -321,6 +326,9 @@ def generate_python(spec: BindingSpec) -> str:
         lines.append("# ctypes argtypes / restype — v4.27.0: no more silent ABI corruption")
         lines.append(divider)
         lines.append("")
+    if any(fn.return_type == "String" for fn in spec.functions):
+        lines.append("_lib.__mn_str_free.argtypes = [ctypes.c_void_p, ctypes.c_int64]")
+        lines.append("_lib.__mn_str_free.restype = None")
     for fn in spec.functions:
         argtypes = ", ".join(_py_ctype_for(p.type_name, known_structs) for p in fn.params)
         restype = _py_ctype_for(fn.return_type, known_structs)
@@ -347,10 +355,19 @@ def generate_python(spec: BindingSpec) -> str:
                 call_args.append(f"_MnString.from_str({p.name})")
             else:
                 call_args.append(p.name)
-        call_expr = f"_lib.{fn.name}({', '.join(call_args)})"
+        if any(p.type_name == "String" for p in fn.params):
+            # Keep Python-owned UTF-8 buffers alive until result decoding finishes.
+            lines.append(f"    _args = ({', '.join(call_args)},)")
+            call_expr = f"_lib.{fn.name}(*_args)"
+        else:
+            call_expr = f"_lib.{fn.name}({', '.join(call_args)})"
         if fn.return_type == "String":
             lines.append(f"    _result = {call_expr}")
-            lines.append("    return _result.to_str()")
+            lines.append("    try:")
+            lines.append("        return _result.to_str()")
+            lines.append("    finally:")
+            lines.append("        if _result.is_heap:")
+            lines.append("            _lib.__mn_str_free(_result.ptr, _result._lenheap)")
         elif fn.return_type == "Void":
             lines.append(f"    {call_expr}")
         else:
@@ -441,18 +458,232 @@ def generate_go(spec: BindingSpec) -> str:
 
 
 # ---------------------------------------------------------------------------
+# Rust scalar bindings
+# ---------------------------------------------------------------------------
+
+# Mapanare type -> (Rust, LLVM). Bool needs a guaranteed extension convention.
+_RUST_TYPES = {"Int": ("i64", "i64"), "Float": ("f64", "double"), "Void": ("()", "void")}
+_RUST_FORMAT = "mapanare.rust-bindings"
+_RUST_KEYWORDS = frozenset(
+    """_ as async await break const continue crate dyn else enum extern false fn for if
+    impl in let loop match mod move mut pub ref return self Self static struct super trait
+    true type unsafe use where while abstract become box do final gen macro override priv
+    try typeof unsized virtual yield""".split()
+)
+
+
+def select_rust_exports(spec: BindingSpec, names: list[str]) -> BindingSpec:
+    """Restrict the declared API, without changing linker visibility."""
+    if len(set(names)) != len(names):
+        raise BindError("duplicate Rust --export")
+    missing = set(names) - {fn.name for fn in spec.functions}
+    if missing:
+        raise BindError(f"unknown Rust export: {', '.join(sorted(missing))}")
+    return BindingSpec(spec.module_name, [fn for fn in spec.functions if fn.name in names])
+
+
+def generate_rust(spec: BindingSpec) -> str:
+    """Generate declarations only. The CLI verifies the compiled library."""
+    if spec.structs or spec.enums:
+        raise BindError("Rust ABI v1 does not support structs or enums")
+    if not spec.functions:
+        raise BindError("no functions to export for Rust")
+    for name in [spec.module_name, *(fn.name for fn in spec.functions)]:
+        if not name.isascii() or not name.isidentifier() or name in _RUST_KEYWORDS:
+            raise BindError(f"unsupported Rust identifier '{name}'")
+    lines = [
+        f"// Generated by mapanare bind --lang rust for {spec.module_name} (ABI v1).",
+        '#[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]',
+        'compile_error!("Mapanare Rust ABI v1 requires Linux x86-64");',
+        f'#[link(name = "{spec.module_name}")]',
+        'unsafe extern "C" {',
+    ]
+    for fn in spec.functions:
+        params: list[str] = []
+        for i, param in enumerate(fn.params):
+            if param.type_name not in ("Int", "Float"):
+                raise BindError(
+                    f"unsupported Rust type '{param.type_name}' in {fn.name}.{param.name}"
+                )
+            params.append(f"arg{i}: {_RUST_TYPES[param.type_name][0]}")
+        if fn.return_type not in _RUST_TYPES:
+            raise BindError(f"unsupported Rust type '{fn.return_type}' in {fn.name} return")
+        result = _RUST_TYPES[fn.return_type][0]
+        lines.append(f"    pub fn {fn.name}({', '.join(params)}) -> {result};")
+    return "\n".join([*lines, "}", ""])
+
+
+def rust_manifest(spec: BindingSpec, library: Path, llvm_ir: str, compiler_version: str) -> str:
+    """Describe the selected declarations after the library and symbols load."""
+    from mapanare.targets import get_target
+
+    target = get_target("x86_64-linux-gnu").triple
+    if f'target triple = "{target}"' not in llvm_ir.splitlines():
+        raise BindError(f"Rust ABI v1 requires target {target}")
+
+    exports = []
+    for fn in spec.functions:
+        # Only the emitter's direct C definitions with plain scalar arguments
+        # qualify. Fail closed on linkage, calling convention or type changes.
+        result, ir_result = _RUST_TYPES[fn.return_type]
+        args = ", ".join(rf"{_RUST_TYPES[p.type_name][1]} (?:noundef )?%[\w.]+" for p in fn.params)
+        signature = rf"^define (?:noundef )?{ir_result} @{re.escape(fn.name)}\({args}\)"
+        if not re.search(signature, llvm_ir, re.MULTILINE):
+            raise BindError(f"compiled signature mismatch for Rust export '{fn.name}'")
+        exports.append(
+            {
+                "name": fn.name,
+                "params": [
+                    {"name": p.name, "type": _RUST_TYPES[p.type_name][0]} for p in fn.params
+                ],
+                "return_type": result,
+            }
+        )
+    with library.open("rb") as stream:
+        digest = hashlib.file_digest(stream, "sha256").hexdigest()
+    data = {
+        "format": _RUST_FORMAT,
+        "abi_version": 1,
+        "module": spec.module_name,
+        "compiler_version": compiler_version,
+        "target": target,
+        "calling_convention": "C",
+        "library": library.name,
+        "library_sha256": digest,
+        "exports": exports,
+    }
+    return json.dumps(data, indent=2) + "\n"
+
+
+# ---------------------------------------------------------------------------
 # Main entry point
 # ---------------------------------------------------------------------------
 
 
 def generate_bindings(source: str, lang: str, module_name: str = "module") -> str:
     """Generate FFI bindings for the given language."""
-    spec = extract_binding_spec(source, module_name)
+    return render_bindings(extract_binding_spec(source, module_name), lang)
+
+
+def render_bindings(spec: BindingSpec, lang: str) -> str:
+    """Render the exact API whose symbols will be checked by the CLI."""
     if lang == "python":
         return generate_python(spec)
     elif lang in ("ts", "typescript"):
         return generate_typescript(spec)
     elif lang == "go":
         return generate_go(spec)
+    elif lang == "rust":
+        return generate_rust(spec)
     else:
-        raise ValueError(f"Unsupported language: {lang}. Use: python, ts, go")
+        raise ValueError(f"Unsupported language: {lang}. Use: python, ts, go, rust")
+
+
+# Load in a fresh process so an old library at the destination cannot mask a
+# broken build. No user function is called. For Python, also exercise the
+# generated ctypes declarations before publishing the pair.
+_PROBE = """\
+import ctypes, runpy, sys
+library, wrapper, *exports = sys.argv[1:]
+lib = ctypes.CDLL(library)
+for name in exports:
+    lib[name]
+if wrapper.endswith(".py"):
+    runpy.run_path(wrapper)
+"""
+
+
+def build_binding_library(
+    spec: BindingSpec, wrapper: Path, library: Path, llvm_ir: str, runtime_dir: Path
+) -> None:
+    """Build and validate a new library entirely inside the staging directory."""
+    tc = detect_toolchain()
+    if not tc or not tc.clang:
+        raise BindError("clang is required to compile bindings")
+    env = invocation_env(tc)
+    ir = library.with_suffix(".ll")
+    obj = library.with_suffix(".o")
+    ir.write_text(llvm_ir, encoding="utf-8")
+    link = [tc.compiler, "-shared", str(obj), "-o", str(library)]
+    archive = Path(tc.rt_archive) if tc.rt_archive else runtime_dir / "libmapanare_rt.a"
+    if archive.is_file() and (tc.rt_archive or os.name != "nt"):
+        link.append(str(archive))
+    if tc.needs_libm_flag:
+        link.append("-lm")
+    if tc.needs_pthread_flag:
+        link.append("-lpthread")
+    if sys.platform.startswith("linux"):
+        link.extend(["-ldl", "-Wl,-z,defs"])
+    elif sys.platform == "darwin":
+        link.extend(["-framework", "Metal", "-framework", "Foundation"])
+
+    probe = [sys.executable, "-I", "-B", "-c", _PROBE, str(library), str(wrapper)]
+    probe.extend(fn.name for fn in spec.functions)
+    for step, command in (
+        ("compile", [tc.clang, "-c", "-fPIC", "-O2", str(ir), "-o", str(obj)]),
+        ("link", link),
+        ("load and verify exports", probe),
+    ):
+        proc = subprocess.run(command, env=env, capture_output=True, text=True, timeout=120)
+        if proc.returncode:
+            raise BindError(f"failed to {step} bindings: {proc.stderr.strip() or proc.returncode}")
+        if step == "link" and not library.is_file():
+            raise BindError(f"linker did not produce {library.name}")
+
+
+def check_binding_outputs(
+    source: Path, wrapper: Path, library: Path, header: str, manifest: Path | None = None
+) -> None:
+    """Allow a rebuild of generated artifacts, never an unrelated source file."""
+    for dest in (wrapper, library, manifest):
+        if dest is None:
+            continue
+        if dest.is_symlink() or (dest.exists() and (not dest.is_file() or dest.samefile(source))):
+            raise BindError(f"refusing to overwrite {dest}")
+    if wrapper.exists():
+        with wrapper.open("rb") as previous:
+            if previous.readline(4096).rstrip(b"\r\n") != header.encode("utf-8"):
+                raise BindError(f"refusing to overwrite existing file {wrapper}")
+    elif library.exists():
+        raise BindError(f"refusing to overwrite unrelated library {library}")
+    if manifest is not None and (manifest.exists() or library.exists()):
+        if not wrapper.exists() or not manifest.exists():
+            raise BindError(f"refusing to overwrite incomplete Rust bindings for {source.stem}")
+        data = json.loads(manifest.read_text(encoding="utf-8"))
+        if (
+            not isinstance(data, dict)
+            or data.get("format") != _RUST_FORMAT
+            or data.get("abi_version") != 1
+            or data.get("module") != source.stem
+            or data.get("library") != library.name
+        ):
+            raise BindError(f"refusing to overwrite unrelated manifest {manifest}")
+        if library.exists():
+            with library.open("rb") as stream:
+                if hashlib.file_digest(stream, "sha256").hexdigest() != data.get("library_sha256"):
+                    raise BindError(f"refusing to overwrite modified library {library}")
+
+
+def publish_bindings(
+    wrapper: Path, library: Path, output: Path, manifest: Path | None = None
+) -> None:
+    """Replace the wrapper last and roll back all earlier replacements on error."""
+    replaced: list[tuple[Path, Path]] = []
+    try:
+        for staged in (library, manifest):
+            if staged is None:
+                continue
+            dest = output / staged.name
+            backup = staged.with_suffix(".previous")
+            if dest.exists():
+                shutil.copy2(dest, backup)
+            staged.replace(dest)
+            replaced.append((dest, backup))
+        wrapper.replace(output / wrapper.name)
+    except OSError:
+        for dest, backup in reversed(replaced):
+            if backup.exists():
+                backup.replace(dest)
+            else:
+                dest.unlink()
+        raise
