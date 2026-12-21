@@ -64,8 +64,19 @@ def _tool(
             if len(report) > _MAX_OUTPUT:
                 return '{"status":"error","message":"Result too large. Narrow the request."}'
             return report
-        except ValueError:
+        except ValueError as exc:
             if name == "mn_register_tool":
+                # Only translate known failures. Arbitrary exceptions may contain host paths.
+                if exc.args == ("registering a tool requires GCC or Clang",):
+                    return json.dumps(
+                        {
+                            "status": "error",
+                            "message": "Registration requires GCC or Clang. On Windows, install "
+                            "the Mapanare SDK or set MAPANARE_INSTALL_DIR to its install folder.",
+                        }
+                    )
+                if exc.args == ("native compilation failed, check C compiler and headers",):
+                    return '{"status":"error","message":"Check C compiler, linker and headers."}'
                 return '{"status":"error","message":"Check the name and run mn_prove first."}'
             return '{"status":"error","message":"Check name, arguments and preconditions."}'
         except Exception:

@@ -91,6 +91,29 @@ def test_pack_bounded(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     assert json.loads(rejected)["status"] == "error"
 
 
+@pytest.mark.parametrize(
+    ("failure", "hint"),
+    [
+        ("registering a tool requires GCC or Clang", "MAPANARE_INSTALL_DIR"),
+        ("native compilation failed, check C compiler and headers", "linker"),
+        ("unrelated /private-file-path", "mn_prove"),
+    ],
+)
+def test_registration_diagnostics(tmp_path, monkeypatch, failure, hint):
+    from mapanare import verified_tools
+
+    def fail(*args, **kwargs):
+        raise ValueError(failure)
+
+    monkeypatch.setattr(verified_tools, "register_tool", fail)
+    registry = add_to_registry(ToolRegistry(), cache_dir=tmp_path, allow_registration=True)
+    result = registry.execute("mn_register_tool", {"name": "double_it", "source": TWICE})
+    report = json.loads(result)
+    assert report["status"] == "error"
+    assert hint in report["message"]
+    assert "private-file-path" not in result
+
+
 def test_real_pack(tmp_path: Path) -> None:
     pytest.importorskip("z3")
     from mapanare.toolchain import detect_toolchain
