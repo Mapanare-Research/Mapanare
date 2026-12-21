@@ -201,7 +201,7 @@ def recyclable_map_results(fn: MIRFunction, factories: set[str]) -> set[str]:
     if any(target not in successors for targets in successors.values() for target in targets):
         return set()
 
-    live_in = {label: set() for label in successors}
+    live_in: dict[str, set[str]] = {label: set() for label in successors}
     live_before: dict[int, set[str]] = {}
     changed = True
     while changed:

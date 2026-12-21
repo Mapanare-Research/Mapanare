@@ -14,7 +14,7 @@ from mapanare.abi import classify_return  # v4.149.0 E5
 from mapanare.borrow import function_borrows_arguments
 from mapanare.container_policy import list_copies_inputs, list_owned_constructor, map_copies_inputs
 from mapanare.list_ownership import owned_list_factories
-from mapanare.map_liveness import recyclable_map_results
+from mapanare.map_liveness import _alias_closure, _uses, recyclable_map_results
 from mapanare.map_ownership import owned_map_factories
 from mapanare.map_shared import shared_map_aliases
 from mapanare.map_views import retained_map_views
@@ -43,6 +43,7 @@ from mapanare.mir import (
     FieldSet,
     IndexGet,
     IndexSet,
+    Instruction,
     InterpConcat,
     Jump,
     ListInit,
@@ -154,6 +155,108 @@ def _list_copy_in(ty: MIRType) -> bool:
     """Whether lists of this MIR type copy pushed elements (owned policy)."""
     args = getattr(getattr(ty, "type_info", None), "args", None) or []
     return len(args) > 0 and list_copies_inputs(args[0].kind)
+
+
+def _option_readers(functions: list[MIRFunction]) -> set[str]:
+    """Find synchronous observers that cannot retain an aggregate argument."""
+    reads = (
+        BinOp,
+        Branch,
+        Const,
+        Copy,
+        EnumPayload,
+        EnumTag,
+        FieldGet,
+        IndexGet,
+        Jump,
+        Phi,
+        Return,
+        Switch,
+        UnaryOp,
+        WrapNone,
+        WrapSome,
+    )
+    # A helper may return a projection to its caller. Only expose readers
+    # whose final result cannot carry that projection outside the call.
+    pure_reads = {"print", "len", "str"} - {fn.name for fn in functions}
+    calls: dict[str, set[str]] = {}
+    for fn in functions:
+        if not fn.blocks or fn.is_async:
+            continue
+        targets: set[str] = set()
+        for inst in (i for block in fn.blocks for i in block.instructions):
+            if isinstance(inst, Call):
+                targets.add(inst.fn_name.lstrip("%"))
+            elif not isinstance(inst, reads):
+                break
+        else:
+            calls[fn.name] = targets
+    while ready := {name for name, targets in calls.items() if targets <= pure_reads}:
+        pure_reads.update(ready)
+        for name in ready:
+            del calls[name]
+    scalar = {TypeKind.VOID, TypeKind.INT, TypeKind.FLOAT, TypeKind.BOOL, TypeKind.CHAR}
+    return {fn.name for fn in functions if fn.name in pure_reads and fn.return_type.kind in scalar}
+
+
+def _local_option_payloads(fn: MIRFunction, readers: set[str]) -> tuple[set[str], set[str]]:
+    """Keep a local owner for Some payloads embedded in read-only aggregates."""
+    wrapped = {
+        inst.dest.name
+        for bb in fn.blocks
+        for inst in bb.instructions
+        if isinstance(inst, WrapNone)
+        or (isinstance(inst, WrapSome) and inst.val.ty.kind in (TypeKind.STRUCT, TypeKind.STRING))
+    }
+    if not wrapped or fn.is_async:
+        return set(), set()
+    aliases: dict[str, set[str]] = {}
+    consumers: dict[str, list[Instruction]] = {}
+    defined = {param.name for param in fn.params}
+    reassigned: set[str] = set()
+    for block in fn.blocks:
+        for inst in block.instructions:
+            dest = getattr(inst, "dest", None)
+            if isinstance(dest, Value):
+                if dest.name in defined:
+                    reassigned.add(dest.name)
+                defined.add(dest.name)
+            if isinstance(inst, Copy):
+                aliases.setdefault(inst.src.name, set()).add(inst.dest.name)
+            elif not isinstance(inst, Move):
+                for name in _uses(inst):
+                    consumers.setdefault(name, []).append(inst)
+
+    def reads_only(use: Instruction) -> bool:
+        if isinstance(use, Call):
+            return use.fn_name.lstrip("%") in readers
+        if isinstance(use, EnumTag):
+            return True
+        if isinstance(use, (FieldGet, EnumPayload)) and use.dest.ty.kind == TypeKind.OPTION:
+            # Matching a borrowed projection gives the pattern's bindings
+            # their own copies. Escaping the projection itself is different.
+            views = _alias_closure({use.dest.name}, aliases)
+            return not views & reassigned and all(
+                isinstance(inst, (EnumTag, EnumPayload))
+                for view in views
+                for inst in consumers.get(view, ())
+            )
+        return False
+
+    owned: set[str] = set()
+    observed: set[str] = set()
+    for name in wrapped:
+        bindings = _alias_closure({name}, aliases)
+        uses = [inst for key in bindings for inst in consumers.get(key, ())]
+        if len(uses) != 1 or not isinstance(uses[0], (StructInit, EnumInit)):
+            continue
+        holders = _alias_closure({uses[0].dest.name}, aliases)
+        if not (bindings | holders) & reassigned and all(
+            reads_only(use) for key in holders for use in consumers.get(key, ())
+        ):
+            owned.add(name)
+            observed.update(holders)
+    return owned, observed
 
 
 def _tsz(ty: str) -> int:
@@ -1002,6 +1105,7 @@ class LLVMTextEmitter:
         # Compute before any body so forward calls follow the same ownership
         # rule. Purity alone is insufficient: returned/captured inputs escape.
         self._borrowing_fns = {f.name for f in mir.functions if function_borrows_arguments(f)}
+        self._option_readers = _option_readers(mir.functions)
         self._owned_map_factories = owned_map_factories(mir.functions)
         self._owned_list_factories = owned_list_factories(mir.functions)
         # 5) emit bodies
@@ -2877,6 +2981,12 @@ class LLVMTextEmitter:
                     if callee == "__map_iter_next" or callee in self._owned_string_returns:
                         dest_name = inst.dest.name
                 elif (
+                    isinstance(inst, EnumPayload)
+                    and inst.variant == "Some"
+                    and inst.dest.ty.kind == TypeKind.STRING
+                ):
+                    dest_name = inst.dest.name
+                elif (
                     isinstance(inst, FieldGet)
                     and inst.dest.ty.kind == TypeKind.STRING
                     and (inst.obj.name, inst.field_name) in written_fields
@@ -2907,11 +3017,25 @@ class LLVMTextEmitter:
         self._struct_map_owners: dict[str, list[tuple[tuple[int, ...], str]]] = {}
         self._mutated_list_values: set[str] = set()
         self._borrowed_list_fields: set[str] = set()
+        local_options, self._observed_aggregates = _local_option_payloads(fn, self._option_readers)
+        self._option_owners: dict[str, Value] = {}
         for block in fn.blocks:
             for inst in block.instructions:
                 if isinstance(inst, FieldGet) and inst.dest.ty.kind == TypeKind.LIST:
                     self._borrowed_list_fields.add(inst.dest.name)
                 dest = getattr(inst, "dest", None)
+                if isinstance(inst, WrapSome) and inst.dest.name in local_options:
+                    # The Move into the aggregate must not clear these slots.
+                    # Register them up front, including for early return sites.
+                    key = f"option.owner.{inst.dest.name}"
+                    if inst.val.ty.kind == TypeKind.STRING:
+                        slot = self._alloca(STR, "option.owner")
+                        self._ent.append(f"  store {STR} zeroinitializer, ptr {slot}")
+                        self._struct_string_owners[key] = [((1,), slot)]
+                        self._option_owners[inst.dest.name] = Value(name=key, ty=inst.dest.ty)
+                        continue
+                    dest = Value(name=key, ty=inst.val.ty)
+                    self._option_owners[inst.dest.name] = dest
                 if not isinstance(dest, Value) or dest.ty.kind != TypeKind.STRUCT:
                     continue
                 if (
@@ -5147,6 +5271,8 @@ ok:
             for j, (v, t) in enumerate(args):
                 if j < len(i.args):
                     src_name = i.args[j].name
+                    if src_name in self._observed_aggregates and fn in self._option_readers:
+                        continue
                     # Internal struct results carry their own references.
                     # A list-bearing input still belongs to the caller, even
                     # when the callee updates its local copy and returns it.
@@ -6520,6 +6646,12 @@ ok:
         self._L(f"{s0} = insertvalue {ot} undef, i1 1, 0")
         s1 = self._f("ws")
         self._L(f"{s1} = insertvalue {ot} {s0}, {t} {v}, 1")
+        owner = self._option_owners.get(i.dest.name)
+        if owner is not None:
+            # Some already copied the resources. Track that copy exactly once.
+            self._track_struct_strings(owner, s1 if t == STR else v, borrow=False)
+            self._track_struct_lists(owner, v, borrow=False)
+            self._track_struct_maps(owner, v, borrow=False)
         self._put(i.dest, s1, ot)
 
     def _do_wrap_none(self, i: WrapNone) -> None:

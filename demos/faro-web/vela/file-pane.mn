@@ -1,0 +1,84 @@
+// Faro's file list. The host supplies the directory snapshot, text collation,
+// rendering primitives and file handles. All indices refer to one snapshot.
+extern "C" fn hidden_entry(index: Int) -> Int
+extern "C" fn matches_filter(index: Int) -> Int
+extern "C" fn include_entry(index: Int) -> Int
+extern "C" fn cell(field: String) -> Int
+extern "C" fn select_index(index: Int) -> Int
+
+pub fn list_files(count: Int, show_hidden: Int) -> Int:
+    let mut index: Int = 0
+    while index < count:
+        if show_hidden == 1 || hidden_entry(index) == 0:
+            if matches_filter(index) == 1:
+                include_entry(index)
+        index = index + 1
+    return 0
+
+// Sort direction applies within the folder and file groups.
+pub fn order_files(left_folder: Int, right_folder: Int, comparison: Int, descending: Int) -> Int:
+    if left_folder != right_folder:
+        return right_folder - left_folder
+    if descending == 1:
+        return 0 - comparison
+    return comparison
+
+// 0 = details, 1 = list, 2 = grid. Field names are also styling hooks.
+pub fn draw_file_row(view: Int, modified: Int, permissions: Int) -> Int:
+    // The name cell contains the icon and inline rename editor.
+    cell("name")
+    if view == 2:
+        return 0
+    if view == 0 && modified == 1:
+        cell("modified")
+    cell("size")
+    if view == 0 && permissions == 1:
+        cell("perms")
+    return 0
+
+// Replace (0), toggle (1), extend (2), or replace and retain the anchor (3).
+// A range click retains its anchor. Arrow navigation moves the focused row.
+pub fn click_selection(anchor: Int, target: Int, shift: Int, toggle: Int) -> Int:
+    if shift == 1 && anchor >= 0:
+        let mut first: Int = anchor
+        let mut last: Int = target
+        if target < anchor:
+            first = target
+            last = anchor
+        let mut index: Int = first
+        while index <= last:
+            select_index(index)
+            index = index + 1
+        return 3
+    select_index(target)
+    if toggle == 1:
+        return 1
+    return 0
+
+// 0 = up, 1 = down, 2 = home, 3 = end.
+pub fn move_cursor(count: Int, current: Int, key: Int) -> Int:
+    if count == 0:
+        return -1
+    let mut next: Int = current - 1
+    if key == 1:
+        next = current + 1
+    if key == 2 || next < 0:
+        next = 0
+    if key == 3 || next >= count:
+        next = count - 1
+    return next
+
+pub fn key_selection(target: Int, shift: Int) -> Int:
+    select_index(target)
+    if shift == 1:
+        return 2
+    return 0
+
+// A folder (including a directory link) navigates. The shell registers PNGs
+// with PhotoCraft. Other files use the pane's ordinary transfer action.
+pub fn open_entry(folder: Int, editor_associated: Int) -> Int:
+    if folder == 1:
+        return 1
+    if editor_associated == 1:
+        return 2
+    return 0

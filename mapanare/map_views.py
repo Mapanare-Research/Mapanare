@@ -79,11 +79,11 @@ def retained_map_views(fn: MIRFunction, maps: set[str]) -> MapViewPlan | None:
             and len(inst.args) == 1
             and inst.args[0].name in cursors
         ):
-            if dest.ty.kind not in _SCALARS | {TypeKind.STRING}:
+            if inst.dest.ty.kind not in _SCALARS | {TypeKind.STRING}:
                 return None
             reads.add(id(inst))
-            if dest.ty.kind == TypeKind.STRING:
-                strings.add(dest.name)
+            if inst.dest.ty.kind == TypeKind.STRING:
+                strings.add(inst.dest.name)
     strings = _alias_closure(strings, aliases)
     if (strings | cursors) & ({p.name for p in fn.params} | maps) or strings & cursors:
         return None
@@ -96,7 +96,8 @@ def retained_map_views(fn: MIRFunction, maps: set[str]) -> MapViewPlan | None:
         if not origins:
             return None
         for origin in origins:
-            if origin.dest.ty.kind != TypeKind.STRING:
+            dest = getattr(origin, "dest", None)
+            if not isinstance(dest, Value) or dest.ty.kind != TypeKind.STRING:
                 return None
             if id(origin) in reads or isinstance(origin, Const) and isinstance(origin.value, str):
                 continue

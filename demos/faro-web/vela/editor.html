@@ -1,0 +1,10 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>PhotoCraft</title><style>
+*{box-sizing:border-box}html,body{margin:0;height:100%;background:#262626;color:#eee;font:13px system-ui}
+aside{position:absolute;right:12px;bottom:28px;z-index:1;display:flex;align-items:center;gap:10px;max-width:calc(100% - 24px);background:#262a31;border:1px solid #444b54;border-radius:6px;padding:7px 10px}
+aside:has(output:empty):has(button[hidden]){display:none}button{font:inherit;padding:4px 8px;color:#fff;background:#385575;border:1px solid #6582a4;border-radius:4px;cursor:pointer}
+iframe{display:block;border:0;width:100%;height:100%}
+</style></head><body><aside><output aria-live="polite"></output>
+<button hidden>Save copy to Faro</button></aside>
+<iframe title="PhotoCraft editor" src="/editor/"></iframe><script type="module" src="/integration.js"></script></body></html>

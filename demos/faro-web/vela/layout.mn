@@ -1,0 +1,24 @@
+// Split geometry in CSS pixels. The usable width always holds two minimum panes.
+fn larger(a: Int, b: Int) -> Int:
+    if a > b:
+        return a
+    return b
+
+fn smaller(a: Int, b: Int) -> Int:
+    if a < b:
+        return a
+    return b
+
+pub fn left_width(width: Int, ratio: Float, gutter: Int) -> Int:
+    let usable: Int = larger(480, width - gutter)
+    let rounded: Int = int(float(usable) * ratio + 0.5)
+    return larger(240, smaller(rounded, usable - 240))
+
+pub fn right_width(width: Int, left: Int, gutter: Int) -> Int:
+    return larger(240, width - left - gutter)
+
+pub fn right_x(left: Int, gutter: Int) -> Int:
+    return left + gutter
+
+pub fn pane_height(height: Int) -> Int:
+    return larger(160, height)

@@ -1,0 +1,116 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Vela</title><style>
+* { box-sizing:border-box } html,body { margin:0; width:100%; height:100%; background:#1b253c }
+main { position:relative; width:100%; height:100%; min-width:342px; min-height:300px; overflow:hidden; isolation:isolate }
+main > * { position:absolute } .caption,button,textarea { font:14px "Segoe UI",system-ui,sans-serif }
+.caption { display:flex; align-items:center; padding-inline:12px; pointer-events:none; white-space:nowrap }
+button { border:0; border-radius:5px; cursor:pointer }
+button:hover { filter:brightness(1.15) } button:focus-visible,textarea:focus-visible { outline:2px solid #b5bdec; outline-offset:-2px }
+textarea { border:0; resize:none; padding:12px; line-height:1.5 } canvas { inset:0; pointer-events:none }
+</style></head><body><main aria-label="Vela desktop"></main><script>
+"use strict";
+const desktop = document.querySelector("main"), slots = new Map(), notes = new Map();
+const text = new TextDecoder();
+const string = (pointer, bytes) => text.decode(new Uint8Array(program.exports.memory.buffer,pointer,Number(bytes)));
+const color = value => Number(value) < 0 ? "transparent" : "#" + Number(value).toString(16).padStart(6,"0");
+let layer, ctx;
+const apps = new Map(), photoRoles = new Map();
+const frames = new Map(), buttons = new Map(), visible = new Set(), interactive = new Set();
+let paintOrder = 0;
+const canTile = location.origin === "http://127.0.0.1:65441";
+slots.set(20n,BigInt(canTile));
+window.addEventListener("message", event => {
+    const source = photoRoles.get(1), destination = photoRoles.get(2);
+    if (!source || event.source !== frames.get(source.id)?.contentWindow || event.origin !== source.url.origin ||
+        event.data?.kind !== "faro-open-png" || event.ports.length !== 1) return;
+    const photo = frames.get(destination?.id);
+    if (photo) photo.contentWindow.postMessage(event.data, destination.url.origin, event.ports);
+    else event.ports[0].postMessage({error:"Choose Tile Faro + PhotoCraft from Applications."});
+});
+function place(node,x,y,w,h) {
+    Object.assign(node.style,{left:x+"px",top:y+"px",width:w+"px",height:h+"px",zIndex:++paintOrder});
+    if (node.matches("button,textarea")) {
+        node.hidden=false; interactive.add(node);
+        if (!node.isConnected) desktop.append(node);
+    } else layer.append(node);
+}
+const program = new WebAssembly.Instance(new WebAssembly.Module(Uint8Array.from(atob("__MODULE__"),c=>c.charCodeAt(0))),{env:{
+    describe_app(id, role, titlePtr, titleLen, binaryPtr, binaryLen, classPtr, classLen, urlPtr, urlLen) {
+        const url = new URL(string(urlPtr,urlLen));
+        if (url.protocol !== "http:" || url.hostname !== "127.0.0.1") return 0n;
+        const app = {id, title:string(titlePtr,titleLen), url};
+        apps.set(id,app);
+        if (role === 1n || role === 2n) photoRoles.set(Number(role),app);
+        return 0n;
+    },
+    read_slot:key=>slots.get(key) ?? 0n,
+    write_slot(key,value) { slots.set(key,value); return 0n; },
+    element(id,x,y,w,h,bg,fg,size,pointer,bytes) {
+        const caption = string(pointer,bytes);
+        const node = id ? buttons.get(id) ?? document.createElement("button") : document.createElement("div");
+        if (id) { buttons.set(id,node); node.dataset.action=id; node.onclick=()=>{program.exports.vela_action(id); draw();}; }
+        else { node.className="caption"; if (!caption) node.setAttribute("aria-hidden","true"); }
+        node.textContent=caption;
+        Object.assign(node.style,{background:color(bg),color:color(fg),fontSize:size+"px"});
+        place(node,x,y,w,h);
+        return 0n;
+    },
+    sail(x1,y1,x2,y2,x3,y3,shade) {
+        if (!ctx) {
+            const canvas=document.createElement("canvas");
+            const scale=window.devicePixelRatio || 1;
+            canvas.width=Math.round(desktop.clientWidth*scale); canvas.height=Math.round(desktop.clientHeight*scale);
+            place(canvas,0,0,desktop.clientWidth,desktop.clientHeight);
+            ctx=canvas.getContext("2d"); ctx.scale(scale,scale);
+        }
+        ctx.fillStyle=color(shade); ctx.beginPath();
+        ctx.moveTo(Number(x1),Number(y1)); ctx.lineTo(Number(x2),Number(y2)); ctx.lineTo(Number(x3),Number(y3)); ctx.fill();
+        return 0n;
+    },
+    editor(doc,x,y,w,h,bg,fg) {
+        if (!notes.has(doc)) {
+            const entry=document.createElement("textarea"); entry.setAttribute("aria-label","Notes"); notes.set(doc,entry);
+        }
+        const entry=notes.get(doc);
+        Object.assign(entry.style,{background:color(bg),color:color(fg)});
+        place(entry,x,y,w,h);
+        return 0n;
+    },
+    app_surface(id,x,y,w,h) {
+        const app=apps.get(id);
+        if (!canTile || !app) return 0n;
+        let frame=frames.get(id);
+        if (!frame) {
+            frame=document.createElement("iframe"); frame.title=app.title;
+            frame.src=app.url.href; frame.style.border="0"; frame.style.zIndex="1";
+            frames.set(id,frame); desktop.append(frame);
+        }
+        visible.add(id); frame.hidden=false;
+        Object.assign(frame.style,{left:x+"px",top:y+"px",width:w+"px",height:h+"px",zIndex:++paintOrder});
+        return 0n;
+    },
+    open_url(pointer,bytes) {
+        const url=new URL(string(pointer,bytes));
+        if (url.protocol==="http:" && url.hostname==="127.0.0.1") window.open(url.href,"_blank","noopener");
+        return 0n;
+    }
+}});
+function draw() {
+    const oldFocus=document.activeElement, action=oldFocus?.dataset.action;
+    layer=document.createDocumentFragment(); ctx=null; visible.clear(); interactive.clear(); paintOrder=0;
+    program.exports.vela_draw(BigInt(desktop.clientWidth),BigInt(desktop.clientHeight));
+    for (const child of [...desktop.children]) {
+        if (child.tagName==="TEXTAREA" && !interactive.has(child)) child.remove();
+        else if (child.matches("button,textarea")) child.hidden=!interactive.has(child);
+        else if (child.tagName!=="IFRAME") child.remove();
+    }
+    desktop.append(layer);
+    for (const [id,frame] of frames) frame.hidden=!visible.has(id);
+    if (oldFocus?.matches("textarea") && !oldFocus.hidden) oldFocus.focus();
+    else if (action) (desktop.querySelector('[data-action="'+action+'"]:not([hidden])') ?? desktop.querySelector('[data-action="1"]'))?.focus();
+}
+program.exports.vela_start();
+if (canTile && new URLSearchParams(location.search).get("pair")==="1") program.exports.vela_action(11n);
+draw(); new ResizeObserver(draw).observe(desktop);
+</script></body></html>

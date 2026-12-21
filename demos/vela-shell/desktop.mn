@@ -1,0 +1,149 @@
+import apps { visit_app }
+
+// Vela owns desktop state, layout, colours and application commands. Each
+// backend supplies drawing, editable text, local URL launching and state slots.
+extern "C" fn element(action: Int, x: Int, y: Int, width: Int, height: Int, bg: Int, ink: Int, size: Int, caption: String) -> Int
+extern "C" fn sail(x1: Int, y1: Int, x2: Int, y2: Int, x3: Int, y3: Int, color: Int) -> Int
+extern "C" fn editor(document: Int, x: Int, y: Int, width: Int, height: Int, bg: Int, ink: Int) -> Int
+extern "C" fn read_slot(key: Int) -> Int
+extern "C" fn write_slot(key: Int, value: Int) -> Int
+extern "C" fn open_url(url: String) -> Int
+extern "C" fn app_surface(id: Int, x: Int, y: Int, width: Int, height: Int) -> Int
+
+fn minimum_width(index: Int) -> Int:
+    return visit_app(index, 0, 0, 0)
+
+// Slots 0..2 hold workspace, launcher visibility and palette. Slots 10 and 11
+// hold the primary view and 12 and 13 hold the optional second app. Catalog
+// actions start at 1000. Slot 20 is host capability, 21 is catalog size, and
+// 22 and 23 identify the photo workflow's source and editor.
+pub fn vela_start() -> Int:
+    let mut index: Int = 0
+    while minimum_width(index) > 0:
+        let role: Int = visit_app(index, 1, 0, 0)
+        if role == 1 || role == 2:
+            write_slot(21 + role, 1000 + index)
+        index = index + 1
+    write_slot(21, index)
+    write_slot(10, 1)
+    return 0
+
+pub fn vela_action(id: Int) -> Int:
+    let workspace: Int = read_slot(0)
+    if id == 1:
+        return write_slot(1, 1 - read_slot(1))
+    write_slot(1, 0)
+    if id == 2 || id == 3:
+        return write_slot(0, id - 2)
+    if id >= 4 && id <= 6:
+        write_slot(12 + workspace, 0)
+        if id == 6:
+            return write_slot(10 + workspace, 0)
+        return write_slot(10 + workspace, id - 3)
+    if id == 7 || id == 8:
+        return write_slot(2, id - 7)
+    if id == 11 && read_slot(22) > 0 && read_slot(23) > 0:
+        if read_slot(20) == 1:
+            write_slot(12 + workspace, read_slot(23))
+            return write_slot(10 + workspace, read_slot(22))
+        return open_url("http://127.0.0.1:65441/assets/vela-shell.html?pair=1")
+    if id >= 1000 && id < 1000 + read_slot(21):
+        if read_slot(20) == 0:
+            return visit_app(id - 1000, 3, 0, 0)
+        let primary: Int = read_slot(10 + workspace)
+        if primary >= 1000 && primary != id:
+            // Keep the file source on the left whichever app opened first.
+            if primary == read_slot(23) && id == read_slot(22):
+                write_slot(12 + workspace, primary)
+                return write_slot(10 + workspace, id)
+            return write_slot(12 + workspace, id)
+        return write_slot(10 + workspace, id)
+    return 0
+
+fn box(x: Int, y: Int, w: Int, h: Int, color: Int) -> Int:
+    return element(0, x, y, w, h, color, 0, 0, "")
+
+fn control(id: Int, x: Int, y: Int, w: Int, h: Int, color: Int, caption: String) -> Int:
+    return element(id, x, y, w, h, color, 0xf2f5fc, 14, caption)
+
+pub fn vela_draw(w: Int, h: Int) -> Int:
+    let desk: Int = read_slot(0)
+    let app: Int = read_slot(10 + desk)
+    let mut sky: Int = 0x1b253c
+    let mut ridge: Int = 0x354666
+    let mut near: Int = 0x506083
+    let mut accent: Int = 0x605685
+    if read_slot(2) == 1:
+        sky = 0x153636
+        ridge = 0x235353
+        near = 0x366c66
+        accent = 0x33665f
+    box(0, 0, w, h, sky)
+    sail(0, h, w * 3 / 4, h / 4, w / 2, h, ridge)
+    sail(w / 3, h, w, h / 2, w, h, near)
+    box(0, 0, w, 50, 0x171c28)
+    element(0, 10, 0, 64, 50, 0x171c28, 0xf2f5fc, 22, "Vela")
+    let mut first: Int = 0x292f40
+    let mut second: Int = accent
+    if desk == 0:
+        first = accent
+        second = 0x292f40
+    control(2, 82, 8, 67, 34, first, "Desk 1")
+    control(3, 153, 8, 67, 34, second, "Desk 2")
+    control(1, w - 110, 8, 100, 34, 0x303749, "Applications")
+    let mut width: Int = w - 36
+    if width > 620:
+        width = 620
+    let mut height: Int = h - 102
+    if height > 360:
+        height = 360
+    let x: Int = (w - width) / 2
+    let y: Int = 50 + (h - 50 - height) / 2
+    if app == 1 || app == 2:
+        box(x, y, width, height, 0x202735)
+        box(x, y, width, 46, 0x303748)
+        control(6, x + width - 68, y + 7, 61, 32, 0x454d61, "Close")
+    if app == 1:
+        element(0, x + 4, y, width - 84, 46, 0x303748, 0xf2f5fc, 17, "Notes")
+        editor(desk, x + 12, y + 56, width - 24, height - 68, 0x202735, 0xf2f5fc)
+    if app == 2:
+        element(0, x + 4, y, width - 84, 46, 0x303748, 0xf2f5fc, 17, "Appearance")
+        element(0, x + 12, y + 60, width - 24, 32, 0x202735, 0xe2e7ee, 16, "Desktop palette")
+        control(7, x + 24, y + 106, 104, 40, 0x605685, "Dusk")
+        control(8, x + 140, y + 106, 104, 40, 0x33665f, "Coast")
+    let count: Int = read_slot(21)
+    let has_pair: Bool = read_slot(22) > 0 && read_slot(23) > 0
+    let mut menu_height: Int = 96 + count * 42
+    if has_pair:
+        menu_height = menu_height + 42
+    if app >= 1000:
+        let mut top: Int = 54
+        if read_slot(1) == 1:
+            top = 56 + menu_height
+        let available: Int = h - top - 4
+        let second_app: Int = read_slot(12 + desk)
+        if second_app >= 1000:
+            let mut left: Int = (w - 12) * 45 / 100
+            let first_min: Int = minimum_width(app - 1000)
+            let second_min: Int = minimum_width(second_app - 1000)
+            if w - 12 >= first_min + second_min:
+                if left < first_min:
+                    left = first_min
+                if w - 12 - left < second_min:
+                    left = w - 12 - second_min
+            app_surface(app, 4, top, left, available)
+            app_surface(second_app, left + 8, top, w - left - 12, available)
+        else:
+            app_surface(app, 4, top, w - 8, available)
+    if read_slot(1) == 1:
+        let left: Int = w - 208
+        box(left, 50, 198, menu_height, 0x171c28)
+        control(4, left + 8, 58, 182, 36, 0x303749, "Notes")
+        control(5, left + 8, 100, 182, 36, 0x303749, "Appearance")
+        let mut index: Int = 0
+        while index < count:
+            visit_app(index, 2, left + 8, 142 + 42 * index)
+            index = index + 1
+        if has_pair:
+            control(11, left + 8, 142 + 42 * count, 182, 36, accent, "Tile Faro + PhotoCraft")
+    return 0
