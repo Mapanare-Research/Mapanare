@@ -256,6 +256,11 @@ class BinOp(Instruction):
     lhs: Value = field(default_factory=Value)
     rhs: Value = field(default_factory=Value)
 
+    @property
+    def has_side_effects(self) -> bool:
+        # An invalid integer divisor must still panic if the result is unused.
+        return self.op in (BinOpKind.DIV, BinOpKind.MOD) and self.lhs.ty.kind == TypeKind.INT
+
 
 @dataclass(slots=True)
 class UnaryOp(Instruction):

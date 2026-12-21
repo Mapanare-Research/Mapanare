@@ -1,0 +1,15 @@
+// Port of Faro copyto.rs as_ms and the per-file decision in plan.
+// Policy 0 = skip, 1 = newer, 2 = always. Result 0 = copy, 1 = skip, 2 = overwrite.
+fn as_ms(value: Int) -> Int:
+    if value > -100000000000 && value < 100000000000:
+        return value * 1000
+    return value
+
+pub fn transfer_action(exists: Int, policy: Int, source: Int, destination: Int) -> Int:
+    if exists == 0:
+        return 0
+    if policy == 2:
+        return 2
+    if policy == 1 && as_ms(source) > as_ms(destination) + 2000:
+        return 2
+    return 1

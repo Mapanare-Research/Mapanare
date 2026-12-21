@@ -1,0 +1,30 @@
+// Vela window chrome and file actions. The host draws the requested controls.
+extern "C" fn menu_command(command: Int, label: String) -> Int
+extern "C" fn theme_value(name: String, value: String) -> Int
+
+pub fn desktop_appearance() -> Int:
+    theme_value("bar-height", "36px")
+    theme_value("bar-color", "var(--bg-header)")
+    theme_value("window-radius", "8px")
+    return 0
+
+// 0: a movable window title, 1: use the app's own first row,
+// 2: also put the selected window's controls in the system bar.
+pub fn window_chrome(placed: Int, app_has_title: Int, selected: Int) -> Int:
+    if placed == 0 || app_has_title == 0:
+        return 0
+    if selected == 1:
+        return 2
+    return 1
+
+pub fn faro_menu(connected_profile: Int) -> Int:
+    menu_command(1, "New connection…")
+    if connected_profile == 1:
+        menu_command(2, "Disconnect")
+    return 0
+
+// Return 1 to open in the editor; normal downloads use action 0.
+pub fn file_action(is_png: Int, is_regular: Int, activated: Int) -> Int:
+    if activated == 1 && is_regular == 1 && is_png == 1:
+        return 1
+    return 0

@@ -4,11 +4,14 @@
 Strips ``import self::*`` lines so the result can be compiled as a single
 file without multi-module support.  Modules are ordered by dependency:
 ast → lexer → parser → semantic → mir → lower_state → lower →
-emit_llvm_ir → emit_llvm → transpiler → main.
+emit_llvm_ir → abi → mir_opt → emit_llvm → main.
+
+Run without arguments to regenerate the seed input. Use --check to verify
+the tracked snapshot without writing it. Both modes accept a custom path.
 """
 
+import argparse
 import re
-import sys
 from pathlib import Path
 
 SELF_DIR = Path(__file__).resolve().parent.parent / "mapanare" / "self"
@@ -55,12 +58,21 @@ def concat(out_path: str | None = None) -> str:
 
     result = "\n".join(parts)
     if out_path:
-        Path(out_path).write_text(result, encoding="utf-8")
-        print(f"Wrote {len(result):,} bytes → {out_path}")
+        size = Path(out_path).write_bytes(result.encode("utf-8"))
+        print(f"Wrote {size:,} bytes to {out_path}")
     return result
 
 
 if __name__ == "__main__":
-    default = str(SELF_DIR / "mnc_all.mn")
-    out = sys.argv[1] if len(sys.argv) > 1 else default
-    concat(out)
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("path", nargs="?", type=Path, default=SELF_DIR / "mnc_all.mn")
+    parser.add_argument("--check", action="store_true", help="reject stale generated source")
+    args = parser.parse_args()
+    if args.check:
+        # Windows Git checkouts can convert LF to CRLF. Only normalize
+        # line endings here. Whitespace, ordering and EOF are significant.
+        if not args.path.is_file() or args.path.read_text(encoding="utf-8") != concat():
+            raise SystemExit(f"Missing or stale {args.path}. Run python scripts/concat_self.py")
+        print(f"Verified {args.path}")
+    else:
+        concat(str(args.path))

@@ -26,6 +26,7 @@ new bind feature lands with a pytest here, not a CHANGELOG claim.
 
 from __future__ import annotations
 
+import argparse
 import ctypes
 import importlib.util
 import os
@@ -36,6 +37,9 @@ from typing import Any
 
 import pytest
 
+from mapanare import bind, cli
+from mapanare.toolchain import Toolchain
+
 REPO_ROOT = Path(__file__).resolve().parents[2]
 MATH_LIB_SOURCE = REPO_ROOT / "examples" / "bind" / "math_lib.mn"
 
@@ -43,9 +47,7 @@ MATH_LIB_SOURCE = REPO_ROOT / "examples" / "bind" / "math_lib.mn"
 def _run_bind(source: Path, tmp_path: Path) -> Path:
     """Invoke ``mapanare bind --lang python`` and return the output directory.
 
-    Raises ``pytest.skip.Exception`` if the FFI build is not available in the
-    current environment (e.g. missing clang or libmapanare_rt.a). The recovery
-    arc requires the .so to actually build, so this skip is rare and loud.
+    Both files are mandatory whenever the command succeeds.
     """
     out_dir = tmp_path / "bind_out"
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -80,10 +82,7 @@ def _run_bind(source: Path, tmp_path: Path) -> Path:
     module_name = source.stem
     so_path = out_dir / f"lib{module_name}.so"
     py_path = out_dir / f"{module_name}.py"
-    if not so_path.exists():
-        pytest.skip(
-            f"Shared library not produced at {so_path} — likely missing clang or runtime archive"
-        )
+    assert so_path.is_file(), f"Shared library not produced at {so_path}"
     if not py_path.exists():
         pytest.fail(f"Wrapper not produced at {py_path}")
     return out_dir
@@ -268,29 +267,11 @@ def test_ffi_mode_flag_exists() -> None:
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.skip(
-    reason=(
-        "docket Bn.1: returning a struct with a String field by value across "
-        "the ctypes ABI boundary produces a dangling ptr in the String — the "
-        "String's heap buffer is freed (or never propagated) before the "
-        "Python caller reads it, so `_MnString.to_str()` reads garbage "
-        "(observed: byte 0x80 at offset 0, which is the `is_heap` bit of "
-        "the FOLLOWING field's _lenheap, evidencing a layout/offset or "
-        "lifetime bug). Root cause is in the Python emitter's struct-return "
-        "path or runtime String ownership on sret — descoped from v4.133.0 "
-        "hygiene release (no compiler code changes permitted)."
-    )
-)
-def test_struct_with_string_field(tmp_path: Path) -> None:
-    """v4.32.0 Boa M2: a struct with a ``String`` field must auto-unwrap
-    ``_MnString`` to ``str`` when accessed via the generated property.
+def test_struct_with_string_field() -> None:
+    """Keep this ownership-sensitive signature unavailable until it can round-trip."""
+    from mapanare.bind import BindError, generate_bindings
 
-    Without this, the Python caller receives a raw ``_MnString`` for the
-    ``name`` field instead of a ``str``, requiring manual ``.to_str()``
-    that no Python user would know to call.
-    """
-    source = tmp_path / "personlib.mn"
-    source.write_text("""\
+    source = """\
 struct Person {
     name: String,
     age: Int
@@ -299,24 +280,9 @@ struct Person {
 fn make_person(name: String, age: Int) -> Person {
     return new Person { name: name, age: age }
 }
-
-fn main() {
-    let p = make_person("Ada", 42)
-    print(p.name)
-}
-""")
-    out_dir = _run_bind(source, tmp_path)
-    # Check the generated wrapper has a property accessor, not a raw field.
-    wrapper_src = (out_dir / "personlib.py").read_text()
-    assert "@property" in wrapper_src, "String field should generate a property accessor"
-    assert '("_name", _MnString)' in wrapper_src, "ctypes field should be prefixed _name"
-
-    # Live round-trip: make_person returns a Person, access .name as str
-    wrapper = _load_wrapper(out_dir, "personlib")
-    p = wrapper.make_person("Ada", 42)
-    assert isinstance(p.name, str), f"Expected str, got {type(p.name).__name__}"
-    assert p.name == "Ada"
-    assert p.age == 42
+"""
+    with pytest.raises(BindError, match=r"unsupported String field 'Person\.name'"):
+        generate_bindings(source, "python", "personlib")
 
 
 def test_unknown_type_raises_bind_error() -> None:
@@ -339,3 +305,152 @@ def test_unknown_type_raises_bind_error() -> None:
     assert _py_annotation_for("Int", set()) == "int"
     assert _py_annotation_for("String", set()) == "str"
     assert _py_annotation_for("MyStruct", {"MyStruct"}) == "MyStruct"
+
+
+@pytest.mark.parametrize(
+    "source, diagnostic",
+    [
+        ("fn f(xs: List<Int>) -> Int:\n    return 0", "List<Int>"),
+        ("fn f() -> Option<Int>:\n    return none", "Option<Int>"),
+        ("fn f() -> Result<Int, String>:\n    return Ok(1)", "Result<Int, String>"),
+        ("fn f(cb: fn(Int) -> Int) -> Int:\n    return cb(1)", "fn(Int) -> Int"),
+        ("fn f(x: Thing) -> Int:\n    return 1", "Thing"),
+        ("fn f<T>(x: T) -> T:\n    return x", "generic"),
+        ("struct Data { values: List<Int> }", "Data.values"),
+        ("enum Response { Ok(Int), Empty }", "payload enum"),
+    ],
+)
+def test_binding_rejects_unsupported_ast(source: str, diagnostic: str) -> None:
+    with pytest.raises(bind.BindError) as error:
+        bind.generate_bindings(source + "\n", "python")
+    assert diagnostic in str(error.value)
+
+
+def test_bind_import_keeps_public_root_functions(tmp_path: Path) -> None:
+    (tmp_path / "arithmetic.mn").write_text(
+        "pub fn double(x: Int) -> Int:\n    return x * 2\n", encoding="utf-8"
+    )
+    source = tmp_path / "numbers_api.mn"
+    source.write_text(
+        "import arithmetic { double }\n"
+        "fn twice(x: Int) -> Int:\n    return double(x)\n"
+        "fn inc(x: Int) -> Int:\n    return x + 1\n",
+        encoding="utf-8",
+    )
+    wrapper = _load_wrapper(_run_bind(source, tmp_path), source.stem)
+    assert wrapper.twice(21) == 42
+    assert wrapper.inc(41) == 42
+    assert not hasattr(wrapper, "double")
+
+
+def test_string_returns_use_runtime_release(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source = tmp_path / "strings.mn"
+    source.write_text(
+        'fn fixed() -> String:\n    return "fixed"\n'
+        "fn echo(s: String) -> String:\n    return s\n"
+        "fn join(a: String, b: String) -> String:\n    return a + b\n",
+        encoding="utf-8",
+    )
+    wrapper = _load_wrapper(_run_bind(source, tmp_path), source.stem)
+    release = wrapper._lib.__mn_str_free
+    freed: list[int] = []
+
+    def count_release(ptr: int, length: int) -> None:
+        assert length & (1 << 63)
+        freed.append(ptr)
+        release(ptr, length)
+
+    monkeypatch.setattr(wrapper._lib, "__mn_str_free", count_release)
+    assert wrapper.fixed() == "fixed"
+    assert wrapper.echo("") == ""
+    assert wrapper.echo("mañana") == "mañana"
+    start = len(freed)
+    for _ in range(100):
+        assert wrapper.join("a", "b") == "ab"
+    assert len(freed) == start + 100
+
+
+def test_bind_preserves_existing_source_and_output_aliases(tmp_path: Path) -> None:
+    source = tmp_path / "app.mn"
+    source.write_text("fn one() -> Int:\n    return 1\n", encoding="utf-8")
+    original = source.read_bytes()
+    wrapper = tmp_path / "app.py"
+    wrapper.write_text("print('original')\n", encoding="utf-8")
+    args = argparse.Namespace(source=str(source), o=str(tmp_path), lang="python")
+    with pytest.raises(SystemExit, match="refusing to overwrite"):
+        cli.cmd_bind(args)
+    assert wrapper.read_text(encoding="utf-8") == "print('original')\n"
+    wrapper.unlink()
+    wrapper.hardlink_to(source)
+    with pytest.raises(SystemExit, match="refusing to overwrite"):
+        cli.cmd_bind(args)
+    assert source.read_bytes() == original
+    assert not (tmp_path / "libapp.so").exists()
+
+
+def test_bind_failed_rebuild_preserves_previous_pair(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source = tmp_path / "api.mn"
+    source.write_text("fn old() -> Int:\n    return 1\n", encoding="utf-8")
+    dest = tmp_path / "out"
+    args = argparse.Namespace(source=str(source), o=str(dest), lang="python")
+    cli.cmd_bind(args)
+    source.write_text("fn current() -> Int:\n    return 2\n", encoding="utf-8")
+    cli.cmd_bind(args)
+    original = {p.name: p.read_bytes() for p in dest.iterdir()}
+    assert set(original) == {"api.py", "libapi.so"}
+    assert b"def current" in original["api.py"]
+    source.write_text("fn proposed() -> Int:\n    return 3\n", encoding="utf-8")
+    monkeypatch.setattr(bind, "detect_toolchain", lambda: None)
+    with pytest.raises(SystemExit, match="clang is required"):
+        cli.cmd_bind(args)
+    source.write_text("fn ids(xs: List<Int>) -> List<Int>:\n    return xs\n", encoding="utf-8")
+    with pytest.raises(SystemExit, match="List<Int>"):
+        cli.cmd_bind(args)
+    assert {p.name: p.read_bytes() for p in dest.iterdir()} == original
+
+
+@pytest.mark.parametrize(
+    "failure, diagnostic",
+    [
+        ("compile", "failed to compile"),
+        ("link", "failed to link"),
+        ("missing", "did not produce"),
+        ("invalid", "failed to load"),
+        ("exports", "absent"),
+    ],
+)
+def test_bind_requires_a_loadable_library_with_exports(
+    failure: str, diagnostic: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source = tmp_path / "api.mn"
+    source.write_text("fn absent() -> Int:\n    return 42\n", encoding="utf-8")
+    output = tmp_path / "out"
+    args = argparse.Namespace(source=str(source), o=str(output), lang="python")
+    tc = Toolchain(name="clang", compiler="link", clang="compile", bin_dir=None, rt_archive=None)
+    monkeypatch.setattr(bind, "detect_toolchain", lambda: tc)
+    real_run = subprocess.run
+
+    def simulate(command: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        if command[0] == "compile":
+            return subprocess.CompletedProcess(command, int(failure == "compile"), "", "bad IR")
+        if command[0] == "link":
+            library = Path(command[command.index("-o") + 1])
+            if failure == "invalid":
+                library.write_bytes(b"invalid library")
+            if failure == "exports":
+                return real_run(
+                    ["clang", "-shared", "-x", "c", "-", "-o", str(library)],
+                    input="int different(void) { return 1; }",
+                    **kwargs,
+                )
+            return subprocess.CompletedProcess(command, int(failure == "link"), "", "bad link")
+        return real_run(command, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", simulate)
+    with pytest.raises(SystemExit, match=diagnostic):
+        cli.cmd_bind(args)
+    assert not list(output.iterdir())

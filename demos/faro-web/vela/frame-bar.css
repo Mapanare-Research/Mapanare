@@ -1,0 +1,7 @@
+.shell-top .topbar { --topbar-h:var(--vela-bar-height); background:var(--vela-bar-color) }
+.window-frame[aria-label] { border-radius:var(--vela-window-radius) }
+#vela-window-controls:empty { display:none }
+#vela-window-controls .window-bar { height:auto; padding:0; background:transparent; border:0; cursor:default }
+#vela-window-controls .window-icon,#vela-window-controls .window-title,
+#vela-window-controls .window-status,#vela-window-controls .window-busy-bar { display:none }
+#vela-window-controls .window-controls { margin:0; padding-inline-end:6px; border-inline-end:1px solid var(--border) }

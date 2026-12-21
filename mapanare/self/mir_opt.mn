@@ -158,6 +158,50 @@ fn const_prop_function(f: MIRFunction) -> MIRFunction:
 // Walk from entry block, mark reachable blocks, delete unreachable
 // ---------------------------------------------------------------------------
 
+// Extract the block labels from a pre-formatted LLVM switch body string.
+// Format per case line: "    i64 N, label %LABEL".
+fn switch_case_labels(cases_text: String) -> List<String>:
+    let mut labels: List<String> = []
+    let mut remaining: String = cases_text
+    let marker: String = "label %"
+    let marker_len: Int = len(marker)
+    for _ in 0..2000:
+        let idx: Int = remaining.find(marker)
+        if idx < 0: return labels
+        let label_start: Int = idx + marker_len
+        let rest: String = remaining.substr(label_start, len(remaining) - label_start)
+        let nl: Int = rest.find("\n")
+        let label_len: Int = if nl >= 0 { nl } else { len(rest) }
+        let label: String = rest.substr(0, label_len)
+        labels.push(label)
+        let advance: Int = label_start + label_len + 1
+        if advance >= len(remaining): return labels
+        remaining = remaining.substr(advance, len(remaining) - advance)
+    return labels
+
+// Prefix every block label in a pre-formatted LLVM switch body string.
+fn prefix_switch_case_labels(cases_text: String, prefix: String) -> String:
+    let mut result: String = ""
+    let mut remaining: String = cases_text
+    let marker: String = "label %"
+    let marker_len: Int = len(marker)
+    for _ in 0..2000:
+        let idx: Int = remaining.find(marker)
+        if idx < 0:
+            result = result + remaining
+            return result
+        result = result + remaining.substr(0, idx + marker_len)
+        let label_start: Int = idx + marker_len
+        let rest: String = remaining.substr(label_start, len(remaining) - label_start)
+        let nl: Int = rest.find("\n")
+        let label_len: Int = if nl >= 0 { nl } else { len(rest) }
+        let label: String = rest.substr(0, label_len)
+        result = result + prefix + label
+        let advance: Int = label_start + label_len
+        if advance >= len(remaining): return result
+        remaining = remaining.substr(advance, len(remaining) - advance)
+    return result
+
 fn collect_targets(inst: Instruction) -> List<String>:
     let ik: String = instr_kind(inst)
     let mut targets: List<String> = []
@@ -168,11 +212,11 @@ fn collect_targets(inst: Instruction) -> List<String>:
         targets.push(instr_branch_false(inst))
     if ik == "switch":
         // Switch: collect case targets + default
-        let cases: List<SwitchCase> = instr_switch_cases(inst)
+        let labels: List<String> = switch_case_labels(instr_switch_cases(inst))
         let mut ci: Int = 0
         for _ in 0..200:
-            if ci >= len(cases): break
-            targets.push(cases[ci].block_label)
+            if ci >= len(labels): break
+            targets.push(labels[ci])
             ci = ci + 1
         targets.push(instr_switch_default(inst))
     targets
@@ -469,6 +513,55 @@ fn is_recursive(f: MIRFunction) -> Bool:
         bi = bi + 1
     return false
 
+fn inline_scalar_type(ty: MIRType) -> Bool:
+    return ty.kind == TK_INT() || ty.kind == TK_FLOAT() || ty.kind == TK_BOOL() || ty.kind == TK_CHAR() || ty.kind == TK_VOID()
+
+fn inline_preserves_cleanup(callee: MIRFunction) -> Bool:
+    // Inlining has no nested cleanup scope. Resource slots in a loop can
+    // otherwise be overwritten before function-exit cleanup. Keep their
+    // original call boundary; scalar calls retain their callee's cleanup.
+    if !inline_scalar_type(callee.return_type): return false
+    for pi in 0..len(callee.params):
+        if !inline_scalar_type(callee.params[pi].ty): return false
+    for bi in 0..len(callee.blocks):
+        if !inline_instructions_preserve_cleanup(callee.blocks[bi].instructions, 0): return false
+    return true
+
+fn inline_instructions_preserve_cleanup(instructions: List<Instruction>, start: Int) -> Bool:
+    for ii in start..len(instructions):
+        if !inline_instruction_preserves_cleanup(instructions[ii]): return false
+    return true
+
+fn inline_instruction_preserves_cleanup(inst: Instruction) -> Bool:
+    let kind: String = instr_kind(inst)
+    if kind == "jump": return true
+    if kind == "return":
+        let returned: Option<Value> = instr_return_val(inst)
+        match returned:
+            Some(v) => return inline_scalar_type(v.ty)
+            _ => return true
+    // Native lowering uses explicit stack slots for scalar parameters and
+    // locals. These have no heap cleanup; their scalar loads/stores can move.
+    if kind == "alloca": return inline_scalar_type(instr_alloca_type(inst))
+    if kind == "store": return inline_scalar_type(instr_store_val(inst).ty)
+    if !inline_scalar_type(instr_dest(inst).ty): return false
+    if kind == "load": return true
+    if kind == "const": return inline_scalar_type(instr_const_type(inst))
+    if kind == "copy": return inline_scalar_type(instr_copy_src(inst).ty)
+    if kind == "cast":
+        return inline_scalar_type(instr_cast_src(inst).ty) && inline_scalar_type(instr_cast_type(inst))
+    if kind == "binop":
+        return inline_scalar_type(instr_binop_lhs(inst).ty) && inline_scalar_type(instr_binop_rhs(inst).ty)
+    if kind == "unaryop": return inline_scalar_type(instr_unaryop_operand(inst).ty)
+    if kind == "call":
+        let args: List<Value> = instr_call_args(inst)
+        for ai in 0..len(args):
+            if !inline_scalar_type(args[ai].ty): return false
+        return true
+    // Aggregates, ownership markers, indirect calls and new instructions
+    // remain excluded until proved safe.
+    return false
+
 fn should_inline(callee: MIRFunction, call_count: Int) -> Bool:
     // Only single-block callees (no branches, no phi, no switch)
     if len(callee.blocks) != 1: return false
@@ -490,7 +583,7 @@ fn should_inline(callee: MIRFunction, call_count: Int) -> Bool:
     if body_size == 0: return false
     if body_size > 20: return false
     if call_count * body_size > 200: return false
-    return true
+    return inline_preserves_cleanup(callee)
 
 // Count how many times each function is called within fn
 struct CallCount:
@@ -562,6 +655,8 @@ fn replace_use(v: Value, old_name: String, new_name: String) -> Value:
 // preventing SSA name collisions that cause llvm-as to reject the IR.
 fn replace_uses_in_instr(inst: Instruction, old_name: String, new_name: String) -> Instruction:
     let ik: String = instr_kind(inst)
+    if ik == "move":
+        return Instruction::Move(replace_use(instr_move_val(inst), old_name, new_name))
     // No value uses
     if ik == "const": return inst
     if ik == "alloca": return inst
@@ -700,6 +795,12 @@ fn replace_uses_in_instr(inst: Instruction, old_name: String, new_name: String) 
 fn clone_instr_for_inline(inst: Instruction, prefix: String, renames: List<ConstEntry>, merge_label: String) -> List<Instruction>:
     let ik: String = instr_kind(inst)
     let mut result: List<Instruction> = []
+
+    // Ownership transfers refer to the cloned SSA value too. Keeping the
+    // callee's original name can free the wrong owner or emit undefined IR.
+    if ik == "move":
+        result.push(Instruction::Move(rename_value(instr_move_val(inst), prefix, renames)))
+        return result
 
     // Return → Copy + Jump to merge
     if ik == "return":
@@ -1037,14 +1138,8 @@ fn clone_instr_for_inline(inst: Instruction, prefix: String, renames: List<Const
     // Switch — rename tag + case/default labels
     if ik == "switch":
         let new_tag: Value = rename_value(instr_switch_tag(inst), prefix, renames)
-        let cases: List<SwitchCase> = instr_switch_cases(inst)
-        let mut new_cases: List<SwitchCase> = []
-        let mut sci: Int = 0
-        for _ in 0..100:
-            if sci >= len(cases): break
-            new_cases.push(new SwitchCase { tag_value: cases[sci].tag_value, block_label: prefix + cases[sci].block_label })
-            sci = sci + 1
-        result.push(Instruction::Switch(new_tag, new_cases, prefix + instr_switch_default(inst)))
+        let new_cases_text: String = prefix_switch_case_labels(instr_switch_cases(inst), prefix)
+        result.push(Instruction::Switch(new_tag, new_cases_text, prefix + instr_switch_default(inst)))
         return result
 
     // v5.5.2 Sh.4 Phase 3 — AwaitSuspend/BlockOn rename in inlined body.
@@ -1119,7 +1214,9 @@ fn inline_small_functions(f: MIRFunction, lookup: List<FnLookupEntry>) -> MIRFun
             let inst: Instruction = bb.instructions[ii]
             if instr_kind(inst) == "call":
                 let callee_name: String = instr_call_fn(inst)
-                if is_in_list(callee_name, eligible):
+                // Splitting also relocates the caller's suffix, whose
+                // resource operations may depend on the loop-body label.
+                if is_in_list(callee_name, eligible) && inline_instructions_preserve_cleanup(bb.instructions, ii + 1):
                     // Found an eligible call site — inline it
                     let callee_opt2: Option<MIRFunction> = find_fn_by_name(lookup, callee_name)
                     match callee_opt2:
@@ -1175,7 +1272,7 @@ fn inline_small_functions(f: MIRFunction, lookup: List<FnLookupEntry>) -> MIRFun
                             // All downstream uses of the original name are renamed.
                             let mut post_insts: List<Instruction> = []
                             let call_dest: Value = instr_dest(inst)
-                            let do_rename: Bool = call_dest.name.starts_with("%")
+                            let do_rename: Bool = call_dest.name.starts_with("%") && callee.return_type.kind != TK_VOID()
                             let fresh_dest_name: String = "%" + prefix + "dst"
                             if do_rename:
                                 let fresh_dest: Value = new Value { name: fresh_dest_name, ty: call_dest.ty }
@@ -1504,6 +1601,164 @@ fn escape_analysis_function(f: MIRFunction) -> MIRFunction:
     return f
 
 // ---------------------------------------------------------------------------
+// Simple string-accumulation loops. The native lowerer uses Alloca/Load/Store
+// for mutable locals (the bootstrap optimizer's Copy pattern does not apply).
+// Only entry -> header -> body -> header / exit functions qualify initially.
+// This proves a unique preheader and exit without guessing from block order
+// in arbitrary CFGs. Nested loops, breaks and early returns are left alone.
+// ---------------------------------------------------------------------------
+
+// Conservative use query: unknown instruction forms count as uses. Expanding
+// the optimization requires teaching this query about their operands first.
+fn sb_reads_name(inst: Instruction, name: String) -> Bool:
+    let k: String = instr_kind(inst)
+    if k == "const" || k == "alloca" || k == "jump": return false
+    if k == "load": return instr_load_ptr(inst).name == name
+    if k == "store": return instr_store_ptr(inst).name == name || instr_store_val(inst).name == name
+    if k == "binop": return instr_binop_lhs(inst).name == name || instr_binop_rhs(inst).name == name
+    if k == "copy": return instr_copy_src(inst).name == name
+    if k == "cast": return instr_cast_src(inst).name == name
+    if k == "unaryop": return instr_unaryop_operand(inst).name == name
+    if k == "branch": return instr_branch_cond(inst).name == name
+    if k == "return":
+        let returned: Option<Value> = instr_return_val(inst)
+        match returned:
+            Some(v) => return v.name == name
+            _ => return false
+    if k == "call":
+        if instr_call_fn(inst) == name: return true
+        let args: List<Value> = instr_call_args(inst)
+        for ai in 0..len(args):
+            if args[ai].name == name: return true
+        return false
+    return true
+
+fn sb_add(inst: Instruction) -> Bool:
+    if instr_kind(inst) != "binop": return false
+    if instr_binop_lhs(inst).ty.kind != TK_STRING(): return false
+    if instr_binop_rhs(inst).ty.kind != TK_STRING(): return false
+    match instr_binop_op(inst):
+        Add => return true
+        _ => return false
+
+// Return newly allocated lists directly or as direct struct fields. Bootstrap
+// drop glue recognizes these transfers; it does not yet follow lists nested
+// inside enum payloads or inside another list's elements.
+fn sb_args_one(a: Value) -> List<Value>:
+    let args: List<Value> = [a]
+    return args
+
+fn sb_args_two(a: Value, b: Value) -> List<Value>:
+    let args: List<Value> = [a, b]
+    return args
+
+fn sb_rewrite_block(bb: BasicBlock, bi: Int, add_idx: Int, load_idx: Int, acc: Value) -> BasicBlock:
+    let sb: Value = new_value("%__mn_sbc.builder", new_mir_type("Ptr", TK_PTR()))
+    let seed: Value = new_value("%__mn_sbc.seed", mir_string())
+    let done: Value = new_value("%__mn_sbc.done", mir_string())
+    let cap: Value = new_value("64", mir_int())
+    let mut instrs: List<Instruction> = []
+    if bi == 3:
+        instrs.push(Instruction::Call(done, "__mn_sb_finish", sb_args_one(sb)))
+        instrs.push(Instruction::Store(acc, done))
+    for ii in 0..len(bb.instructions):
+        if bi == 0 && ii == len(bb.instructions) - 1:
+            instrs.push(Instruction::Call(sb, "__mn_sb_new", sb_args_one(cap)))
+            instrs.push(Instruction::Load(seed, acc))
+            instrs.push(Instruction::Call(void_value(), "__mn_sb_append", sb_args_two(sb, seed)))
+        if bi == 2 && ii == add_idx:
+            let chunk: Value = instr_binop_rhs(bb.instructions[ii])
+            instrs.push(Instruction::Call(void_value(), "__mn_sb_append", sb_args_two(sb, chunk)))
+        else if bi == 2 && (ii == load_idx || ii == add_idx + 1):
+            // The accumulator is materialized only at loop exit.
+            let skipped: Int = 0
+        else:
+            instrs.push(bb.instructions[ii])
+    return new BasicBlock { label: bb.label, instructions: instrs }
+
+fn sb_rewrite_loop(f: MIRFunction, add_idx: Int, load_idx: Int, acc: Value) -> MIRFunction:
+    let mut blocks: List<BasicBlock> = []
+    for bi in 0..4:
+        blocks.push(sb_rewrite_block(f.blocks[bi], bi, add_idx, load_idx, acc))
+    return new MIRFunction { name: f.name, params: f.params, return_type: f.return_type, blocks: blocks, decorators: f.decorators, is_public: f.is_public }
+
+fn sb_safe_loop(f: MIRFunction, ai: Int, load_idx: Int, acc: Value) -> Bool:
+    let add: Instruction = f.blocks[2].instructions[ai]
+    let loaded: String = instr_binop_lhs(add).name
+    let result: String = instr_dest(add).name
+    let mut local: Bool = false
+    let mut seeded: Bool = false
+    for bi in 0..4:
+        let bb: BasicBlock = f.blocks[bi]
+        for ii in 0..len(bb.instructions):
+            let inst: Instruction = bb.instructions[ii]
+            let k: String = instr_kind(inst)
+            // Avoid generated-name collisions and malformed CFGs.
+            if instr_dest(inst).name.starts_with("%__mn_sbc."): return false
+            if is_terminator(inst) && ii != len(bb.instructions) - 1: return false
+            if bi == 0 && k == "alloca" && instr_dest(inst).name == acc.name:
+                if instr_alloca_type(inst).kind != TK_STRING(): return false
+                local = true
+            // The slot cannot escape to a call that could observe its
+            // deliberately deferred write. Only direct loads/stores qualify.
+            if k == "load" && instr_load_ptr(inst).name == acc.name:
+                if bi == 1: return false
+                if bi == 2 && ii != load_idx: return false
+            else if k == "store" && instr_store_ptr(inst).name == acc.name:
+                if instr_store_val(inst).name == acc.name: return false
+                if bi == 0 && local: seeded = true
+                if bi == 1: return false
+                if bi == 2 && ii != ai + 1: return false
+            else if sb_reads_name(inst, acc.name):
+                return false
+            // Removing these definitions requires their sole uses to be
+            // the concat and write-back being replaced.
+            if bi == 2 && ii == ai:
+                if instr_binop_rhs(inst).name == loaded || instr_binop_rhs(inst).name == result: return false
+            else if sb_reads_name(inst, loaded):
+                return false
+            if bi == 2 && ii == ai + 1:
+                if instr_store_ptr(inst).name == result: return false
+            else if sb_reads_name(inst, result):
+                return false
+    return local && seeded
+
+fn string_builder_function(f: MIRFunction) -> MIRFunction:
+    if len(f.blocks) != 4: return f
+    let entry: BasicBlock = f.blocks[0]
+    let header: BasicBlock = f.blocks[1]
+    let body: BasicBlock = f.blocks[2]
+    let exit_bb: BasicBlock = f.blocks[3]
+    if len(entry.instructions) == 0 || len(header.instructions) == 0 || len(body.instructions) < 3 || len(exit_bb.instructions) == 0: return f
+    let et: Instruction = entry.instructions[len(entry.instructions) - 1]
+    let ht: Instruction = header.instructions[len(header.instructions) - 1]
+    let bt: Instruction = body.instructions[len(body.instructions) - 1]
+    if instr_kind(et) != "jump" || instr_kind(ht) != "branch" || instr_kind(bt) != "jump": return f
+    if instr_jump_target(et) != header.label || instr_jump_target(bt) != header.label: return f
+    if instr_branch_true(ht) != body.label || instr_branch_false(ht) != exit_bb.label: return f
+    if instr_kind(exit_bb.instructions[len(exit_bb.instructions) - 1]) != "return": return f
+
+    for ai in 0..len(body.instructions) - 1:
+        let add: Instruction = body.instructions[ai]
+        let write: Instruction = body.instructions[ai + 1]
+        if sb_add(add) && instr_kind(write) == "store":
+            if instr_store_val(write).name != instr_dest(add).name: return f
+            let acc: Value = instr_store_ptr(write)
+            let loaded: String = instr_binop_lhs(add).name
+            if instr_binop_rhs(add).name == loaded: return f
+            let mut load_idx: Int = -1
+            for li in 0..ai:
+                let candidate: Instruction = body.instructions[li]
+                if instr_kind(candidate) == "load":
+                    if instr_load_ptr(candidate).name == acc.name && instr_dest(candidate).name == loaded:
+                        load_idx = li
+            if load_idx < 0: return f
+
+            if sb_safe_loop(f, ai, load_idx, acc): return sb_rewrite_loop(f, ai, load_idx, acc)
+            return f
+    return f
+
+// ---------------------------------------------------------------------------
 // Public API: optimize a MIR module
 // ---------------------------------------------------------------------------
 
@@ -1558,18 +1813,11 @@ pub fn optimize_mir(module: MIRModule) -> MIRModule:
         //   passes creates patterns that duplicate defs. Needs proper preheader
         //   insertion + fixpoint to be safe. Li.1 remains OPEN for v5.2.
         let f7: MIRFunction = f6
-        // Pass 7: escape analysis (v4.97.0)
-        // v4.111.0: disabled — +0x3f3 crash on tests with user-defined functions.
-        // v4.152.0: crash GONE (Ge.1 fix). Stub remained (Ea.1).
-        // v5.1.2 Ea.1 CLOSED: escape_analysis_function now runs the full escape
-        //   analysis (check_escape for each allocation site). The self-hosted
-        //   Instruction enum lacks an alloc_kind field, so the result is computed
-        //   but not annotated on instructions. The Python mir_opt.py version
-        //   (escape_analysis_promotion) sets alloc_kind=STACK on the MIR
-        //   dataclasses; the self-hosted path is parity-equivalent in analysis
-        //   but defers codegen annotation to when the Instruction enum gains
-        //   the alloc_kind discriminant (v5.2+ scope). Safe: returns f unchanged.
-        let f8: MIRFunction = escape_analysis_function(f7)
-        new_fns.push(f8)
+        // Escape analysis currently returns its input unchanged: no allocation
+        // decision consumes the computed escape set. Avoid scanning every
+        // function once per allocation until codegen can use that information.
+        // Structs already emit as SSA aggregates / stack storage. Heap-backed
+        // containers still require alias- and lifetime-aware promotion.
+        new_fns.push(string_builder_function(f7))
         i = i + 1
     return module

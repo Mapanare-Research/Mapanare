@@ -32,6 +32,11 @@ struct LowerState:
     // internal accumulator. Cleared on entry to the synthesizer so
     // nested comprehensions don't accidentally inherit it.
     comp_type_hint: Option<TypeExpr>
+    // v5.6.13 — type-hint plumbing for empty map literals. lower_let sets
+    // this before lowering a MapLit RHS with a `Map<K, V>` annotation so
+    // lower_map emits the correct key/value types without a post-hoc
+    // instruction patch. Cleared on entry to lower_map.
+    map_type_hint: Option<TypeExpr>
     // v5.20.1 Te.5.F.C/D — counter for synthesized base/destructure tmp
     // names (`__mn_base_N`, `__mn_dst_N`). Separate from `tmp_counter`
     // so synthesized base tmps don't perturb the global `%tN` sequence,
@@ -48,6 +53,10 @@ struct LowerState:
     // ExitReason::TransportLost). Empty string = no hint. Cleared
     // after lowering the let value.
     expected_enum_name: String
+    // v5.6.13 — cached return type of the function currently being lowered.
+    // Avoids match-destructuring `current_fn` in get_current_fn_ret_type,
+    // which triggers a native-compiler lifetime-ordering bug.
+    current_fn_ret: MIRType
 
 fn new_lower_state(module_name: String) -> LowerState:
     let module: MIRModule = new_mir_module(module_name)
@@ -61,7 +70,7 @@ fn new_lower_state(module_name: String) -> LowerState:
     let generic_fns: List<FnDefData> = []
     let generic_structs: List<StructDefData> = []
     let generic_enums: List<EnumDefData> = []
-    return new LowerState { module: module, current_fn: none, current_block_idx: 0, tmp_counter: 0, block_counter: 0, vars: vars, scope_stack: scope_stack, impl_methods: impl_methods, struct_fields: struct_fields, enum_variants: enum_variants, lambda_vars: lambda_vars, fn_blocks: fn_blocks, generic_fns: generic_fns, generic_structs: generic_structs, generic_enums: generic_enums, loop_header_label: "", loop_exit_label: "", comp_type_hint: none, struct_update_counter: 0, chain_compare_counter: 0, expected_enum_name: "" }
+    return new LowerState { module: module, current_fn: none, current_block_idx: 0, tmp_counter: 0, block_counter: 0, vars: vars, scope_stack: scope_stack, impl_methods: impl_methods, struct_fields: struct_fields, enum_variants: enum_variants, lambda_vars: lambda_vars, fn_blocks: fn_blocks, generic_fns: generic_fns, generic_structs: generic_structs, generic_enums: generic_enums, loop_header_label: "", loop_exit_label: "", comp_type_hint: none, map_type_hint: none, struct_update_counter: 0, chain_compare_counter: 0, expected_enum_name: "", current_fn_ret: mir_void() }
 
 // Lower result: value + updated state
 struct LowerResult:
@@ -234,15 +243,6 @@ fn get_struct_field_names(st: LowerState, name: String) -> List<String>:
     let empty: List<String> = []
     return empty
 
-fn find_enum_variants(st: LowerState, name: String) -> Option<List<String>>:
-    let mut i: Int = 0
-    for _ in 0..2000:
-        if i >= len(st.enum_variants): return none
-        let ev: EnumVariantNames = st.enum_variants[i]
-        if ev.enum_name == name: return Some(ev.variant_names)
-        i = i + 1
-    return none
-
 fn is_variant_of_enum(st: LowerState, enum_name: String, variant: String) -> Bool:
     let mut i: Int = 0
     let nev0: Int = len(st.enum_variants)
@@ -385,6 +385,7 @@ fn resolve_type_name(name: String) -> MIRType:
     if name == "List": return mir_list()
     if name == "Map": return mir_map()
     if name == "Signal": return mir_signal()
+    if name == "Range": return mir_range()
     return mir_struct(name)
 
 // State-aware type resolution: distinguishes structs from enums
@@ -400,6 +401,7 @@ fn resolve_type_name_checked(st: LowerState, name: String) -> MIRType:
     if name == "List": return mir_list()
     if name == "Map": return mir_map()
     if name == "Signal": return mir_signal()
+    if name == "Range": return mir_range()
     // Check if this is a registered enum
     let mut i: Int = 0
     let nev_r: Int = len(st.enum_variants)

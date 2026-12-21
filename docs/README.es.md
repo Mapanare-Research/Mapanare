@@ -24,9 +24,8 @@ Compila a binarios nativos via LLVM y WebAssembly.
 [![Discord](https://img.shields.io/discord/1480688663674359810?style=for-the-badge&logo=discord&logoColor=white&label=Discord&color=5865F2)](https://discord.gg/5hpGBm3WXf)
 
 [![Licencia](https://img.shields.io/badge/licencia-MIT-green.svg?style=flat-square)](../LICENSE)
-[![Version](https://img.shields.io/badge/version-5.54.1-blue.svg?style=flat-square)](../CHANGELOG.md)
-[![Tests](https://img.shields.io/badge/tests-5800+_pasando-brightgreen.svg?style=flat-square)]()
-[![Goldens](https://img.shields.io/badge/goldens-103%2F103-brightgreen.svg?style=flat-square)]()
+[![Version](https://img.shields.io/badge/version-5.54.2-blue.svg?style=flat-square)](../CHANGELOG.md)
+[![Goldens](https://img.shields.io/badge/goldens-104_fixtures-blue.svg?style=flat-square)](../tests/golden)
 [![GitHub Stars](https://img.shields.io/github/stars/Mapanare-Research/Mapanare?style=flat-square&color=f5c542)](https://github.com/Mapanare-Research/Mapanare/stargazers)
 
 <br>
@@ -115,16 +114,16 @@ Referencia completa, tutoriales y recetario en [mapanare.dev/docs](https://mapan
 
 ### Compilador nativo — lo que envia `mnc-stage1`
 
-El compilador auto-hospedado corre el corpus completo de v5.47.0 (103/103 goldens nativos):
+El [conjunto de pruebas nativas](../tests/golden) cubre las siguientes funciones. El [registro de verificación](audits/2026-12-16/REMEDIATION.md) detalla las compilaciones probadas y los fallos pendientes.
 
 - **Tensores** — literales, indexacion multi-dim, broadcasting estilo NumPy, slicing, reducciones (sum / mean / max / min / argmax / argmin).
 - **Async / await / `block_on`** — corrutinas LLVM reales (`presplitcoroutine` + `@llvm.coro.id/begin/save/suspend/end`) con suspension dirigida por el scheduler.
 - **Parametros tipo cierre** — `fn apply(f: fn(Int) -> Int, x: Int)` lowereado a traves de SSA de llamada indirecta.
 - **Pattern matching con or-patterns y guards** — `Plus | Minus if cond => body` sobre variantes enum y constructores incorporados (`None` / `Some` / `Ok` / `Err`).
-- **Drop-glue para ownership** — lifetimes de string / list / boxed / tensor rastreados en rutas de retorno y bucles; valgrind / ASan / LSan / TSan todos limpios en el corpus.
+- **Drop-glue para ownership** — lifetimes de string / list / boxed / tensor rastreados en rutas de retorno y bucles.
 - **Sintaxis terse (arco v5.13–v5.21)** — bloques con dos puntos (Te.1), comprensiones de listas/mapas y lambdas terse (Te.2), interpolacion de strings auto-hospedada (Te.4), ergonomia de structs (Te.5: shorthand de campos, `..base`, destructuring, if-let / while-let / let-else), comparaciones encadenadas (Te.6: `0 < x < 10`).
 
-Punto fijo auto-hospedado de 3 etapas: STRICT (stage2.ll == stage3.ll byte-identical en 241,842 lineas; restaurado v5.9.0; mantenido a traves de la reescritura mecanica de llaves a dos puntos en v5.17.0, la ergonomia de structs en v5.20.0, las comparaciones encadenadas en v5.21.0, la recuperacion CI en v5.23.0, el espejo bootstrap de deprecacion de llaves en v5.23.2, las puertas Hy.\* de higiene en v5.24.0, la infraestructura Pv.\* de prevencion en v5.25.0, las correcciones de codegen Mb.7 + Win64 ABI Mb.9 en v5.26.0, los cierres Eu.\* de payload de enum en v5.26.1, y el cierre del arco Mc.\* en v5.27.0 — racha mas larga en la historia del proyecto: 23 lanzamientos consecutivos). Compilador auto-hospedado encogio **-2,285 lineas (-8.18%)** neto de v5.13.0 → v5.21.1 via la reescritura Sh.\* sin romper el punto fijo.
+Para verificar el punto fijo, las etapas 2 y 3 deben generar LLVM idéntico byte por byte a partir del mismo código fuente.
 
 Arco de recuperacion + prevencion v5.23–v5.27: 8 lanzamientos cerrando los 4 HIGH + 8 MEDIUM del docket panel v5.22.0 + cerrando los arcos Mb.\* / Mc.\* / Eu.\* + 4 goldens previamente LINK_FAIL (47/48/49/51) ahora PASS via Eu.1..Eu.4 (v5.26.1).
 

@@ -105,7 +105,10 @@ static inline void mapanare_sleep_ms(int ms) {
 typedef DWORD (WINAPI *thread_fn_t)(LPVOID);
 
 static inline int mapanare_thread_create(mapanare_thread_t *t, DWORD (WINAPI *fn)(LPVOID), void *arg) {
-    *t = CreateThread(NULL, 0, fn, arg, 0, NULL);
+    /* v5.6.13 — self-hosted compiler functions can allocate multi-megabyte
+     * stack frames (e.g., emit_mir_call needs ~2.6 MB at -O0). Give worker
+     * threads an 8 MiB stack so they do not overflow the pthread default. */
+    *t = CreateThread(NULL, 32 * 1024 * 1024, fn, arg, 0, NULL);
     return (*t == NULL) ? -1 : 0;
 }
 static inline void mapanare_thread_join(mapanare_thread_t t) {
@@ -195,7 +198,15 @@ static inline void mapanare_sleep_ms(int ms) {
 }
 
 static inline int mapanare_thread_create(mapanare_thread_t *t, void *(*fn)(void*), void *arg) {
-    return pthread_create(t, NULL, fn, arg);
+    /* v5.6.13 — self-hosted compiler functions can allocate multi-megabyte
+     * stack frames (e.g., emit_mir_call needs ~2.6 MB at -O0). Give worker
+     * threads an 8 MiB stack so they do not overflow the pthread default. */
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    pthread_attr_setstacksize(&attr, 32 * 1024 * 1024);
+    int rc = pthread_create(t, &attr, fn, arg);
+    pthread_attr_destroy(&attr);
+    return rc;
 }
 static inline void mapanare_thread_join(mapanare_thread_t t) {
     pthread_join(t, NULL);

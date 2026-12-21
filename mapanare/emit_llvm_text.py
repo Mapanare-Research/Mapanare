@@ -6,10 +6,18 @@ Generates alloca/load/store IR. clang mem2reg optimizes to SSA.
 from __future__ import annotations
 
 import os
+import re
 import struct as pystruct
 from typing import Any
 
 from mapanare.abi import classify_return  # v4.149.0 E5
+from mapanare.borrow import function_borrows_arguments
+from mapanare.container_policy import list_copies_inputs, list_owned_constructor, map_copies_inputs
+from mapanare.list_ownership import owned_list_factories
+from mapanare.map_liveness import _alias_closure, _uses, recyclable_map_results
+from mapanare.map_ownership import owned_map_factories
+from mapanare.map_shared import shared_map_aliases
+from mapanare.map_views import retained_map_views
 from mapanare.mir import (
     AgentSend,
     AgentSpawn,
@@ -35,6 +43,7 @@ from mapanare.mir import (
     FieldSet,
     IndexGet,
     IndexSet,
+    Instruction,
     InterpConcat,
     Jump,
     ListInit,
@@ -68,6 +77,7 @@ from mapanare.mir import (
     WrapOk,
     WrapSome,
 )
+from mapanare.range_ownership import private_range_results
 from mapanare.types import TypeInfo, TypeKind
 
 # ── LLVM type string constants ──────────────────────────────────────
@@ -139,6 +149,114 @@ def _talign(ty: str) -> int:
         inner = t[1:].rstrip("]")
         return _talign(inner.split("x", 1)[1].strip())
     return 8
+
+
+def _list_copy_in(ty: MIRType) -> bool:
+    """Whether lists of this MIR type copy pushed elements (owned policy)."""
+    args = getattr(getattr(ty, "type_info", None), "args", None) or []
+    return len(args) > 0 and list_copies_inputs(args[0].kind)
+
+
+def _option_readers(functions: list[MIRFunction]) -> set[str]:
+    """Find synchronous observers that cannot retain an aggregate argument."""
+    reads = (
+        BinOp,
+        Branch,
+        Const,
+        Copy,
+        EnumPayload,
+        EnumTag,
+        FieldGet,
+        IndexGet,
+        Jump,
+        Phi,
+        Return,
+        Switch,
+        UnaryOp,
+        WrapNone,
+        WrapSome,
+    )
+    # A helper may return a projection to its caller. Only expose readers
+    # whose final result cannot carry that projection outside the call.
+    pure_reads = {"print", "len", "str"} - {fn.name for fn in functions}
+    calls: dict[str, set[str]] = {}
+    for fn in functions:
+        if not fn.blocks or fn.is_async:
+            continue
+        targets: set[str] = set()
+        for inst in (i for block in fn.blocks for i in block.instructions):
+            if isinstance(inst, Call):
+                targets.add(inst.fn_name.lstrip("%"))
+            elif not isinstance(inst, reads):
+                break
+        else:
+            calls[fn.name] = targets
+    while ready := {name for name, targets in calls.items() if targets <= pure_reads}:
+        pure_reads.update(ready)
+        for name in ready:
+            del calls[name]
+    scalar = {TypeKind.VOID, TypeKind.INT, TypeKind.FLOAT, TypeKind.BOOL, TypeKind.CHAR}
+    return {fn.name for fn in functions if fn.name in pure_reads and fn.return_type.kind in scalar}
+
+
+def _local_option_payloads(fn: MIRFunction, readers: set[str]) -> tuple[set[str], set[str]]:
+    """Keep a local owner for Some payloads embedded in read-only aggregates."""
+    wrapped = {
+        inst.dest.name
+        for bb in fn.blocks
+        for inst in bb.instructions
+        if isinstance(inst, WrapNone)
+        or (isinstance(inst, WrapSome) and inst.val.ty.kind in (TypeKind.STRUCT, TypeKind.STRING))
+    }
+    if not wrapped or fn.is_async:
+        return set(), set()
+    aliases: dict[str, set[str]] = {}
+    consumers: dict[str, list[Instruction]] = {}
+    defined = {param.name for param in fn.params}
+    reassigned: set[str] = set()
+    for block in fn.blocks:
+        for inst in block.instructions:
+            dest = getattr(inst, "dest", None)
+            if isinstance(dest, Value):
+                if dest.name in defined:
+                    reassigned.add(dest.name)
+                defined.add(dest.name)
+            if isinstance(inst, Copy):
+                aliases.setdefault(inst.src.name, set()).add(inst.dest.name)
+            elif not isinstance(inst, Move):
+                for name in _uses(inst):
+                    consumers.setdefault(name, []).append(inst)
+
+    def reads_only(use: Instruction) -> bool:
+        if isinstance(use, Call):
+            return use.fn_name.lstrip("%") in readers
+        if isinstance(use, EnumTag):
+            return True
+        if isinstance(use, (FieldGet, EnumPayload)) and use.dest.ty.kind == TypeKind.OPTION:
+            # Matching a borrowed projection gives the pattern's bindings
+            # their own copies. Escaping the projection itself is different.
+            views = _alias_closure({use.dest.name}, aliases)
+            return not views & reassigned and all(
+                isinstance(inst, (EnumTag, EnumPayload))
+                for view in views
+                for inst in consumers.get(view, ())
+            )
+        return False
+
+    owned: set[str] = set()
+    observed: set[str] = set()
+    for name in wrapped:
+        bindings = _alias_closure({name}, aliases)
+        uses = [inst for key in bindings for inst in consumers.get(key, ())]
+        if len(uses) != 1 or not isinstance(uses[0], (StructInit, EnumInit)):
+            continue
+        holders = _alias_closure({uses[0].dest.name}, aliases)
+        if not (bindings | holders) & reassigned and all(
+            reads_only(use) for key in holders for use in consumers.get(key, ())
+        ):
+            owned.add(name)
+            observed.update(holders)
+    return owned, observed
 
 
 def _tsz(ty: str) -> int:
@@ -521,6 +639,8 @@ _RUNTIME_FN_SIGS: dict[str, tuple[str, list[str]]] = {
     "__mn_file_mtime": (I64, [STR]),
     "__mn_file_rename": (I64, [STR, STR]),
     "__mn_file_copy": (I64, [STR, STR]),
+    "__mn_build_cache_lookup": (I64, [STR, STR]),
+    "__mn_build_cache_store": (I64, [STR, STR]),
     "__mn_dir_create": (I64, [STR, I64]),
     "__mn_dir_remove": (I64, [STR]),
     "__mn_dir_remove_recursive": (I64, [STR]),
@@ -570,7 +690,7 @@ class LLVMTextEmitter:
         self._name = module_name
         self._triple = target_triple or "x86_64-pc-linux-gnu"
         self._layout = data_layout or (
-            "e-m:e-p270:32:32-p271:32:32-p272:64:64-" "i64:64-i128:128-f80:128-n8:16:32:64-S128"
+            "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128"
         )
         # type registries
         self._structs: dict[str, list[tuple[str, str]]] = {}
@@ -614,9 +734,11 @@ class LLVMTextEmitter:
         # drop glue tracking (reset per function)
         self._local_strings: list[str] = []
         self._str_slots: dict[str, str] = {}  # dest var name → str tracking slot
+        self._str_slots_all: dict[str, list[str]] = {}  # name → every slot ever wired
         self._last_tracked_str_slot: str | None = None
         self._local_closures: list[str] = []
         self._local_boxed: list[str] = []  # boxed enum payload ptrs
+        self._boxed_resource_fields: dict[str, tuple[str, list[tuple[tuple[int, ...], int]]]] = {}
         self._boxed_slots: dict[str, str] = {}  # dest var name → boxed tracking slot
         self._last_tracked_boxed_slot: str | None = None
         self._list_vars: list[str] = []  # dest names for list cleanup
@@ -947,6 +1069,16 @@ class LLVMTextEmitter:
             elif isinstance(cval, float):
                 self._globals.append(f"@{cname} = private constant double {cval}")
         # 3) forward-declare MIR functions (strip % from names)
+        self._owned_string_returns = {
+            f.name.lstrip("%")
+            for f in mir.functions
+            if f.blocks and not f.is_async and f.return_type.kind == TypeKind.STRING
+        }
+        self._owned_struct_returns = {
+            f.name.lstrip("%")
+            for f in mir.functions
+            if f.blocks and not f.is_async and f.return_type.kind == TypeKind.STRUCT
+        }
         for f in mir.functions:
             if f.name.startswith("%"):
                 f.name = f.name[1:]
@@ -970,6 +1102,12 @@ class LLVMTextEmitter:
         self._async_fn_names: set[str] = {f.name for f in mir.functions if f.is_async and f.blocks}
         # 4c) v4.146.0 E2: precompute pure function set (fixed-point)
         self._pure_fns = self._compute_pure_fns(mir.functions)
+        # Compute before any body so forward calls follow the same ownership
+        # rule. Purity alone is insufficient: returned/captured inputs escape.
+        self._borrowing_fns = {f.name for f in mir.functions if function_borrows_arguments(f)}
+        self._option_readers = _option_readers(mir.functions)
+        self._owned_map_factories = owned_map_factories(mir.functions)
+        self._owned_list_factories = owned_list_factories(mir.functions)
         # 5) emit bodies
         fns: list[str] = []
         for f in mir.functions:
@@ -1535,6 +1673,17 @@ class LLVMTextEmitter:
                 return self._alloc[k]
         return None
 
+    def _ensure_value_alloca(self, v: Value, ty: str) -> tuple[str, str]:
+        """Return the dest's alloca, creating it in the entry block if needed."""
+        pi = self._get_ptr(v)
+        if pi is not None:
+            return pi
+        a = self._f(f"{self._san(v.name)}.a")
+        self._alloc[v.name] = (a, ty)
+        self._ent.append(f"  {a} = alloca {ty}, align 8")
+        self._ent.append(f"  store {ty} {_zero(ty)}, ptr {a}")
+        return a, ty
+
     def _put(self, dest: Value, val: str, ty: str) -> None:
         """Store val to dest's alloca."""
         if ty == VOID:
@@ -1572,6 +1721,9 @@ class LLVMTextEmitter:
         # Associate variable with its tracking slot for move semantics
         if ty == STR and self._last_tracked_str_slot:
             self._str_slots[dest.name] = self._last_tracked_str_slot
+            self._str_slots_all.setdefault(dest.name, [])
+            if self._last_tracked_str_slot not in self._str_slots_all[dest.name]:
+                self._str_slots_all[dest.name].append(self._last_tracked_str_slot)
             self._last_tracked_str_slot = None
 
     def _move_resource(self, name: str) -> None:
@@ -1580,13 +1732,32 @@ class LLVMTextEmitter:
         When a variable is passed to a function call or used as an enum
         payload, its value is "moved" into the callee's data structure.
         Zeroing the tracking slot prevents drop glue from freeing the
-        now-owned value.
+        now-owned value. The wiring is kept (not popped): the same variable
+        can be moved on several mutually exclusive branches, and every Move
+        site must emit its own zeroing — only the first-emitted site would
+        zero if the entry were popped.
         """
         if name in self._str_slots:
-            slot = self._str_slots.pop(name)
+            slot = self._str_slots[name]
             self._L(f"store {{ptr, i64}} zeroinitializer, ptr {slot}")
+        # Zero every slot ever wired to this name: reassignment rewires the
+        # name to a newer slot, but on paths where that reassignment did not
+        # execute the moved value still lives in an older slot. Zeroing an
+        # already-zero slot is harmless.
+        for slot in self._str_slots_all.get(name, []):
+            if slot != self._str_slots.get(name):
+                self._L(f"store {{ptr, i64}} zeroinitializer, ptr {slot}")
         if name in self._boxed_slots:
-            slot = self._boxed_slots.pop(name)
+            slot = self._boxed_slots[name]
+            self._L(f"store ptr null, ptr {slot}")
+        # A by-value struct call transfers its nested owners to the callee.
+        # Leaving the caller's slots live releases the same List/Map/String
+        # when the caller later overwrites the binding or exits.
+        for _, slot in self._struct_list_owners.get(name, ()):
+            self._L(f"store {LIST} zeroinitializer, ptr {slot}")
+        for _, slot in self._struct_string_owners.get(name, ()):
+            self._L(f"store {STR} zeroinitializer, ptr {slot}")
+        for _, slot in self._struct_map_owners.get(name, ()):
             self._L(f"store ptr null, ptr {slot}")
         # v5.4.4 — record the move in _moved_locals so drop glue skips
         # any tracked slot whose source aliases this name, even when
@@ -1798,6 +1969,27 @@ class LLVMTextEmitter:
         self._local_strings_source.append(val.lstrip("%"))
         self._last_tracked_str_slot = slot
 
+    def _track_copied_string(self, name: str, val: str) -> None:
+        """Store an owned String copy into its pre-created slot.
+
+        Unlike _track_string, the slot is registered at function setup, so
+        drop glue frees the latest copy at every exit even when the copy site
+        sits in a block emitted after that exit. The slot is wired through
+        _last_tracked_str_slot so moves and copy-remaps keep working. When the
+        dest no longer owns the slot (remapped to an alias), fall back to a
+        fresh tracked slot instead of freeing storage the alias still uses.
+        """
+        slot = getattr(self, "_copied_string_views", {}).get(name)
+        if slot is not None and slot not in self._str_slots.values():
+            self._ensure("__mn_str_free", VOID, [STR])
+            prev = self._f("prev_str")
+            self._L(f"{prev} = load {{ptr, i64}}, ptr {slot}")
+            self._L(f"call void @__mn_str_free({{ptr, i64}} {prev})")
+            self._L(f"store {{ptr, i64}} {val}, ptr {slot}")
+            self._last_tracked_str_slot = slot
+            return
+        self._track_string(val)
+
     def _track_closure(self, val: str) -> None:
         """Track a heap-allocated closure env for drop glue cleanup."""
         slot = self._f("clos_track")
@@ -1851,6 +2043,191 @@ class LLVMTextEmitter:
             if dest_name not in self._stream_vars:
                 self._stream_vars.append(dest_name)
 
+    def _owned_struct_list_fields(self, name: str) -> list[int]:
+        fields = self._structs.get(name, ())
+        mir_fields = self._struct_mir_types.get(name, {})
+        result: list[int] = []
+        for index, (_, llvm_type) in enumerate(fields):
+            mir_type = mir_fields.get(index)
+            if (
+                llvm_type == LIST
+                and mir_type is not None
+                and mir_type.type_info.args
+                and list_copies_inputs(mir_type.type_info.args[0].kind)
+            ):
+                result.append(index)
+        return result
+
+    def _owned_struct_string_fields(self, name: str) -> list[int]:
+        return [
+            index
+            for index, (_, llvm_type) in enumerate(self._structs.get(name, ()))
+            if llvm_type == STR
+        ]
+
+    def _owned_struct_map_fields(self, name: str) -> list[int]:
+        mir_fields = self._struct_mir_types.get(name, {})
+        return [
+            index
+            for index, (_, llvm_type) in enumerate(self._structs.get(name, ()))
+            if llvm_type == PTR and index in mir_fields and mir_fields[index].kind == TypeKind.MAP
+        ]
+
+    def _owned_struct_paths(
+        self,
+        name: str,
+        kind: TypeKind,
+        seen: frozenset[str] = frozenset(),
+        actual_type: str | None = None,
+    ) -> list[tuple[int, ...]]:
+        if name in seen:
+            return []
+        direct = {
+            TypeKind.STRING: self._owned_struct_string_fields,
+            TypeKind.LIST: self._owned_struct_list_fields,
+            TypeKind.MAP: self._owned_struct_map_fields,
+        }[kind](name)
+        paths: list[tuple[int, ...]] = [(index,) for index in direct]
+        llvm_fields = self._structs.get(name, ())
+        for index, field_type in self._struct_mir_types.get(name, {}).items():
+            if field_type.kind == TypeKind.STRUCT and field_type.type_info.name:
+                # Multi-module specialization can leave a nominal MIR field
+                # type behind a structurally different emitted field. Walking
+                # that stale child path would extract an i64 as a List handle.
+                if (
+                    index >= len(llvm_fields)
+                    or llvm_fields[index][1] in (LIST, STR, PTR)
+                    or llvm_fields[index][1] != self._rty(field_type)
+                ):
+                    continue
+                child = self._res_struct(field_type.type_info.name)
+                paths.extend(
+                    (index, *path) for path in self._owned_struct_paths(child, kind, seen | {name})
+                )
+        if actual_type is not None:
+            expected = {TypeKind.STRING: STR, TypeKind.LIST: LIST, TypeKind.MAP: PTR}[kind]
+            paths = [path for path in paths if self._llvm_path_type(actual_type, path) == expected]
+        return paths
+
+    def _llvm_path_type(self, llvm_type: str, path: tuple[int, ...]) -> str | None:
+        """Read a struct field's emitted type before using a nominal path."""
+        current = llvm_type
+        for index in path:
+            if current.startswith("%struct."):
+                current = self._struct_ty.get(current.removeprefix("%struct."), "")
+            if not (current.startswith("{") and current.endswith("}")):
+                return None
+            fields: list[str] = []
+            depth = 0
+            start = 1
+            for pos, char in enumerate(current[1:-1], 1):
+                if char in "{[<()":
+                    depth += 1
+                elif char in "}]>)":
+                    depth -= 1
+                elif char == "," and depth == 0:
+                    fields.append(current[start:pos].strip())
+                    start = pos + 1
+            fields.append(current[start:-1].strip())
+            if index >= len(fields):
+                return None
+            current = fields[index]
+        return current
+
+    @staticmethod
+    def _struct_path(path: tuple[int, ...]) -> str:
+        return ", ".join(map(str, path))
+
+    def _track_struct_maps(self, dest: Value, value: str, *, borrow: bool) -> None:
+        slots = self._struct_map_owners.get(dest.name, ())
+        if not slots:
+            return
+        struct_type = self._rty(dest.ty)
+        for path, slot in slots:
+            if self._llvm_path_type(struct_type, path) != PTR:
+                continue
+            field = self._f("struct.map")
+            self._L(f"{field} = extractvalue {struct_type} {value}, {self._struct_path(path)}")
+            if borrow:
+                self._rt("__mn_map_retain", PTR, [PTR], [(field, PTR)])
+            previous = self._f("struct.map.previous")
+            self._L(f"{previous} = load ptr, ptr {slot}")
+            self._rt("__mn_map_free_deep", VOID, [PTR], [(previous, PTR)])
+            self._L(f"store ptr {field}, ptr {slot}")
+
+    def _track_struct_strings(
+        self, dest: Value, value: str, *, borrow: bool, nested_borrow: bool = False
+    ) -> str:
+        slots = self._struct_string_owners.get(dest.name, ())
+        if not slots:
+            return value
+        struct_type = self._rty(dest.ty)
+        for path, slot in slots:
+            if self._llvm_path_type(struct_type, path) != STR:
+                continue
+            field = self._f("struct.string")
+            self._L(f"{field} = extractvalue {struct_type} {value}, {self._struct_path(path)}")
+            if borrow or (nested_borrow and len(path) > 1):
+                field = self._rt("__mn_str_copy", STR, [STR], [(field, STR)])
+                updated = self._f("struct.string.copy")
+                self._L(
+                    f"{updated} = insertvalue {struct_type} {value}, {STR} "
+                    f"{field}, {self._struct_path(path)}"
+                )
+                value = updated
+            previous = self._f("struct.string.previous")
+            self._L(f"{previous} = load {STR}, ptr {slot}")
+            self._rt("__mn_str_free", VOID, [STR], [(previous, STR)])
+            self._L(f"store {STR} {field}, ptr {slot}")
+        return value
+
+    def _track_struct_lists(
+        self, dest: Value, value: str, *, borrow: bool, nested_borrow: bool = False
+    ) -> None:
+        slots = self._struct_list_owners.get(dest.name, ())
+        if not slots:
+            return
+        struct_type = self._rty(dest.ty)
+        for path, slot in slots:
+            if self._llvm_path_type(struct_type, path) != LIST:
+                continue
+            field = self._f("struct.list")
+            self._L(f"{field} = extractvalue {struct_type} {value}, {self._struct_path(path)}")
+            if borrow or (nested_borrow and len(path) > 1):
+                held = self._alloca(LIST, "struct.retain")
+                self._L(f"store {LIST} {field}, ptr {held}")
+                self._ensure("__mn_list_retain", VOID, [PTR])
+                self._L(f"call void @__mn_list_retain(ptr {held})")
+            self._ensure("__mn_list_free", VOID, [PTR])
+            self._L(f"call void @__mn_list_free(ptr {slot})")
+            self._L(f"store {LIST} {field}, ptr {slot}")
+
+    def _copy_struct_resource_fields(self, ty: MIRType, value: str, llvm_type: str) -> str:
+        """Give a boxed enum payload independent owners for struct leaves."""
+        name = self._res_struct(ty.type_info.name)
+        for path in self._owned_struct_paths(name, TypeKind.STRING, actual_type=llvm_type):
+            field = self._f("enum.struct.string")
+            self._L(f"{field} = extractvalue {llvm_type} {value}, {self._struct_path(path)}")
+            copied = self._rt("__mn_str_copy", STR, [STR], [(field, STR)])
+            updated = self._f("enum.struct.string.copy")
+            self._L(
+                f"{updated} = insertvalue {llvm_type} {value}, {STR} {copied}, "
+                f"{self._struct_path(path)}"
+            )
+            value = updated
+        for path in self._owned_struct_paths(name, TypeKind.LIST, actual_type=llvm_type):
+            field = self._f("enum.struct.list")
+            self._L(f"{field} = extractvalue {llvm_type} {value}, {self._struct_path(path)}")
+            held = self._alloca(LIST, "enum.struct.keep")
+            self._L(f"store {LIST} {field}, ptr {held}")
+            self._ensure("__mn_list_retain", VOID, [PTR])
+            self._L(f"call void @__mn_list_retain(ptr {held})")
+        for path in self._owned_struct_paths(name, TypeKind.MAP, actual_type=llvm_type):
+            field = self._f("enum.struct.map")
+            self._L(f"{field} = extractvalue {llvm_type} {value}, {self._struct_path(path)}")
+            self._rt("__mn_map_retain", PTR, [PTR], [(field, PTR)])
+        return value
+
     def _emit_drop_glue(self, ret_val: str | None, ret_ty: str) -> None:
         """Dispatch per-resource cleanup before a return instruction.
 
@@ -1859,6 +2236,10 @@ class LLVMTextEmitter:
         preserving for main.ll — the order of ``self._ensure`` and
         ``self._L`` calls is unchanged.
         """
+        # Private map cursors cannot escape. An early return must release
+        # them even when the function owns no other tracked resource.
+        self._emit_drop_glue_map_iterators()
+        self._emit_drop_glue_ranges()
         has_any = (
             (self._local_strings)
             or (self._local_closures)
@@ -1868,6 +2249,9 @@ class LLVMTextEmitter:
             or self._signal_vars
             or self._stream_vars
             or self._tensor_vars
+            or self._struct_list_owners
+            or self._struct_string_owners
+            or self._struct_map_owners
         )
         if not has_any:
             return
@@ -1890,9 +2274,24 @@ class LLVMTextEmitter:
         if self._list_vars:
             self._ensure("__mn_list_free", VOID, ["ptr"])
         self._emit_drop_glue_lists(ret_list_ptrs, ret_ptr_fields)
+        for slots in self._struct_list_owners.values():
+            for _, slot in slots:
+                self._ensure("__mn_list_free", VOID, [PTR])
+                self._L(f"call void @__mn_list_free(ptr {slot})")
+        for slots in self._struct_string_owners.values():
+            for _, slot in slots:
+                previous = self._f("struct.string.drop")
+                self._L(f"{previous} = load {STR}, ptr {slot}")
+                self._rt("__mn_str_free", VOID, [STR], [(previous, STR)])
+        for slots in self._struct_map_owners.values():
+            for _, slot in slots:
+                previous = self._f("struct.map.drop")
+                self._L(f"{previous} = load ptr, ptr {slot}")
+                self._rt("__mn_map_free_deep", VOID, [PTR], [(previous, PTR)])
         if self._map_vars:
             self._ensure("__mn_map_free_deep", VOID, [PTR])
-        self._emit_drop_glue_maps()
+        assert self._fn is not None
+        self._emit_drop_glue_maps(ret_val if self._fn.return_type.kind == TypeKind.MAP else None)
         if self._signal_vars:
             self._ensure("__mn_signal_free", VOID, [PTR])
         self._emit_drop_glue_signals()
@@ -1902,6 +2301,21 @@ class LLVMTextEmitter:
         if self._tensor_vars:
             self._ensure("__mn_tensor_free", VOID, [PTR])
         self._emit_drop_glue_tensors(ret_val, ret_ty)
+
+    def _emit_drop_glue_ranges(self) -> None:
+        for slot in getattr(self, "_range_owners", {}).values():
+            iterator = self._f("drop.range")
+            self._L(f"{iterator} = load ptr, ptr {slot}")
+            self._rt("__mn_range_free", VOID, [PTR], [(iterator, PTR)])
+            self._L(f"store ptr null, ptr {slot}")
+
+    def _emit_drop_glue_map_iterators(self) -> None:
+        for name, (slot, _) in self._alloc.items():
+            if name.startswith("_map_iter_") and not name.endswith((".kout", ".vout")):
+                iterator = self._f("drop.mi")
+                self._L(f"{iterator} = load ptr, ptr {slot}")
+                self._rt("__mn_map_iter_free", VOID, [PTR], [(iterator, PTR)])
+                self._L(f"store ptr null, ptr {slot}")
 
     def _emit_drop_glue_collect_ret_ptrs(
         self, ret_val: str | None, ret_ty: str
@@ -2111,6 +2525,27 @@ class LLVMTextEmitter:
                     self._L(f"br i1 {same}, label %{skip_lbl}, label %{next_check}")
                     self._blk[next_check] = []
                     self._cb = next_check
+            payload = self._boxed_resource_fields.get(slot)
+            if payload is not None:
+                payload_type, resources = payload
+                for path, kind in resources:
+                    addr = self._f("drop.box.field")
+                    indices = ", ".join(f"i32 {part}" for part in path)
+                    self._L(
+                        f"{addr} = getelementptr inbounds {payload_type}, ptr {bp}, "
+                        f"i32 0, {indices}"
+                    )
+                    if kind == 1:
+                        value = self._f("drop.box.string")
+                        self._L(f"{value} = load {STR}, ptr {addr}")
+                        self._rt("__mn_str_free", VOID, [STR], [(value, STR)])
+                    elif kind == 2:
+                        self._ensure("__mn_list_free", VOID, [PTR])
+                        self._L(f"call void @__mn_list_free(ptr {addr})")
+                    else:
+                        value = self._f("drop.box.map")
+                        self._L(f"{value} = load ptr, ptr {addr}")
+                        self._rt("__mn_map_free_deep", VOID, [PTR], [(value, PTR)])
             self._L(f"call void @free(ptr {bp})")
             self._L(f"br label %{skip_lbl}")
 
@@ -2167,14 +2602,10 @@ class LLVMTextEmitter:
             self._blk[skip_lbl] = []
             self._cb = skip_lbl
 
-    def _emit_drop_glue_maps(self) -> None:
-        """Drop-loop for tracked map variables.
-
-        For each map_var, resolves the alloca, loads the ptr, and
-        calls __mn_map_free_deep unconditionally (no aliasing check —
-        maps do not participate in the return-pointer escape analysis
-        today).
-        """
+    def _emit_drop_glue_maps(self, ret_map: str | None = None) -> None:
+        """Release references; only legacy owners transfer their returned handle."""
+        shared_slots = set(getattr(self, "_shared_map_owners", {}).values())
+        shared_slots.update(getattr(self, "_map_view_owners", {}).values())
         for var_name in self._map_vars:
             alloc_info = None
             for k in (var_name, var_name.lstrip("%"), "%" + var_name.lstrip("%")):
@@ -2195,6 +2626,14 @@ class LLVMTextEmitter:
 
             self._blk[free_lbl] = []
             self._cb = free_lbl
+            if ret_map is not None and addr not in shared_slots:
+                same = self._f("drop.msame")
+                self._L(f"{same} = icmp eq ptr {mp}, {ret_map}")
+                release_lbl = f"drop.mrelease.{self._c}"
+                self._c += 1
+                self._L(f"br i1 {same}, label %{skip_lbl}, label %{release_lbl}")
+                self._blk[release_lbl] = []
+                self._cb = release_lbl
             self._L(f"call void @__mn_map_free_deep(ptr {mp})")
             self._L(f"br label %{skip_lbl}")
 
@@ -2207,7 +2646,8 @@ class LLVMTextEmitter:
         For each signal_var, resolves the alloca, loads the ptr, and
         calls __mn_signal_free.
         """
-        for var_name in self._signal_vars:
+        # A computed signal unsubscribes through its dependencies on drop.
+        for var_name in reversed(self._signal_vars):
             alloc_info = None
             for k in (var_name, var_name.lstrip("%"), "%" + var_name.lstrip("%")):
                 if k in self._alloc:
@@ -2431,7 +2871,9 @@ class LLVMTextEmitter:
                         # consequence of the bogus memory(none) attribute never
                         # surfaced. Per-test main wrappers (At.1) call test
                         # functions directly, exposing the gap.
-                        if isinstance(inst, Assert):
+                        if isinstance(inst, Assert) or (
+                            isinstance(inst, BinOp) and inst.has_side_effects
+                        ):
                             is_pure = False
                             break
                     if not is_pure:
@@ -2454,22 +2896,189 @@ class LLVMTextEmitter:
         self._current_subprogram_id = self._debug_subprogram_ids.get(fn.name, -1)
         self._local_strings = []
         self._str_slots = {}
+        self._str_slots_all = {}
         self._last_tracked_str_slot = None
         self._local_closures = []
         self._local_boxed = []
+        self._boxed_resource_fields = {}
         self._boxed_slots = {}
         self._last_tracked_boxed_slot = None
         self._list_vars = []
         self._map_vars = []
+        self._range_owners: dict[str, str] = {}
+        private_ranges = private_range_results(fn)
+        range_results = {
+            inst.dest.name
+            for block in fn.blocks
+            for inst in block.instructions
+            if isinstance(inst, Call)
+            and inst.fn_name in ("__mn_range", "__mn_range_inclusive")
+            and inst.dest.ty.kind == TypeKind.RANGE
+        }
+        if (
+            fn.return_type.kind == TypeKind.RANGE
+            or any(param.ty.kind == TypeKind.RANGE for param in fn.params)
+            or range_results - private_ranges
+        ):
+            raise ValueError(
+                f"Range ownership error in {fn.name}: copied, returned, captured, "
+                "or escaping Range values are unsupported; use a direct range loop"
+            )
+        for name in sorted(private_ranges):
+            slot = self._alloca(PTR, "range_owner")
+            self._ent.append(f"  store ptr null, ptr {slot}")
+            self._range_owners[name] = slot
+        self._loop_map_owners: dict[str, str] = {}
+        factories: set[str] = getattr(self, "_owned_map_factories", set())
+        recycled = recyclable_map_results(fn, factories)
+        self._shared_map_owners: dict[str, str] = {}
+        for name in sorted(shared_map_aliases(fn, factories, recycled)):
+            slot = self._alloca(PTR, "map_owner_ref")
+            self._ent.append(f"  store ptr null, ptr {slot}")
+            owner_name = f"_map_ref_{name}"
+            self._alloc[owner_name] = (slot, PTR)
+            self._map_vars.append(owner_name)
+            self._shared_map_owners[name] = slot
+        self._map_view_owners: dict[str, str] = {}
+        view_plan = retained_map_views(fn, set(self._shared_map_owners))
+        if view_plan is not None:
+            for name in sorted(view_plan.strings | view_plan.cursors):
+                slot = self._alloca(PTR, "map_owner_view")
+                self._ent.append(f"  store ptr null, ptr {slot}")
+                owner_name = f"_map_view_{name}"
+                self._alloc[owner_name] = (slot, PTR)
+                self._map_vars.append(owner_name)
+                self._map_view_owners[name] = slot
+        # Owned String copies from borrowed map reads and owned String call
+        # results. Slots are created up front so every return site frees them,
+        # including exits whose block is emitted before the copy site (nested
+        # loops place the outer exit before the inner body).
+        self._copied_string_views: dict[str, str] = {}
+        copied: set[str] = set()
+        written_fields = {
+            (inst.obj.name, inst.field_name)
+            for block in fn.blocks
+            for inst in block.instructions
+            if isinstance(inst, FieldSet)
+        }
+        for bb in fn.blocks:
+            for inst in bb.instructions:
+                dest_name = None
+                if (
+                    isinstance(inst, IndexGet)
+                    and inst.obj.ty.kind == TypeKind.MAP
+                    and inst.dest.ty.kind == TypeKind.STRING
+                ):
+                    dest_name = inst.dest.name
+                elif (
+                    isinstance(inst, IndexGet)
+                    and inst.obj.ty.kind == TypeKind.LIST
+                    and inst.dest.ty.kind == TypeKind.STRING
+                ):
+                    dest_name = inst.dest.name
+                elif isinstance(inst, Call) and inst.dest.ty.kind == TypeKind.STRING:
+                    callee = inst.fn_name.lstrip("%")
+                    if callee == "__map_iter_next" or callee in self._owned_string_returns:
+                        dest_name = inst.dest.name
+                elif (
+                    isinstance(inst, EnumPayload)
+                    and inst.variant == "Some"
+                    and inst.dest.ty.kind == TypeKind.STRING
+                ):
+                    dest_name = inst.dest.name
+                elif (
+                    isinstance(inst, FieldGet)
+                    and inst.dest.ty.kind == TypeKind.STRING
+                    and (inst.obj.name, inst.field_name) in written_fields
+                ):
+                    dest_name = inst.dest.name
+                if dest_name and dest_name not in self._map_view_owners:
+                    copied.add(dest_name)
+        for name in sorted(copied):
+            slot = self._f("str_view")
+            self._ent.append(f"  {slot} = alloca {{ptr, i64}}, align 8")
+            self._ent.append(f"  store {{ptr, i64}} zeroinitializer, ptr {slot}")
+            self._copied_string_views[name] = slot
+            self._local_strings.append(slot)
+            self._local_strings_source.append(name)
+        for name in sorted(recycled):
+            slot = self._alloca(PTR, "map_owner")
+            self._ent.append(f"  store ptr null, ptr {slot}")
+            owner_name = f"_map_owner_{name}"
+            self._alloc[owner_name] = (slot, PTR)
+            self._map_vars.append(owner_name)
+            self._loop_map_owners[name] = slot
         self._signal_vars = []
         self._stream_vars = []
         self._tensor_vars = []
         self._loop_depth = 0
+        self._struct_list_owners: dict[str, list[tuple[tuple[int, ...], str]]] = {}
+        self._struct_string_owners: dict[str, list[tuple[tuple[int, ...], str]]] = {}
+        self._struct_map_owners: dict[str, list[tuple[tuple[int, ...], str]]] = {}
+        self._mutated_list_values: set[str] = set()
+        self._borrowed_list_fields: set[str] = set()
+        local_options, self._observed_aggregates = _local_option_payloads(fn, self._option_readers)
+        self._option_owners: dict[str, Value] = {}
+        for block in fn.blocks:
+            for inst in block.instructions:
+                if isinstance(inst, FieldGet) and inst.dest.ty.kind == TypeKind.LIST:
+                    self._borrowed_list_fields.add(inst.dest.name)
+                dest = getattr(inst, "dest", None)
+                if isinstance(inst, WrapSome) and inst.dest.name in local_options:
+                    # The Move into the aggregate must not clear these slots.
+                    # Register them up front, including for early return sites.
+                    key = f"option.owner.{inst.dest.name}"
+                    if inst.val.ty.kind == TypeKind.STRING:
+                        slot = self._alloca(STR, "option.owner")
+                        self._ent.append(f"  store {STR} zeroinitializer, ptr {slot}")
+                        self._struct_string_owners[key] = [((1,), slot)]
+                        self._option_owners[inst.dest.name] = Value(name=key, ty=inst.dest.ty)
+                        continue
+                    dest = Value(name=key, ty=inst.val.ty)
+                    self._option_owners[inst.dest.name] = dest
+                if not isinstance(dest, Value) or dest.ty.kind != TypeKind.STRUCT:
+                    continue
+                if (
+                    dest.name in self._struct_list_owners
+                    or dest.name in self._struct_string_owners
+                    or dest.name in self._struct_map_owners
+                ):
+                    continue
+                name = self._res_struct(dest.ty.type_info.name)
+                actual_type = self._rty(dest.ty)
+                fields = self._owned_struct_paths(name, TypeKind.LIST, actual_type=actual_type)
+                if fields:
+                    slots: list[tuple[tuple[int, ...], str]] = []
+                    for path in fields:
+                        slot = self._alloca(LIST, "struct_owner")
+                        self._ent.append(f"  store {LIST} zeroinitializer, ptr {slot}")
+                        slots.append((path, slot))
+                    self._struct_list_owners[dest.name] = slots
+                string_fields = self._owned_struct_paths(
+                    name, TypeKind.STRING, actual_type=actual_type
+                )
+                if string_fields:
+                    string_slots: list[tuple[tuple[int, ...], str]] = []
+                    for path in string_fields:
+                        slot = self._alloca(STR, "struct_string_owner")
+                        self._ent.append(f"  store {STR} zeroinitializer, ptr {slot}")
+                        string_slots.append((path, slot))
+                    self._struct_string_owners[dest.name] = string_slots
+                map_fields = self._owned_struct_paths(name, TypeKind.MAP, actual_type=actual_type)
+                if map_fields:
+                    map_slots: list[tuple[tuple[int, ...], str]] = []
+                    for path in map_fields:
+                        slot = self._alloca(PTR, "struct_map_owner")
+                        self._ent.append(f"  store ptr null, ptr {slot}")
+                        map_slots.append((path, slot))
+                    self._struct_map_owners[dest.name] = map_slots
         # v5.4.4 — reset parallel SSA-source arrays + moved_locals set.
         self._local_strings_source = []
         self._local_boxed_source = []
         self._list_vars_source = []
         self._moved_locals = set()
+        self._owned_option_vars: set[str] = set()
+        self._borrowed_option_vars: set[str] = set()
 
         # Per-function arena — disabled: text emitter never routes allocations
         # through mn_arena_alloc, so create/destroy was pure overhead.
@@ -2533,24 +3142,26 @@ class LLVMTextEmitter:
             else:
                 self._ent.append(f"  {a} = alloca {ty}, align 8")
 
-        # Track struct parameters' list fields for drop glue cleanup.
-        # When a struct param is copied and the copy's list is pushed to,
-        # COW detach creates a new buffer.  The old buffer (in the param)
-        # must be freed to prevent memory exhaustion on large compilations.
-        self._param_list_fields: list[tuple[str, str, int]] = []
+        # The ABI copies the struct, but each list still refers to the
+        # caller's buffer. A write through the local copy needs its own
+        # reference so detach and drop glue leave the caller's view intact.
+        mutable_params: list[Value] = []
         for p in fn.params:
-            if p.ty and p.ty.kind == TypeKind.STRUCT and p.ty.type_info:
-                sn = self._res_struct(p.ty.type_info.name)
-                if sn in self._structs:
-                    sty = self._struct_ty.get(sn, "")
-                    if sty:
-                        a, _ = self._alloc.get(p.name, ("", ""))
-                        if a:
-                            for idx, (_, ft) in enumerate(self._structs[sn]):
-                                if ft == LIST:
-                                    self._param_list_fields.append((a, sty, idx))
+            if p.ty.kind != TypeKind.STRUCT:
+                continue
+            param = Value(name=f"%{p.name}", ty=p.ty)
+            sn = self._res_struct(p.ty.type_info.name)
+            for idx in self._owned_struct_list_fields(sn):
+                if (param.name, self._structs[sn][idx][0]) not in written_fields:
+                    continue
+                slot = self._alloca(LIST, "param.list.owner")
+                self._ent.append(f"  store {LIST} zeroinitializer, ptr {slot}")
+                self._struct_list_owners.setdefault(param.name, []).append(((idx,), slot))
+            if param.name in self._struct_list_owners:
+                mutable_params.append(param)
 
         # phi allocas
+        shared_phis: dict[str, tuple[str, str]] = {}
         for bb in fn.blocks:
             for inst in bb.instructions:
                 if not isinstance(inst, Phi):
@@ -2564,6 +3175,11 @@ class LLVMTextEmitter:
                 self._ent.append(f"  {a} = alloca {ty}, align 8")
                 self._ent.append(f"  store {ty} {_zero(ty)}, ptr {a}")
                 self._dphi.append((a, ty, inst.incoming))
+                if (
+                    inst.dest.name in self._shared_map_owners
+                    or inst.dest.name in self._map_view_owners
+                ):
+                    shared_phis[a] = (bb.label, inst.dest.name)
 
         # Pre-allocate values used before definition (cross-block forward refs).
         # Without this, _get for a value defined in a later block returns
@@ -2658,9 +3274,13 @@ class LLVMTextEmitter:
                     )
 
         # emit blocks
+        block_tails: dict[str, str] = {}
         for bb in fn.blocks:
             self._cb = bb.label
             self._blk[bb.label] = []
+            if bb is fn.blocks[0]:
+                for param in mutable_params:
+                    self._track_struct_lists(param, self._get(param)[0], borrow=True)
             # v5.4.3 — track loop-body nesting so _track_string /
             # _track_boxed / _track_closure prepend a free-before-store
             # when their call site is inside a for/while body.
@@ -2676,9 +3296,17 @@ class LLVMTextEmitter:
                     h(inst)
             if bumped:
                 self._loop_depth -= 1
+            block_tails[bb.label] = self._cb
 
         # deferred phi stores
+        shared_edges: dict[tuple[str, str], list[tuple[str, str, Value]]] = {}
         for addr, ty, incoming in self._dphi:
+            if addr in shared_phis:
+                target, name = shared_phis[addr]
+                for predecessor, value in incoming:
+                    tail = block_tails[predecessor]
+                    shared_edges.setdefault((tail, target), []).append((name, addr, value))
+                continue
             for plbl, val in incoming:
                 if plbl not in self._blk:
                     continue
@@ -2704,15 +3332,14 @@ class LLVMTextEmitter:
                 pos = max(len(lines) - 1, 0)
                 for idx_ins, ln in enumerate(ins):
                     lines.insert(pos + idx_ins, ln)
+        self._emit_shared_map_phi_edges(shared_edges)
 
         # ensure terminated
         for bb in fn.blocks:
             ls = self._blk[bb.label]
             if not ls or not self._is_term(ls[-1]):
                 if self._fn_use_sret:
-                    ls.append(
-                        f"  store {self._fn_sret_ty} zeroinitializer," f" ptr {self._sret_ptr}"
-                    )
+                    ls.append(f"  store {self._fn_sret_ty} zeroinitializer, ptr {self._sret_ptr}")
                     ls.append("  ret void")
                 elif self._fn_unified_ret:
                     urt = self._fn_unified_ret_ty
@@ -2789,16 +3416,15 @@ class LLVMTextEmitter:
         lk = "internal " if (not fn.is_public and fn.name != "main") else ""
         # v4.83.0: nounwind on all user-defined functions — Mapanare has no
         # exception mechanism, so LLVM can assume no unwind paths.
-        # v4.84.0: willreturn — all Mapanare functions terminate (infinite
-        # recursion/loops are UB). This enables LICM to hoist calls out
-        # of loops and DSE to eliminate dead stores before calls.
+        # A scalar signature and purity do not prove termination. Loops,
+        # recursive calls and checked arithmetic can all prevent a return.
         # v4.146.0 E2: pure functions additionally get `memory(none) nofree
         # nosync` — tells LLVM no externally-visible memory effects, enabling
         # earlier interprocedural optimizations.  Purity is precomputed via
         # fixed-point iteration in ``_compute_pure_fns``.
-        fn_attrs = " nounwind willreturn"
+        fn_attrs = " nounwind"
         if fn.name in self._pure_fns:
-            fn_attrs = " nofree nosync nounwind willreturn memory(none)"
+            fn_attrs = " nofree nosync nounwind memory(none)"
         # v4.70.0: presplitcoroutine attribute for async functions
         coro_attr = " presplitcoroutine" if fn.is_async else ""
         dbg_ref = ""
@@ -2977,6 +3603,7 @@ class LLVMTextEmitter:
 
     # --- Const ---
     def _do_const(self, i: Const) -> None:
+        self._store_map_view(i.dest.name, "null")
         k = i.ty.kind
         v = i.value
         if k == TypeKind.INT:
@@ -3007,16 +3634,138 @@ class LLVMTextEmitter:
             ty = self._rty(i.ty)
             self._put(i.dest, str(v), ty)
 
+    def _emit_shared_map_phi_edges(
+        self, edges: dict[tuple[str, str], list[tuple[str, str, Value]]]
+    ) -> None:
+        """Execute parallel owner transfers only on the selected CFG edge."""
+        for (predecessor, target), transfers in edges.items():
+            edge = f"map.phi.edge.{self._c}"
+            self._c += 1
+            lines = self._blk[predecessor]
+            pattern = rf"label %{re.escape(target)}(?=$|[\s,\]])"
+            terminator, count = re.subn(pattern, f"label %{edge}", lines[-1])
+            if not count:
+                raise ValueError(f"Missing map Phi edge: {predecessor} -> {target}")
+            lines[-1] = terminator
+            self._blk[edge] = []
+            self._cb = edge
+            retained: list[tuple[str, str, str, str, str]] = []
+            # All reads/acquisitions precede any replacement. This also handles
+            # loop-backedge swaps when the Phi owners hold the final references.
+            for name, addr, value in transfers:
+                result, ty = self._get(value)
+                parent = (
+                    result if name in self._shared_map_owners else self._map_view_parent(value.name)
+                )
+                parent = self._rt("__mn_map_retain", PTR, [PTR], [(parent, PTR)])
+                retained.append((name, addr, parent, result, ty))
+            for name, addr, parent, result, ty in retained:
+                if name in self._shared_map_owners:
+                    self._store_shared_map(name, parent, borrow=False)
+                else:
+                    self._store_map_view(name, parent, borrow=False)
+                self._L(f"store {ty} {result}, ptr {addr}")
+            self._L(f"br label %{target}")
+
+    def _map_view_parent(self, name: str) -> str:
+        slot = getattr(self, "_map_view_owners", {}).get(name)
+        if slot is None:
+            return "null"
+        parent = self._f("map_view_parent")
+        self._L(f"{parent} = load ptr, ptr {slot}")
+        return parent
+
+    def _store_map_view(self, name: str, parent: str, *, borrow: bool = True) -> bool:
+        slot = getattr(self, "_map_view_owners", {}).get(name)
+        if slot is None:
+            return False
+        retained = self._rt("__mn_map_retain", PTR, [PTR], [(parent, PTR)]) if borrow else parent
+        previous = self._f("map_view_previous")
+        self._L(f"{previous} = load ptr, ptr {slot}")
+        self._rt("__mn_map_free_deep", VOID, [PTR], [(previous, PTR)])
+        self._L(f"store ptr {retained}, ptr {slot}")
+        return True
+
     # --- Copy ---
+    def _store_shared_map(self, name: str, value: str, *, borrow: bool) -> bool:
+        """Acquire before releasing: self-assignment and shared handles are safe."""
+        owner = getattr(self, "_shared_map_owners", {}).get(name)
+        if owner is None:
+            return False
+        if borrow:
+            value = self._rt("__mn_map_retain", PTR, [PTR], [(value, PTR)])
+        previous = self._f("map_ref_previous")
+        self._L(f"{previous} = load ptr, ptr {owner}")
+        self._rt("__mn_map_free_deep", VOID, [PTR], [(previous, PTR)])
+        self._L(f"store ptr {value}, ptr {owner}")
+        return True
+
     def _do_copy(self, i: Copy) -> None:
         v, t = self._get(i.src)
+        # A copied enum handle still points at the original payload. If
+        # this alias escapes, clear the same owner slot as the constructor.
+        if i.src.name in self._boxed_slots:
+            self._boxed_slots[i.dest.name] = self._boxed_slots[i.src.name]
+        if i.dest.ty.kind == TypeKind.OPTION and i.src.name in self._borrowed_option_vars:
+            self._borrowed_option_vars.add(i.dest.name)
+        if i.dest.name in getattr(self, "_map_view_owners", {}):
+            self._store_map_view(i.dest.name, self._map_view_parent(i.src.name))
+            self._put(i.dest, v, t)
+            return
+        if self._store_shared_map(i.dest.name, v, borrow=True):
+            self._put(i.dest, v, t)
+            return
+        if t == STR and i.src.name not in self._str_slots and i.src.name in self._str_slots_all:
+            # The source previously owned a tracked string that another
+            # binding took over (remap) or consumed (move). A second binding
+            # must own an independent copy; sharing the buffer would let one
+            # owner's cleanup invalidate the other.
+            v = self._rt("__mn_str_copy", STR, [STR], [(v, t)])
+            self._track_copied_string(i.dest.name, v)
+        # A field projection borrows its parent's buffer. Binding it to a
+        # local must acquire a separate reference before a push or index set.
+        copied_list = t == LIST and (
+            i.src.name in self._lroots
+            or (i.src.name in self._borrowed_list_fields and _list_copy_in(i.src.ty))
+        )
+        if copied_list:
+            # A second binding owns its own COW reference. The initial
+            # ListInit temporary -> user variable copy is a transfer; a
+            # later variable -> variable copy is an independent alias.
+            held = self._alloca(LIST, "list_ref")
+            self._L(f"store {LIST} {v}, ptr {held}")
+            self._ensure("__mn_list_retain", VOID, [PTR])
+            self._L(f"call void @__mn_list_retain(ptr {held})")
+        if t == LIST and (i.src.name in self._list_vars or copied_list):
+            # Release the destination only after acquiring a new alias.
+            # This also makes a repeated self-assignment safe.
+            a_prev, _ = self._ensure_value_alloca(i.dest, LIST)
+            self._ensure("__mn_list_free", VOID, ["ptr"])
+            self._L(f"call void @__mn_list_free(ptr {a_prev})")
+        if i.dest.ty.kind == TypeKind.STRUCT:
+            v = self._track_struct_strings(i.dest, v, borrow=True)
+            self._track_struct_lists(i.dest, v, borrow=True)
+            self._track_struct_maps(i.dest, v, borrow=True)
+        if (
+            i.dest.ty.kind == TypeKind.MAP
+            and i.src.name in self._map_vars
+            and i.dest.name != i.src.name
+            and self._loop_depth > 0
+        ):
+            # A MapInit temporary transfers into a loop-local binding on
+            # every iteration. Release the binding's prior handle before
+            # overwriting its alloca; the temporary remains untracked below.
+            dest_slot, _ = self._ensure_value_alloca(i.dest, PTR)
+            previous = self._f("map.copy.previous")
+            self._L(f"{previous} = load ptr, ptr {dest_slot}")
+            self._rt("__mn_map_free_deep", VOID, [PTR], [(previous, PTR)])
         self._put(i.dest, v, t)
         # Track list aliases: when a list is copied, the dest should see
         # future push write-backs to the source. Record the alias so
         # _do_list_push can write back to all copies.
         if t == LIST:
             root = self._lroots.get(i.src.name, i.src.name)
-            self._lroots[i.dest.name] = root
+            self._lroots[i.dest.name] = i.dest.name if copied_list else root
             # v4.131.0 Sh.2 fix: only track dest as an owner when we are
             # transferring ownership from src. If src is not tracked (it
             # came from a field-get, enum-payload extract, or function
@@ -3026,7 +3775,9 @@ class LLVMTextEmitter:
             # by `x = fe.param_types`), untrack it to prevent UAF on the
             # aliased buffer. The original `[]` buffer leaks, but UAF is
             # corrupted-memory, not a leak. See docs/roadmap/v4/v4.131.0.
-            if i.src.name in self._list_vars:
+            if copied_list:
+                self._track_container(i.dest.name, "list")
+            elif i.src.name in self._list_vars:
                 # Ownership transfer: src was an owner, dest becomes the owner
                 self._list_vars.remove(i.src.name)
                 self._track_container(i.dest.name, "list")
@@ -3048,11 +3799,17 @@ class LLVMTextEmitter:
                 # Ownership transfer: remap tracking slot src → dest
                 slot = self._str_slots.pop(i.src.name)
                 self._str_slots[i.dest.name] = slot
+                self._str_slots_all.setdefault(i.dest.name, [])
+                if slot not in self._str_slots_all[i.dest.name]:
+                    self._str_slots_all[i.dest.name].append(slot)
             else:
                 # src is an alias; untrack dest if it was previously an owner
                 if i.dest.name in self._str_slots:
                     self._str_slots.pop(i.dest.name)
-        # v4.140.0 SE.1: mirror Sh.2 ownership-transfer for MAP/SIGNAL/STREAM.
+        # Signals keep ownership at their creation sites. A copy is only a
+        # handle alias and must not move a dependency after its subscribers
+        # in the drop list.
+        # v4.140.0 SE.1: mirror Sh.2 ownership-transfer for MAP/STREAM.
         # Same shape as LIST (v4.131.0): only track dest as owner when src was
         # already tracked; if src is an alias, untrack dest to prevent UAF.
         sk = i.src.ty.kind if i.src.ty else TypeKind.UNKNOWN
@@ -3063,13 +3820,6 @@ class LLVMTextEmitter:
             else:
                 if i.dest.name in self._map_vars:
                     self._map_vars.remove(i.dest.name)
-        elif sk == TypeKind.SIGNAL:
-            if i.src.name in self._signal_vars:
-                self._signal_vars.remove(i.src.name)
-                self._track_container(i.dest.name, "signal")
-            else:
-                if i.dest.name in self._signal_vars:
-                    self._signal_vars.remove(i.dest.name)
         elif sk == TypeKind.STREAM:
             if i.src.name in self._stream_vars:
                 self._stream_vars.remove(i.src.name)
@@ -3178,9 +3928,7 @@ class LLVMTextEmitter:
         vals = ", ".join(f"i64 {o}" for o in offsets)
         self._globals.append(f"{name} = private constant [{len(offsets)} x i64] [{vals}]")
         gep = self._f("offp")
-        self._L(
-            f"{gep} = getelementptr inbounds [{len(offsets)} x i64], " f"ptr {name}, i64 0, i64 0"
-        )
+        self._L(f"{gep} = getelementptr inbounds [{len(offsets)} x i64], ptr {name}, i64 0, i64 0")
         return gep
 
     # --- Cast ---
@@ -3321,7 +4069,7 @@ class LLVMTextEmitter:
             ):
                 cm = {
                     BinOpKind.EQ: "oeq",
-                    BinOpKind.NE: "one",
+                    BinOpKind.NE: "une",
                     BinOpKind.LT: "olt",
                     BinOpKind.GT: "ogt",
                     BinOpKind.LE: "ole",
@@ -3346,6 +4094,8 @@ class LLVMTextEmitter:
         # Integer (default)
         lv = self._coerce(lv, lt, I64) if lt != I64 else lv
         rv = self._coerce(rv, rt_, I64) if rt_ != I64 else rv
+        if op in (BinOpKind.DIV, BinOpKind.MOD):
+            self._check_divisor(lv, rv)
         r = self._f("i")
         im = {
             BinOpKind.ADD: "add nsw",
@@ -3380,6 +4130,42 @@ class LLVMTextEmitter:
         else:
             self._put(i.dest, "0", I64)
 
+    def _check_divisor(self, lhs: str, rhs: str) -> None:
+        """Use a private helper to keep MIR predecessor labels valid for PHIs."""
+        if ".mn.check.div" not in self._declared:
+            self._declared.add(".mn.check.div")
+            self._ensure("__mn_panic", VOID, [STR])
+            errors: list[str] = []
+            for suffix, message in (
+                ("zero", "MN-R0003: integer division by zero"),
+                ("overflow", "integer division overflow"),
+            ):
+                label = f"@.mn.div.{suffix}"
+                self._globals.append(
+                    f'{label} = private constant [{len(message)} x i8] c"{message}", align 8'
+                )
+                argument = f"{STR} {{ptr {label}, i64 {len(message)}}}"
+                if self._use_win64_abi or self._use_i686_abi:
+                    self._globals.append(f"{label}.msg = private constant {argument}, align 8")
+                    attr = f" byval({STR}) align 4" if self._use_i686_abi else ""
+                    argument = f"ptr{attr} {label}.msg"
+                errors.append(
+                    f"panic.{suffix}:\n  call void @__mn_panic({argument})\n  unreachable"
+                )
+            self._decls.append("""define private void @.mn.check.div(i64 %a, i64 %b) nounwind {
+entry:
+  %zero = icmp eq i64 %b, 0
+  %minimum = icmp eq i64 %a, -9223372036854775808
+  %negative_one = icmp eq i64 %b, -1
+  %overflow = and i1 %minimum, %negative_one
+  br i1 %zero, label %panic.zero, label %check.overflow
+check.overflow:
+  br i1 %overflow, label %panic.overflow, label %ok
+ok:
+  ret void
+""" + "\n".join(errors) + "\n}")
+        self._L(f"call void @.mn.check.div(i64 {lhs}, i64 {rhs})")
+
     # --- UnaryOp ---
     def _do_unary(self, i: UnaryOp) -> None:
         ov, ot = self._get(i.operand)
@@ -3387,7 +4173,7 @@ class LLVMTextEmitter:
         if i.op == UnaryOpKind.NEG:
             if k == TypeKind.FLOAT:
                 r = self._f("neg")
-                self._L(f"{r} = fsub double 0.000000e+00, {ov}")
+                self._L(f"{r} = fneg double {ov}")
                 self._put(i.dest, r, DBL)
             else:
                 ov = self._coerce(ov, ot, I64) if ot != I64 else ov
@@ -3431,12 +4217,14 @@ class LLVMTextEmitter:
                 # v4.101.0 + v4.103.0: move semantics — the element is
                 # now owned by the list; zero its tracking slot so
                 # drop glue does not free it. See _do_list_push.
-                if elem_val.name in self._list_vars:
-                    self._list_vars.remove(elem_val.name)
-                root_e = self._lroots.get(elem_val.name)
-                if root_e and root_e in self._list_vars:
-                    self._list_vars.remove(root_e)
-                self._move_resource(elem_val.name)
+                # Owned lists copy the element; the caller keeps ownership.
+                if elem_val.name in self._boxed_slots or not _list_copy_in(list_val.ty):
+                    if elem_val.name in self._list_vars:
+                        self._list_vars.remove(elem_val.name)
+                    root_e = self._lroots.get(elem_val.name)
+                    if root_e and root_e in self._list_vars:
+                        self._list_vars.remove(root_e)
+                    self._move_resource(elem_val.name)
                 self._ensure("__mn_list_push", VOID, ["ptr", PTR])
                 self._L(f"call void @__mn_list_push(ptr {la}, ptr {ep})")
                 self._put(i.dest, "0", I1)  # push returns void
@@ -3469,6 +4257,39 @@ class LLVMTextEmitter:
             r = self._rt("__mn_sb_finish", STR, [PTR], [(sbv, PTR)])
             self._track_string(r)
             self._put(i.dest, r, STR)
+            return
+
+        if fn in ("__mn_range", "__mn_range_inclusive") and i.dest.name in getattr(
+            self, "_range_owners", {}
+        ):
+            bounds = [(self._coerce(v, t, I64) if t != I64 else v, I64) for v, t in args]
+            iterator = self._rt(fn, PTR, [I64, I64], bounds)
+            slot = self._range_owners[i.dest.name]
+            previous = self._f("range.previous")
+            self._L(f"{previous} = load ptr, ptr {slot}")
+            self._rt("__mn_range_free", VOID, [PTR], [(previous, PTR)])
+            self._L(f"store ptr {iterator}, ptr {slot}")
+            self._put(i.dest, iterator, PTR)
+            return
+        if (
+            fn == "__mn_range_free"
+            and i.args
+            and i.args[0].name in getattr(self, "_range_owners", {})
+        ):
+            slot = self._range_owners[i.args[0].name]
+            iterator = self._f("range.release")
+            self._L(f"{iterator} = load ptr, ptr {slot}")
+            self._rt(fn, VOID, [PTR], [(iterator, PTR)])
+            self._L(f"store ptr null, ptr {slot}")
+            self._put(i.dest, "0", I1)
+            return
+
+        if fn == "__mn_map_del" and len(args) == 2:
+            key, key_ty = args[1]
+            key_slot = self._alloca(key_ty, "map.delete.key")
+            self._L(f"store {key_ty} {key}, ptr {key_slot}")
+            result = self._rt(fn, I64, [PTR, PTR], [args[0], (key_slot, PTR)])
+            self._put(i.dest, result, I64)
             return
 
         # v5.49.0 Wn.1 — direct ``__mn_*`` runtime call from .mn source.
@@ -4342,19 +5163,22 @@ class LLVMTextEmitter:
             self._put(i.dest, s1, rt)
             return
 
-        # Map iteration
-        if fn == "__iter_has_next" and i.args and i.args[0].ty.kind == TypeKind.MAP:
+        # Map cursors are created in the loop preheader, never in its header.
+        if fn == "__mn_map_iter_new" and i.args:
             mv, mt = args[0]
+            itn = f"_map_iter_{i.dest.name}"
+            slot = self._alloca(PTR, "mi")
+            self._ent.append(f"  store ptr null, ptr {slot}")
+            self._alloc[itn] = (slot, PTR)
+            self._alloc[f"{itn}.kout"] = (self._alloca(PTR, "ko"), PTR)
+            self._alloc[f"{itn}.vout"] = (self._alloca(PTR, "vo"), PTR)
+            mi = self._rt("__mn_map_iter_new", PTR, [PTR], [(mv, mt)])
+            self._store_map_view(i.dest.name, mv)
+            self._L(f"store ptr {mi}, ptr {slot}")
+            self._put(i.dest, mi, PTR)
+            return
+        if fn == "__map_iter_has_next" and i.args:
             itn = f"_map_iter_{i.args[0].name}"
-            if itn not in self._alloc:
-                mi = self._rt("__mn_map_iter_new", PTR, [PTR], [(mv, mt)])
-                self._alloc[itn] = (f"%{self._san(itn)}.addr", PTR)
-                self._ent.append(f"  %{self._san(itn)}.addr = alloca ptr, align 8")
-                self._L(f"store ptr {mi}, ptr %{self._san(itn)}.addr")
-                ko = self._alloca(PTR, "ko")
-                self._alloc[f"{itn}.kout"] = (ko, PTR)
-                vo = self._alloca(PTR, "vo")
-                self._alloc[f"{itn}.vout"] = (vo, PTR)
             ia, _ = self._alloc[itn]
             iv = self._f("mi")
             self._L(f"{iv} = load ptr, ptr {ia}")
@@ -4370,7 +5194,7 @@ class LLVMTextEmitter:
             self._L(f"{r} = trunc i64 {ri} to i1")
             self._put(i.dest, r, I1)
             return
-        if fn == "__iter_next" and i.args and i.args[0].ty.kind == TypeKind.MAP:
+        if fn == "__map_iter_next" and i.args:
             itn = f"_map_iter_{i.args[0].name}"
             if f"{itn}.kout" in self._alloc:
                 ka, _ = self._alloc[f"{itn}.kout"]
@@ -4380,9 +5204,25 @@ class LLVMTextEmitter:
                 tp = kp  # opaque ptr, no bitcast
                 r = self._f("kv")
                 self._L(f"{r} = load {ety}, ptr {tp}")
+                if i.dest.name in getattr(self, "_map_view_owners", {}):
+                    self._store_map_view(i.dest.name, self._map_view_parent(i.args[0].name))
+                elif ety == STR:
+                    r = self._rt("__mn_str_copy", STR, [STR], [(r, STR)])
+                    self._track_copied_string(i.dest.name, r)
                 self._put(i.dest, r, ety)
             else:
                 self._put(i.dest, "0", I64)
+            return
+
+        if fn == "__mn_map_iter_free" and i.args:
+            itn = f"_map_iter_{i.args[0].name}"
+            slot, _ = self._alloc[itn]
+            iv = self._f("mi")
+            self._L(f"{iv} = load ptr, ptr {slot}")
+            self._rt("__mn_map_iter_free", VOID, [PTR], [(iv, PTR)])
+            self._store_map_view(i.args[0].name, "null")
+            self._L(f"store ptr null, ptr {slot}")
+            self._put(i.dest, "0", I1)
             return
 
         # Stream iteration
@@ -4427,17 +5267,25 @@ class LLVMTextEmitter:
         # Block — the inner else clause in nested if/else then
         # aliased the outer else body, sending the semantic checker
         # into infinite recursion on nested if/else.
-        for j, (v, t) in enumerate(args):
-            if j < len(i.args):
-                src_name = i.args[j].name
-                if t == LIST and src_name in self._list_vars:
-                    self._list_vars.remove(src_name)
-                root_s = self._lroots.get(src_name)
-                if root_s and root_s in self._list_vars:
-                    self._list_vars.remove(root_s)
-                self._move_resource(src_name)
-                if root_s and root_s != src_name:
-                    self._move_resource(root_s)
+        if fn not in getattr(self, "_borrowing_fns", ()):
+            for j, (v, t) in enumerate(args):
+                if j < len(i.args):
+                    src_name = i.args[j].name
+                    if src_name in self._observed_aggregates and fn in self._option_readers:
+                        continue
+                    # Internal struct results carry their own references.
+                    # A list-bearing input still belongs to the caller, even
+                    # when the callee updates its local copy and returns it.
+                    if fn in self._owned_struct_returns and src_name in self._struct_list_owners:
+                        continue
+                    if t == LIST and src_name in self._list_vars:
+                        self._list_vars.remove(src_name)
+                    root_s = self._lroots.get(src_name)
+                    if root_s and root_s in self._list_vars:
+                        self._list_vars.remove(root_s)
+                    self._move_resource(src_name)
+                    if root_s and root_s != src_name:
+                        self._move_resource(root_s)
 
         # User function
         if fn in self._sigs:
@@ -4450,6 +5298,9 @@ class LLVMTextEmitter:
             # Apply byref ABI: large struct args → pointer, large struct ret → sret.
             # v4.149.0 E5: return sret uses per-target classifier.
             use_sret = self._use_sret(ret) and fn != "main"
+            list_factory_result = i.dest.ty.kind == TypeKind.LIST and fn in getattr(
+                self, "_owned_list_factories", ()
+            )
             abi_args: list[tuple[str, str]] = []
             for v, t in coerced:
                 if self._use_byref(t):
@@ -4469,6 +5320,8 @@ class LLVMTextEmitter:
                 self._L(f"call void @{fn}({a_str})")
                 r = self._f("c")
                 self._L(f"{r} = load {ret}, ptr {sret_a}")
+                if fn in self._owned_string_returns:
+                    self._track_copied_string(i.dest.name, r)
                 self._put(i.dest, r, ret)
             elif ret == VOID:
                 astr = ", ".join(f"{t} {v}" for v, t in abi_args)
@@ -4482,7 +5335,29 @@ class LLVMTextEmitter:
                     self._L(f"{r} = call {ft} @{fn}({astr})")
                 else:
                     self._L(f"{r} = call {ret} @{fn}({astr})")
+                if fn in self._owned_string_returns:
+                    self._track_copied_string(i.dest.name, r)
                 self._put(i.dest, r, ret)
+            if i.dest.ty.kind == TypeKind.STRUCT and ret != VOID:
+                self._track_struct_lists(i.dest, r, borrow=False)
+                self._track_struct_strings(i.dest, r, borrow=False)
+                self._track_struct_maps(i.dest, r, borrow=False)
+            if list_factory_result:
+                self._track_container(i.dest.name, "list")
+            if i.dest.ty.kind == TypeKind.MAP and fn in getattr(self, "_owned_map_factories", ()):
+                if self._store_shared_map(i.dest.name, r, borrow=False):
+                    return
+                owner = getattr(self, "_loop_map_owners", {}).get(i.dest.name)
+                if owner is not None:
+                    # All aliases of the prior result are dead at this point.
+                    # A separate slot survives Copy ownership bookkeeping and
+                    # is present at every return, even in earlier-listed blocks.
+                    previous = self._f("map_previous")
+                    self._L(f"{previous} = load ptr, ptr {owner}")
+                    self._rt("__mn_map_free_deep", VOID, [PTR], [(previous, PTR)])
+                    self._L(f"store ptr {r}, ptr {owner}")
+                else:
+                    self._track_container(i.dest.name, "map")
             return
 
         # Check if this is a struct constructor (__new_StructName)
@@ -4503,6 +5378,9 @@ class LLVMTextEmitter:
                 if not args:
                     cur = _zero(sty)
                 self._put(i.dest, cur, sty)
+                self._track_struct_lists(i.dest, cur, borrow=False)
+                self._track_struct_strings(i.dest, cur, borrow=False)
+                self._track_struct_maps(i.dest, cur, borrow=False)
                 return
 
         # Check if this is an enum variant constructor call
@@ -4553,6 +5431,10 @@ class LLVMTextEmitter:
             r = self._f("c")
             self._L(f"{r} = load {ret_auto}, ptr {sret_a2}")
             self._put(i.dest, r, ret_auto)
+            if i.dest.ty.kind == TypeKind.STRUCT:
+                self._track_struct_lists(i.dest, r, borrow=False)
+                self._track_struct_strings(i.dest, r, borrow=False)
+                self._track_struct_maps(i.dest, r, borrow=False)
         elif ret_auto == VOID:
             astr2 = ", ".join(f"{t} {v}" for v, t in abi_args2)
             self._L(f"call void @{fn}({astr2})")
@@ -4562,6 +5444,10 @@ class LLVMTextEmitter:
             r = self._f("c")
             self._L(f"{r} = call {ret_auto} @{fn}({astr2})")
             self._put(i.dest, r, ret_auto)
+            if i.dest.ty.kind == TypeKind.STRUCT:
+                self._track_struct_lists(i.dest, r, borrow=False)
+                self._track_struct_strings(i.dest, r, borrow=False)
+                self._track_struct_maps(i.dest, r, borrow=False)
 
     # --- ExternCall ---
     def _do_extern(self, i: ExternCall) -> None:
@@ -4623,7 +5509,84 @@ class LLVMTextEmitter:
     def _do_ret(self, i: Return) -> None:
         if i.val is not None:
             v, t = self._get(i.val)
+            if self._fn is not None and self._fn.return_type.kind == TypeKind.STRING:
+                # Internal String results have independent ownership, including
+                # borrowed fields/parameters. Cleanup releases the original locals.
+                v = self._rt("__mn_str_copy", STR, [STR], [(v, STR)])
+            if i.val.name in getattr(self, "_shared_map_owners", {}):
+                # The caller receives one reference. Drop glue still releases
+                # every local owner, including aliases of this same pointer.
+                v = self._rt("__mn_map_retain", PTR, [PTR], [(v, PTR)])
             assert self._fn is not None
+            list_return = self._fn.return_type.kind == TypeKind.LIST
+            if list_return:
+                # Transfer exactly one list reference to the caller. Releasing
+                # every local owner also handles an inner list owned by an
+                # outer list and a separate indexed-read snapshot.
+                held = self._alloca(LIST, "list_return")
+                self._L(f"store {LIST} {v}, ptr {held}")
+                self._ensure("__mn_list_retain", VOID, [PTR])
+                self._L(f"call void @__mn_list_retain(ptr {held})")
+            owned_struct_return = False
+            if self._fn.return_type.kind == TypeKind.STRUCT:
+                name = self._res_struct(self._fn.return_type.type_info.name)
+                for path in self._owned_struct_paths(name, TypeKind.MAP, actual_type=t):
+                    field = self._f("ret.struct.map")
+                    self._L(f"{field} = extractvalue {t} {v}, {self._struct_path(path)}")
+                    self._rt("__mn_map_retain", PTR, [PTR], [(field, PTR)])
+                    owned_struct_return = True
+                for path in self._owned_struct_paths(name, TypeKind.STRING, actual_type=t):
+                    field = self._f("ret.struct.string")
+                    self._L(f"{field} = extractvalue {t} {v}, {self._struct_path(path)}")
+                    copied = self._rt("__mn_str_copy", STR, [STR], [(field, STR)])
+                    updated = self._f("ret.struct.string.copy")
+                    self._L(
+                        f"{updated} = insertvalue {t} {v}, {STR} {copied}, "
+                        f"{self._struct_path(path)}"
+                    )
+                    v = updated
+                    owned_struct_return = True
+                for path in self._owned_struct_paths(name, TypeKind.LIST, actual_type=t):
+                    field = self._f("ret.struct.list")
+                    self._L(f"{field} = extractvalue {t} {v}, {self._struct_path(path)}")
+                    held = self._alloca(LIST, "ret.struct.keep")
+                    self._L(f"store {LIST} {field}, ptr {held}")
+                    self._ensure("__mn_list_retain", VOID, [PTR])
+                    self._L(f"call void @__mn_list_retain(ptr {held})")
+                    owned_struct_return = True
+            owned_option_return = i.val.name in self._owned_option_vars
+            if (
+                self._fn.return_type.kind == TypeKind.OPTION
+                and i.val.name in self._borrowed_option_vars
+                and self._fn.return_type.type_info.args
+            ):
+                inner = self._fn.return_type.type_info.args[0]
+                inner_ty = self._rti(inner)
+                payload = self._f("ret.option.payload")
+                self._L(f"{payload} = extractvalue {t} {v}, 1")
+                copied = payload
+                if inner.kind == TypeKind.STRUCT:
+                    copied = self._copy_struct_resource_fields(MIRType(inner), payload, inner_ty)
+                elif inner.kind == TypeKind.STRING:
+                    copied = self._rt("__mn_str_copy", STR, [STR], [(payload, STR)])
+                elif inner.kind == TypeKind.LIST:
+                    held = self._alloca(LIST, "ret.option.keep")
+                    self._L(f"store {LIST} {payload}, ptr {held}")
+                    self._ensure("__mn_list_retain", VOID, [PTR])
+                    self._L(f"call void @__mn_list_retain(ptr {held})")
+                elif inner.kind == TypeKind.MAP:
+                    self._rt("__mn_map_retain", PTR, [PTR], [(payload, PTR)])
+                if inner.kind in (
+                    TypeKind.STRUCT,
+                    TypeKind.STRING,
+                    TypeKind.LIST,
+                    TypeKind.MAP,
+                ):
+                    wrapped = self._f("ret.option.copy")
+                    self._L(f"{wrapped} = insertvalue {t} {v}, {inner_ty} {copied}, 1")
+                    v = wrapped
+                    owned_option_return = True
+            independently_owned_return = list_return or owned_struct_return or owned_option_return
             rt = self._rty(self._fn.return_type)
             if rt == VOID:
                 self._emit_drop_glue(None, VOID)
@@ -4632,7 +5595,10 @@ class LLVMTextEmitter:
             elif self._fn_use_sret:
                 # Store return value into sret pointer and return void
                 v = self._coerce(v, t, self._fn_sret_ty) if t != self._fn_sret_ty else v
-                self._emit_drop_glue(v, self._fn_sret_ty)
+                self._emit_drop_glue(
+                    None if independently_owned_return else v,
+                    VOID if independently_owned_return else self._fn_sret_ty,
+                )
                 self._emit_arena_destroy()
                 self._L(f"store {self._fn_sret_ty} {v}, ptr {self._sret_ptr}")
                 self._L("ret void")
@@ -4642,13 +5608,19 @@ class LLVMTextEmitter:
                 # enabling SimplifyCFG to merge redundant enum switches.
                 urt = self._fn_unified_ret_ty
                 v = self._coerce(v, t, urt) if t != urt else v
-                self._emit_drop_glue(v, urt)
+                self._emit_drop_glue(
+                    None if independently_owned_return else v,
+                    VOID if independently_owned_return else urt,
+                )
                 self._emit_arena_destroy()
                 self._L(f"store {urt} {v}, ptr %__ret_alloca")
                 self._L("br label %__unified_ret")
             else:
                 v = self._coerce(v, t, rt) if t != rt else v
-                self._emit_drop_glue(v, rt)
+                self._emit_drop_glue(
+                    None if independently_owned_return else v,
+                    VOID if independently_owned_return else rt,
+                )
                 self._emit_arena_destroy()
                 self._L(f"ret {rt} {v}")
         else:
@@ -4728,6 +5700,22 @@ class LLVMTextEmitter:
                     if t != et:
                         v = self._coerce(v, t, et)
                         t = et
+                copy_in = False
+                if t == STR:
+                    v = self._rt("__mn_str_copy", STR, [STR], [(v, STR)])
+                    copy_in = True
+                elif t == LIST and fval.ty.kind == TypeKind.LIST:
+                    args = fval.ty.type_info.args
+                    if args and list_copies_inputs(args[0].kind):
+                        held = self._alloca(LIST, "struct.field.keep")
+                        self._L(f"store {LIST} {v}, ptr {held}")
+                        self._ensure("__mn_list_retain", VOID, [PTR])
+                        self._L(f"call void @__mn_list_retain(ptr {held})")
+                        copy_in = True
+                elif fval.ty.kind in (TypeKind.MAP, TypeKind.STRUCT):
+                    # Map fields are retained by _track_struct_maps; nested
+                    # struct leaves are copied/retained by the trackers below.
+                    copy_in = True
                 nxt = self._f("si")
                 self._L(f"{nxt} = insertvalue {sty} {cur}, {t} {v}, {idx}")
                 cur = nxt
@@ -4748,12 +5736,16 @@ class LLVMTextEmitter:
                 # as the self-hosted semantic checker infinite-
                 # recursing on nested if/else because the inner else
                 # clause aliased the outer else body.
-                if fval.name in self._list_vars:
-                    self._list_vars.remove(fval.name)
-                root_fv = self._lroots.get(fval.name)
-                if root_fv and root_fv in self._list_vars:
-                    self._list_vars.remove(root_fv)
-                self._move_resource(fval.name)
+                if not copy_in:
+                    if fval.name in self._list_vars:
+                        self._list_vars.remove(fval.name)
+                    root_fv = self._lroots.get(fval.name)
+                    if root_fv and root_fv in self._list_vars:
+                        self._list_vars.remove(root_fv)
+                    self._move_resource(fval.name)
+            cur = self._track_struct_strings(i.dest, cur, borrow=False, nested_borrow=True)
+            self._track_struct_lists(i.dest, cur, borrow=False, nested_borrow=True)
+            self._track_struct_maps(i.dest, cur, borrow=True)
             self._put(i.dest, cur, sty)
         else:
             # unknown struct
@@ -4772,6 +5764,8 @@ class LLVMTextEmitter:
 
     # --- FieldGet ---
     def _do_field_get(self, i: FieldGet) -> None:
+        if i.dest.ty.kind == TypeKind.OPTION:
+            self._borrowed_option_vars.add(i.dest.name)
         sn = self._res_struct(i.obj.ty.type_info.name)
         pi = self._get_ptr(i.obj)
         if pi and sn in self._struct_idx and i.field_name in self._struct_idx[sn]:
@@ -4800,6 +5794,11 @@ class LLVMTextEmitter:
             else:
                 r = self._f("fv")
                 self._L(f"{r} = load {ft}, ptr {fp}")
+                if ft == STR and i.dest.name in self._copied_string_views:
+                    # The same field is assigned in this function. Preserve
+                    # the snapshot when assignment releases its old value.
+                    r = self._rt("__mn_str_copy", STR, [STR], [(r, STR)])
+                    self._track_copied_string(i.dest.name, r)
                 self._put(i.dest, r, ft)
             return
         # fallback: extractvalue
@@ -4853,6 +5852,13 @@ class LLVMTextEmitter:
             fp = self._f("fs")
             self._L(f"{fp} = getelementptr inbounds {sty}, ptr {addr}, i32 0, i32 {idx}")
             ft = self._structs[sn][idx][1]
+            copy_list_field = (
+                ft == LIST
+                and _list_copy_in(i.val.ty)
+                and i.val.name not in self._mutated_list_values
+            )
+            string_slot = dict(self._struct_string_owners.get(i.obj.name, ())).get((idx,))
+            copy_string_field = ft == STR and string_slot is not None
             boxed = self._boxed_struct.get(sn, set())
             if idx in boxed:
                 sz = _tsz(vt)
@@ -4863,16 +5869,44 @@ class LLVMTextEmitter:
             else:
                 if vt != ft:
                     vv = self._coerce(vv, vt, ft)
+                if copy_string_field:
+                    # Replacing this struct later drops the field. Preserve
+                    # the original string for any remaining local readers.
+                    vv = self._rt("__mn_str_copy", STR, [STR], [(vv, STR)])
                 self._L(f"store {ft} {vv}, ptr {fp}")
+                owner_slot = dict(self._struct_list_owners.get(i.obj.name, ())).get((idx,))
+                if owner_slot is not None and ft == LIST:
+                    if copy_list_field:
+                        held = self._alloca(LIST, "field.list.keep")
+                        self._L(f"store {LIST} {vv}, ptr {held}")
+                        self._ensure("__mn_list_retain", VOID, [PTR])
+                        self._L(f"call void @__mn_list_retain(ptr {held})")
+                    if i.val.name not in self._mutated_list_values:
+                        self._ensure("__mn_list_free", VOID, [PTR])
+                        self._L(f"call void @__mn_list_free(ptr {owner_slot})")
+                    self._L(f"store {LIST} {vv}, ptr {owner_slot}")
+                if copy_string_field:
+                    previous = self._f("struct.string.replaced")
+                    self._L(f"{previous} = load {STR}, ptr {string_slot}")
+                    self._rt("__mn_str_free", VOID, [STR], [(previous, STR)])
+                    self._L(f"store {STR} {vv}, ptr {string_slot}")
+                map_slot = dict(self._struct_map_owners.get(i.obj.name, ())).get((idx,))
+                if map_slot is not None and ft == PTR:
+                    self._rt("__mn_map_retain", PTR, [PTR], [(vv, PTR)])
+                    previous = self._f("struct.map.replaced")
+                    self._L(f"{previous} = load ptr, ptr {map_slot}")
+                    self._rt("__mn_map_free_deep", VOID, [PTR], [(previous, PTR)])
+                    self._L(f"store ptr {vv}, ptr {map_slot}")
             # v4.101.0: move semantics for the stored value (see
             # _do_list_push / _do_struct_init for the rationale).
             # v4.103.0: also drop from _list_vars (see _do_struct_init).
-            if i.val.name in self._list_vars:
-                self._list_vars.remove(i.val.name)
-            root_v = self._lroots.get(i.val.name)
-            if root_v and root_v in self._list_vars:
-                self._list_vars.remove(root_v)
-            self._move_resource(i.val.name)
+            if not copy_list_field and not copy_string_field:
+                if i.val.name in self._list_vars:
+                    self._list_vars.remove(i.val.name)
+                root_v = self._lroots.get(i.val.name)
+                if root_v and root_v in self._list_vars:
+                    self._list_vars.remove(root_v)
+                self._move_resource(i.val.name)
             return
         # fallback: insertvalue
         ov, ot = self._get(i.obj)
@@ -4881,16 +5915,27 @@ class LLVMTextEmitter:
             ft = self._structs[sn][idx][1] if sn in self._structs else vt
             if vt != ft:
                 vv = self._coerce(vv, vt, ft)
+            copy_list_field = (
+                ft == LIST
+                and _list_copy_in(i.val.ty)
+                and i.val.name not in self._mutated_list_values
+            )
+            if copy_list_field:
+                held = self._alloca(LIST, "field.list.keep")
+                self._L(f"store {LIST} {vv}, ptr {held}")
+                self._ensure("__mn_list_retain", VOID, [PTR])
+                self._L(f"call void @__mn_list_retain(ptr {held})")
             r = self._f("iv")
             self._L(f"{r} = insertvalue {ot} {ov}, {ft} {vv}, {idx}")
             self._put(i.obj, r, ot)
             # v4.101.0 + v4.103.0: move semantics for the stored value.
-            if i.val.name in self._list_vars:
-                self._list_vars.remove(i.val.name)
-            root_v2 = self._lroots.get(i.val.name)
-            if root_v2 and root_v2 in self._list_vars:
-                self._list_vars.remove(root_v2)
-            self._move_resource(i.val.name)
+            if not copy_list_field:
+                if i.val.name in self._list_vars:
+                    self._list_vars.remove(i.val.name)
+                root_v2 = self._lroots.get(i.val.name)
+                if root_v2 and root_v2 in self._list_vars:
+                    self._list_vars.remove(root_v2)
+                self._move_resource(i.val.name)
 
     # --- ListInit ---
     def _do_list_init(self, i: ListInit) -> None:
@@ -4909,7 +5954,50 @@ class LLVMTextEmitter:
         # 384 heuristic.
         if not i.elements and esz <= 8 and i.elem_type.kind in (TypeKind.UNKNOWN,):
             esz = 256
-        lv = self._rt("__mn_list_new", LIST, [I64], [(str(esz), I64)], "ln")
+        owned_list = list_owned_constructor(i.elem_type.kind)
+        struct_fields: list[tuple[tuple[int, ...], int]] = []
+        if i.elem_type.kind == TypeKind.STRUCT:
+            struct_name = self._res_struct(i.elem_type.type_info.name)
+            for kind, tag in ((TypeKind.STRING, 1), (TypeKind.LIST, 2), (TypeKind.MAP, 3)):
+                struct_fields.extend(
+                    (path, tag)
+                    for path in self._owned_struct_paths(struct_name, kind, actual_type=ety)
+                )
+        if struct_fields:
+            descriptor_ty = f"[{len(struct_fields)} x {{i64, i64}}]"
+            descriptor = self._alloca(descriptor_ty, "owned.fields")
+            for field_number, (field_path, field_kind) in enumerate(struct_fields):
+                offset = self._f("owned.field.offset")
+                self._L(
+                    f"{offset} = ptrtoint ptr getelementptr ({ety}, ptr null, "
+                    f"i32 0, {', '.join(f'i32 {part}' for part in field_path)}) to i64"
+                )
+                offset_slot = self._f("owned.field.offset.slot")
+                self._L(
+                    f"{offset_slot} = getelementptr inbounds {descriptor_ty}, "
+                    f"ptr {descriptor}, i32 0, i32 {field_number}, i32 0"
+                )
+                self._L(f"store i64 {offset}, ptr {offset_slot}")
+                kind_slot = self._f("owned.field.kind.slot")
+                self._L(
+                    f"{kind_slot} = getelementptr inbounds {descriptor_ty}, "
+                    f"ptr {descriptor}, i32 0, i32 {field_number}, i32 1"
+                )
+                self._L(f"store i64 {field_kind}, ptr {kind_slot}")
+            size = self._f("owned.elem.size")
+            self._L(f"{size} = ptrtoint ptr getelementptr ({ety}, ptr null, i32 1) to i64")
+            owned_list = "__mn_list_struct_new_owned"
+            lv = self._rt(
+                owned_list,
+                LIST,
+                [I64, PTR, I64],
+                [(size, I64), (descriptor, PTR), (str(len(struct_fields)), I64)],
+                "ln",
+            )
+        elif owned_list is not None:
+            lv = self._rt(owned_list, LIST, [], [], "ln")
+        else:
+            lv = self._rt("__mn_list_new", LIST, [I64], [(str(esz), I64)], "ln")
         self._track_container(i.dest.name, "list")
         if i.elements:
             la = self._alloca(LIST, "lp")
@@ -4921,15 +6009,15 @@ class LLVMTextEmitter:
                 self._L(f"store {et} {ev}, ptr {ea}")
                 ep = self._f("ep")
                 ep = ea  # opaque ptr, no bitcast
-                # v4.101.0 + v4.103.0: move element ownership into the
-                # list so drop glue does not free the backing buffer
-                # (see _do_list_push for the full rationale).
-                if elem.name in self._list_vars:
-                    self._list_vars.remove(elem.name)
-                root_e = self._lroots.get(elem.name)
-                if root_e and root_e in self._list_vars:
-                    self._list_vars.remove(root_e)
-                self._move_resource(elem.name)
+                # Owned lists copy elements in; raw lists take ownership
+                # (v4.101.0 + v4.103.0 move semantics — see _do_list_push).
+                if owned_list is None:
+                    if elem.name in self._list_vars:
+                        self._list_vars.remove(elem.name)
+                    root_e = self._lroots.get(elem.name)
+                    if root_e and root_e in self._list_vars:
+                        self._list_vars.remove(root_e)
+                    self._move_resource(elem.name)
                 self._L(f"call void @__mn_list_push(ptr {la}, ptr {ep})")
             r = self._f("ll")
             self._L(f"{r} = load {LIST}, ptr {la}")
@@ -5015,12 +6103,17 @@ class LLVMTextEmitter:
             # output.)
             # v4.103.0: also drop from _list_vars so list drop-glue
             # doesn't free pushed-list buffers (List<List<T>> case).
-            if i.element.name in self._list_vars:
-                self._list_vars.remove(i.element.name)
-            root_e = self._lroots.get(i.element.name)
-            if root_e and root_e in self._list_vars:
-                self._list_vars.remove(root_e)
-            self._move_resource(i.element.name)
+            # Owned lists instead copy the element, so the caller keeps
+            # ownership and cleanup runs normally.
+            # A nominal enum can reach MIR as a struct. Its raw list stores
+            # the box pointer, so the local must transfer the box on push.
+            if i.element.name in self._boxed_slots or not _list_copy_in(i.list_val.ty):
+                if i.element.name in self._list_vars:
+                    self._list_vars.remove(i.element.name)
+                root_e = self._lroots.get(i.element.name)
+                if root_e and root_e in self._list_vars:
+                    self._list_vars.remove(root_e)
+                self._move_resource(i.element.name)
             self._ensure("__mn_list_push", VOID, ["ptr", PTR])
             # Use the SOURCE alloca directly for push (not a copy)
             if t != LIST:
@@ -5032,6 +6125,11 @@ class LLVMTextEmitter:
             r = self._f("ul")
             self._L(f"{r} = load {LIST}, ptr {a}" if t == LIST else f"{r} = load {t}, ptr {a}")
             self._put(i.dest, r, LIST)
+            # Only a push through the field itself already consumed the
+            # field's reference. A local pushed then assigned to a field
+            # still owns its own buffer and must replace the old field.
+            if src in self._borrowed_list_fields:
+                self._mutated_list_values.add(i.dest.name)
             self._lroots[i.dest.name] = root
             # Write-back to source and root aliases
             for tn in {root, src, i.list_val.name}:
@@ -5053,17 +6151,20 @@ class LLVMTextEmitter:
             ep = ea  # opaque ptr, no bitcast
             # v4.101.0 + v4.103.0 (see _do_list_push main path above):
             # move the element into the list so drop glue does not free it.
-            if i.element.name in self._list_vars:
-                self._list_vars.remove(i.element.name)
-            root_e = self._lroots.get(i.element.name)
-            if root_e and root_e in self._list_vars:
-                self._list_vars.remove(root_e)
-            self._move_resource(i.element.name)
+            if i.element.name in self._boxed_slots or not _list_copy_in(i.list_val.ty):
+                if i.element.name in self._list_vars:
+                    self._list_vars.remove(i.element.name)
+                root_e = self._lroots.get(i.element.name)
+                if root_e and root_e in self._list_vars:
+                    self._list_vars.remove(root_e)
+                self._move_resource(i.element.name)
             self._ensure("__mn_list_push", VOID, ["ptr", PTR])
             self._L(f"call void @__mn_list_push(ptr {la}, ptr {ep})")
             r = self._f("ul")
             self._L(f"{r} = load {LIST}, ptr {la}")
             self._put(i.dest, r, LIST)
+            if src in self._borrowed_list_fields:
+                self._mutated_list_values.add(i.dest.name)
             self._lroots[i.dest.name] = root
 
     # --- IndexGet ---
@@ -5123,6 +6224,19 @@ class LLVMTextEmitter:
                     tp = raw  # opaque ptr, no bitcast
                     r = self._f("el")
                     self._L(f"{r} = load {ety}, ptr {tp}")
+                    if ety == STR:
+                        # Owned snapshot: the borrow dies at the next
+                        # mutation/growth of the owning buffer.
+                        r = self._rt("__mn_str_copy", STR, [STR], [(r, STR)])
+                        self._track_copied_string(i.dest.name, r)
+                    elif ety == LIST:
+                        # Nested list lookup takes a COW reference before
+                        # the outer buffer can detach or be destroyed.
+                        held = self._alloca(LIST, "list_get_ref")
+                        self._L(f"store {LIST} {r}, ptr {held}")
+                        self._ensure("__mn_list_retain", VOID, [PTR])
+                        self._L(f"call void @__mn_list_retain(ptr {held})")
+                        self._track_container(i.dest.name, "list")
                     self._put(i.dest, r, ety)
         elif ok == TypeKind.STRING:
             r = self._rt("__mn_str_byte_at", I64, [STR, I64], [(ov, ot), (iv, it)])
@@ -5136,6 +6250,12 @@ class LLVMTextEmitter:
             tp = raw  # opaque ptr, no bitcast
             r = self._f("mv")
             self._L(f"{r} = load {ety}, ptr {tp}")
+            retained_view = self._store_map_view(i.dest.name, ov)
+            if ety == STR and not retained_view:
+                # Runtime get returns a borrow. Unproven/mutable views need an
+                # independent snapshot before an entry can be replaced/deleted.
+                r = self._rt("__mn_str_copy", STR, [STR], [(r, STR)])
+                self._track_copied_string(i.dest.name, r)
             self._put(i.dest, r, ety)
         else:
             self._put(i.dest, "null", PTR)
@@ -5146,43 +6266,24 @@ class LLVMTextEmitter:
         iv, it = self._get(i.index)
         vv, vt = self._get(i.val)
         if i.obj.ty.kind == TypeKind.LIST:
-            la = self._alloca(LIST, "lp")
-            self._L(f"store {LIST} {ov}, ptr {la}")
-            iv = self._coerce(iv, it, I64) if it != I64 else iv
-            # v5.1.0 Perf.1: inline list store for 8-byte value-type elements.
-            if _tsz(vt) == 8:
-                # Inline bounds check
-                lenp = self._f("ls.lenp")
-                self._L(f"{lenp} = getelementptr inbounds {LIST}, ptr {la}, i32 0, i32 1")
-                ln = self._f("ls.len")
-                self._L(f"{ln} = load i64, ptr {lenp}")
-                oob = self._f("ls.oob")
-                self._L(f"{oob} = icmp uge i64 {iv}, {ln}")
-                trap_lbl = f"ls.trap.{self._c}"
-                ok_lbl = f"ls.ok.{self._c}"
-                self._c += 1
-                self._L(f"br i1 {oob}, label %{trap_lbl}, label %{ok_lbl}")
-                # Trap block
-                self._blk[trap_lbl] = []
-                self._cb = trap_lbl
-                self._ensure("abort", VOID, [])
-                self._L("call void @abort()")
-                self._L("unreachable")
-                # Fast path: inline GEP + store
-                self._blk[ok_lbl] = []
-                self._cb = ok_lbl
-                dp = self._f("ls.dp")
-                self._L(f"{dp} = getelementptr inbounds {LIST}, ptr {la}, i32 0, i32 0")
-                data = self._f("ls.data")
-                self._L(f"{data} = load ptr, ptr {dp}")
-                ep = self._f("ls.ep")
-                self._L(f"{ep} = getelementptr inbounds i64, ptr {data}, i64 {iv}")
-                self._L(f"store {vt} {vv}, ptr {ep}")
+            # A set can detach a shared List. Mutate the binding's storage so
+            # later field writeback sees the new backing buffer.
+            pi = self._get_ptr(i.obj)
+            if pi is not None and pi[1] == LIST:
+                la = pi[0]
+                temporary = False
             else:
-                # Slow path: opaque call for String, structs, etc.
-                raw = self._rt("__mn_list_get", PTR, ["ptr", I64], [(la, "ptr"), (iv, I64)])
-                tp = raw  # opaque ptr, no bitcast
-                self._L(f"store {vt} {vv}, ptr {tp}")
+                la = self._alloca(LIST, "lp")
+                self._L(f"store {LIST} {ov}, ptr {la}")
+                temporary = True
+            iv = self._coerce(iv, it, I64) if it != I64 else iv
+            ea = self._alloca(vt, "es")
+            self._L(f"store {vt} {vv}, ptr {ea}")
+            self._rt("__mn_list_set", VOID, [PTR, I64, PTR], [(la, PTR), (iv, I64), (ea, PTR)])
+            if temporary:
+                updated = self._f("list.set.updated")
+                self._L(f"{updated} = load {LIST}, ptr {la}")
+                self._put(i.obj, updated, LIST)
         elif i.obj.ty.kind == TypeKind.MAP:
             ka = self._alloca(it, "ka")
             self._L(f"store {it} {iv}, ptr {ka}")
@@ -5215,13 +6316,19 @@ class LLVMTextEmitter:
         else:
             vsz = _tsz(self._rty(i.val_type))
         vtag = 1 if i.val_type.kind == TypeKind.STRING else 0
+        constructor = (
+            "__mn_map_new_copying"
+            if map_copies_inputs(i.key_type.kind, i.val_type.kind)
+            else "__mn_map_new"
+        )
         mp = self._rt(
-            "__mn_map_new",
+            constructor,
             PTR,
             [I64, I64, I64, I64],
             [(str(ksz), I64), (str(vsz), I64), (str(ktag), I64), (str(vtag), I64)],
         )
-        self._track_container(i.dest.name, "map")
+        if i.dest.name not in getattr(self, "_shared_map_owners", {}):
+            self._track_container(i.dest.name, "map")
         for kv, vv in i.pairs:
             k, kt = self._get(kv)
             v, vt = self._get(vv)
@@ -5232,6 +6339,7 @@ class LLVMTextEmitter:
             self._L(f"store {vt} {v}, ptr {va}")
             vp = va  # opaque ptr, no bitcast
             self._rt("__mn_map_set", VOID, [PTR, PTR, PTR], [(mp, PTR), (kp, PTR), (vp, PTR)])
+        self._store_shared_map(i.dest.name, mp, borrow=False)
         self._put(i.dest, mp, PTR)
 
     # --- EnumInit ---
@@ -5293,6 +6401,32 @@ class LLVMTextEmitter:
                 raw = self._f("ep")
                 self._L(f"{raw} = call ptr @malloc(i64 {psz})")
                 self._track_boxed(raw)
+                box_slot = self._last_tracked_boxed_slot
+                resources: list[tuple[tuple[int, ...], int]] = []
+                for j, pt in enumerate(ptypes):
+                    if j >= len(pflds) or (i.variant, j) in boxed:
+                        continue
+                    if pt.kind == TypeKind.STRING:
+                        resources.append(((j,), 1))
+                    elif pt.kind == TypeKind.LIST:
+                        resources.append(((j,), 2))
+                    elif pt.kind == TypeKind.MAP:
+                        resources.append(((j,), 3))
+                    elif pt.kind == TypeKind.STRUCT:
+                        name = self._res_struct(pt.type_info.name)
+                        for kind, resource_tag in (
+                            (TypeKind.STRING, 1),
+                            (TypeKind.LIST, 2),
+                            (TypeKind.MAP, 3),
+                        ):
+                            resources.extend(
+                                ((j, *path), resource_tag)
+                                for path in self._owned_struct_paths(
+                                    name, kind, actual_type=pflds[j]
+                                )
+                            )
+                if box_slot is not None and resources:
+                    self._boxed_resource_fields[box_slot] = (psty, resources)
                 tp = raw  # opaque ptr, no bitcast
                 for j, pval in enumerate(i.payload):
                     # Move semantics: payloads are consumed by the enum.
@@ -5300,16 +6434,28 @@ class LLVMTextEmitter:
                     # payload (e.g. JsonValue::Object) isn't deep-freed
                     # by the enclosing function's drop glue while it's
                     # still owned by the enum payload.
-                    if pval.name in self._list_vars:
-                        self._list_vars.remove(pval.name)
-                    if pval.name in self._map_vars:
-                        self._map_vars.remove(pval.name)
-                    self._move_resource(pval.name)
+                    if pval.name in self._boxed_slots or pval.ty.kind not in (
+                        TypeKind.STRUCT,
+                        TypeKind.STRING,
+                    ):
+                        if pval.name in self._list_vars:
+                            self._list_vars.remove(pval.name)
+                        if pval.name in self._map_vars:
+                            self._map_vars.remove(pval.name)
+                        self._move_resource(pval.name)
                     # Also check root alias (push write-backs)
                     root_name = self._lroots.get(pval.name)
-                    if root_name and root_name in self._list_vars:
+                    if (
+                        pval.ty.kind not in (TypeKind.STRUCT, TypeKind.STRING)
+                        and root_name
+                        and root_name in self._list_vars
+                    ):
                         self._list_vars.remove(root_name)
-                    if root_name and root_name in self._map_vars:
+                    if (
+                        pval.ty.kind not in (TypeKind.STRUCT, TypeKind.STRING)
+                        and root_name
+                        and root_name in self._map_vars
+                    ):
                         self._map_vars.remove(root_name)
                     # For list values, check if there's a root alloca from push
                     # write-backs (the copy alias may be stale)
@@ -5320,6 +6466,10 @@ class LLVMTextEmitter:
                         t = t_root
                     else:
                         v, t = self._get(pval)
+                    if pval.ty.kind == TypeKind.STRUCT:
+                        v = self._copy_struct_resource_fields(pval.ty, v, t)
+                    elif pval.ty.kind == TypeKind.STRING:
+                        v = self._rt("__mn_str_copy", STR, [STR], [(v, STR)])
                     fp = self._f("ef")
                     self._L(f"{fp} = getelementptr inbounds {psty}, ptr {tp}, i32 0, i32 {j}")
                     if (i.variant, j) in boxed:
@@ -5405,6 +6555,8 @@ class LLVMTextEmitter:
                 ft = self._rty(ptypes[idx])
                 val = self._unpack_from_i64(raw, ft)
                 self._put(i.dest, val, ft)
+                if i.dest.ty.kind == TypeKind.OPTION:
+                    self._borrowed_option_vars.add(i.dest.name)
                 return
             ev, et = self._get(i.enum_val)
             if self._is_ptr(et):
@@ -5432,8 +6584,12 @@ class LLVMTextEmitter:
                 r2 = self._f("puv")
                 self._L(f"{r2} = load {at}, ptr {utp}")
                 self._put(i.dest, r2, at)
+                if i.dest.ty.kind == TypeKind.OPTION:
+                    self._borrowed_option_vars.add(i.dest.name)
             else:
                 self._put(i.dest, r, ft)
+                if i.dest.ty.kind == TypeKind.OPTION:
+                    self._borrowed_option_vars.add(i.dest.name)
         else:
             # Result/Option
             ev, et = self._get(i.enum_val)
@@ -5455,18 +6611,47 @@ class LLVMTextEmitter:
                 dt = self._rty(i.dest.ty)
                 if dt == VOID:
                     dt = PTR
+                # Matching an Option projected from an enum only borrows
+                # its payload. A second match must still see the original.
+                borrowed = i.enum_val.name in self._borrowed_option_vars
+                if i.dest.ty.kind == TypeKind.STRUCT:
+                    r = self._track_struct_strings(i.dest, r, borrow=borrowed)
+                    self._track_struct_lists(i.dest, r, borrow=borrowed)
+                    self._track_struct_maps(i.dest, r, borrow=borrowed)
+                elif i.dest.ty.kind == TypeKind.STRING:
+                    if borrowed:
+                        r = self._rt("__mn_str_copy", STR, [STR], [(r, STR)])
+                    self._track_copied_string(i.dest.name, r)
                 self._put(i.dest, r, dt)
+                if i.dest.ty.kind == TypeKind.OPTION:
+                    self._borrowed_option_vars.add(i.dest.name)
             except Exception:
                 self._put(i.dest, "null", PTR)
 
     # --- Option/Result wrappers ---
     def _do_wrap_some(self, i: WrapSome) -> None:
         v, t = self._get(i.val)
+        # Some stores an enum handle inline. Transfer its payload only
+        # when the resulting Option itself is moved into a container.
+        if i.val.name in self._boxed_slots:
+            self._boxed_slots[i.dest.name] = self._boxed_slots[i.val.name]
+        if i.val.ty.kind == TypeKind.STRUCT:
+            v = self._copy_struct_resource_fields(i.val.ty, v, t)
+            self._owned_option_vars.add(i.dest.name)
+        elif i.val.ty.kind == TypeKind.STRING:
+            v = self._rt("__mn_str_copy", STR, [STR], [(v, STR)])
+            self._owned_option_vars.add(i.dest.name)
         ot = f"{{i1, {t}}}"
         s0 = self._f("ws")
         self._L(f"{s0} = insertvalue {ot} undef, i1 1, 0")
         s1 = self._f("ws")
         self._L(f"{s1} = insertvalue {ot} {s0}, {t} {v}, 1")
+        owner = self._option_owners.get(i.dest.name)
+        if owner is not None:
+            # Some already copied the resources. Track that copy exactly once.
+            self._track_struct_strings(owner, s1 if t == STR else v, borrow=False)
+            self._track_struct_lists(owner, v, borrow=False)
+            self._track_struct_maps(owner, v, borrow=False)
         self._put(i.dest, s1, ot)
 
     def _do_wrap_none(self, i: WrapNone) -> None:
@@ -5754,6 +6939,7 @@ class LLVMTextEmitter:
 
     def _do_sig_comp(self, i: SignalComputed) -> None:
         fp = "null"
+        context = "null"
         if i.compute_fn in self._sigs:
             fp = f"@{i.compute_fn}"  # function is already ptr
         nd = len(i.deps)
@@ -5769,12 +6955,29 @@ class LLVMTextEmitter:
             dp = da  # opaque ptr, no bitcast
         else:
             dp = "null"
+        if i.compute_fn in self._sigs and self._sigs[i.compute_fn][0] != VOID:
+            # Adapt the typed MIR helper to void (*)(void *out, void *context).
+            # The dependency array lives in the enclosing function's frame.
+            ty = self._sigs[i.compute_fn][0]
+            adapter = f"{fp}.apply.{len(self._globals)}"
+            lines = [f"define internal void {adapter}(ptr %out, ptr %ctx) {{", "entry:"]
+            args = []
+            for j in range(nd):
+                lines.append(f"  %p{j} = getelementptr ptr, ptr %ctx, i64 {j}")
+                lines.append(f"  %d{j} = load ptr, ptr %p{j}")
+                args.append(f"ptr %d{j}")
+            lines.append(f"  %result = call {ty} {fp}({', '.join(args)})")
+            lines.extend([f"  store {ty} %result, ptr %out", "  ret void", "}"])
+            self._globals.append("\n".join(lines))
+            fp = adapter
+            context = dp
         r = self._rt(
             "__mn_signal_computed",
             PTR,
             [PTR, PTR, PTR, I64, I64],
-            [(fp, PTR), ("null", PTR), (dp, PTR), (str(nd), I64), (str(i.val_size), I64)],
+            [(fp, PTR), (context, PTR), (dp, PTR), (str(nd), I64), (str(i.val_size), I64)],
         )
+        self._track_container(i.dest.name, "signal")
         self._put(i.dest, r, PTR)
 
     def _do_sig_sub(self, i: SignalSubscribe) -> None:
@@ -6079,8 +7282,8 @@ class LLVMTextEmitter:
             self._rt("__mn_str_println", VOID, [STR], [(mv, STR)])
         else:
             self._printf(f"assertion failed at {i.filename}:{i.line}\\n", [])
-        self._ensure("exit", VOID, [I64])
-        self._L("call void @exit(i64 1)")
+        self._ensure("exit", VOID, [I32])
+        self._L("call void @exit(i32 1)")
         self._L("unreachable")
         # pass block
         self._blk[pb] = []

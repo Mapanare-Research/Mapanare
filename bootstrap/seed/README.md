@@ -27,9 +27,13 @@ Future: `darwin-arm64/`, `windows-x64/`.
 
 ```bash
 bash scripts/build_from_seed.sh
+# Also compare stage 2 and stage 3 LLVM and assemble all golden programs.
+bash scripts/build_from_seed.sh --verify
 ```
 
-Requirements: `gcc`, `llvm` (llvm-as, llc). No Python.
+The Linux build needs GCC and Clang. Verification also requires `llvm-as`.
+Run either command from the repository root. The script keeps the previous
+`./mnc` until the new compiler passes its smoke test and any requested verification.
 
 ## Updating the Seed
 
@@ -85,10 +89,10 @@ cd bootstrap/seed/linux-x86_64
 sha256sum -c mnc.sha256
 ```
 
-## Security
+## Reproducibility
 
-The seed binary is built from the exact source in `mapanare/self/`. The
-three-stage fixed-point verification (`verify_fixed_point.sh`) proves that
-the seed faithfully represents the source: compiling the source with the
-seed produces an identical compiler, which in turn produces an identical
-compiler again.
+The fixed-point check compares LLVM emitted by successive compilers for the
+same source. Executable hashes may differ with the linker, build flags and
+stripping. The [repair record](../../docs/audits/2026-12-16/REMEDIATION.md)
+records the compiler source, runtime, and reference output hashes, including
+the independent Python bootstrap.

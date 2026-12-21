@@ -1,0 +1,12 @@
+// Application order is launcher order. Use consecutive indices starting at zero.
+import registry { AppQuery, application, configured_app }
+
+pub fn visit_app(index: Int, operation: Int, x: Int, y: Int) -> Int:
+    let query: AppQuery = new AppQuery { id: 1000 + index, operation: operation, x: x, y: y }
+    if index == 0:
+        return configured_app(query, "Faro", "faro", "faro", "http://127.0.0.1:65442/", "http://127.0.0.1:65442/", 900, 1)
+    if index == 1:
+        return configured_app(query, "PhotoCraft", "photocraft", "ai.storyteller.photocraft", "http://127.0.0.1:65443/", "http://127.0.0.1:65443/editor/", 760, 2)
+    if index == 2:
+        return application(query, "Clock", "xclock", "http://127.0.0.1:65444/vela-clock.html", 160)
+    return 0

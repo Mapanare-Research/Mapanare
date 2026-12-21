@@ -1,0 +1,24 @@
+// The catalog passes literals directly to the current host. Each query returns
+// an integer so the freestanding WebAssembly shell needs no string allocator.
+extern "C" fn describe_app(id: Int, role: Int, title: String, executable: String, window_class: String, web_url: String) -> Int
+extern "C" fn element(action: Int, x: Int, y: Int, width: Int, height: Int, bg: Int, ink: Int, size: Int, caption: String) -> Int
+extern "C" fn open_url(url: String) -> Int
+
+pub struct AppQuery:
+    id: Int,
+    operation: Int,
+    x: Int,
+    y: Int
+
+pub fn application(query: AppQuery, title: String, executable: String, web_url: String, minimum_width: Int) -> Int:
+    return configured_app(query, title, executable, executable, web_url, web_url, minimum_width, 0)
+
+pub fn configured_app(query: AppQuery, title: String, executable: String, window_class: String, web_url: String, standalone_url: String, minimum_width: Int, role: Int) -> Int:
+    if query.operation == 1:
+        describe_app(query.id, role, title, executable, window_class, web_url)
+        return role
+    if query.operation == 2:
+        return element(query.id, query.x, query.y, 182, 36, 0x303749, 0xf2f5fc, 14, title)
+    if query.operation == 3:
+        return open_url(standalone_url)
+    return minimum_width

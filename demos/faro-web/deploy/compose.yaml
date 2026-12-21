@@ -1,0 +1,38 @@
+name: faro-web
+services:
+  gateway:
+    image: faro-web:hosted
+    build: .
+    restart: unless-stopped
+    environment:
+      FARO_PUBLIC_ORIGIN: https://${FARO_HOST:?Set FARO_HOST}
+    read_only: true
+    tmpfs:
+      - /tmp:size=128m,mode=1777,nosuid,nodev,noexec
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    pids_limit: 128
+    mem_limit: 768m
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8080/healthz',timeout=3).read()"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+  edge:
+    image: caddy:2
+    restart: unless-stopped
+    environment:
+      FARO_HOST: ${FARO_HOST:?Set FARO_HOST}
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - certificates:/data
+      - caddy_config:/config
+    depends_on:
+      gateway:
+        condition: service_healthy
+volumes:
+  certificates:
+  caddy_config:

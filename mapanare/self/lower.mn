@@ -285,13 +285,8 @@ fn register_struct(st: LowerState, data: StructDefData) -> LowerState:
             let mut sf_lst: List<StructFieldInfo> = s.struct_fields
             sf_lst.push(sfi)
             s.struct_fields = sf_lst
-            // Own.1 (v5.1.3): clear moved-ownership locals.
-            // Mirrors Cb.7 pattern at monomorphize sites (lines 1795-1798).
-            // fields/field_names/field_types ownership moved into module via
-            // info and sfi. Zero headers so future drop-glue won't double-free.
-            fields = []
-            field_names = []
-            field_types = []
+            // The registered structs now refer to these list buffers.
+            // Rebinding a local would release the buffer underneath them.
             return s
         let field: StructField = data.fields[i]
         let fty: MIRType = lower_resolve_type_checked(s, field.type_annotation)
@@ -316,12 +311,9 @@ fn register_enum(st: LowerState, data: EnumDefData) -> LowerState:
             let mut ev_lst: List<EnumVariantNames> = s.enum_variants
             ev_lst.push(evn)
             s.enum_variants = ev_lst
-            // Own.1 (v5.1.3): clear moved-ownership locals.
-            // Mirrors Cb.7 pattern at monomorphize sites (lines 1997-1998).
-            // variants/variant_names ownership moved into module via
-            // info and evn. Zero headers so future drop-glue won't double-free.
-            variants = []
-            variant_names = []
+            // The lists are now reachable through info and evn. Rebinding
+            // either local would release its old buffer while the struct
+            // still points into it. These values transfer with the structs.
             return s
         let variant: EnumVariant = data.variants[i]
         let mut payload_types: List<MIRType> = []
@@ -449,6 +441,7 @@ fn lower_fn(st: LowerState, fn_def: FnDefData, name_prefix: String) -> LowerStat
 
     // Save state
     let prev_fn: Option<MIRFunction> = st.current_fn
+    let prev_fn_ret: MIRType = st.current_fn_ret
     let prev_block_idx: Int = st.current_block_idx
     let prev_tmp: Int = st.tmp_counter
     let prev_blk_cnt: Int = st.block_counter
@@ -457,6 +450,7 @@ fn lower_fn(st: LowerState, fn_def: FnDefData, name_prefix: String) -> LowerStat
 
     let mut s: LowerState = st
     s.current_fn = Some(mir_fn)
+    s.current_fn_ret = ret_type
     s.tmp_counter = 0
     s.block_counter = 0
     // v5.20.1 Te.5.F — reset synthesized-base counter per fn so
@@ -495,6 +489,7 @@ fn lower_fn(st: LowerState, fn_def: FnDefData, name_prefix: String) -> LowerStat
 
     // Restore state
     s.current_fn = prev_fn
+    s.current_fn_ret = prev_fn_ret
     s.current_block_idx = prev_block_idx
     s.tmp_counter = prev_tmp
     s.block_counter = prev_blk_cnt
@@ -772,6 +767,11 @@ fn lower_let(st_in: LowerState, name: String, mutable: Bool, type_ann: Option<Ty
             if hint_ty.kind == TK_ENUM():
                 if hint_ty.name != "":
                     st_hint.expected_enum_name = hint_ty.name
+            // Empty MapLit with a Map<K, V> annotation: thread the annotation
+            // through lower_map so it emits the right key/value types without
+            // a post-hoc instruction patch (which is unsafe in this ownership model).
+            if expr_kind(value) == "map_lit" && len(expr_map_entries(value)) == 0:
+                st_hint.map_type_hint = type_ann
         _ => {}
     let r: LowerResult = lower_expr(st_hint, value)
     let mut s: LowerState = r.state
@@ -783,7 +783,10 @@ fn lower_let(st_in: LowerState, name: String, mutable: Bool, type_ann: Option<Ty
         let last_e: LambdaEntry = s.lambda_vars[num_lv - 1]
         if last_e.var_name == "":
             let updated: LambdaEntry = new_lambda_entry(name, last_e.fn_name)
-            s.lambda_vars[num_lv - 1] = updated
+            // Indexed assignment can detach the list from its shared buffer.
+            let mut bindings: List<LambdaEntry> = s.lambda_vars
+            bindings[num_lv - 1] = updated
+            s.lambda_vars = bindings
 
     // Prefer the declared type annotation over the expression's inferred type.
     // This is critical: function calls return mir_unknown(), but the declared
@@ -929,23 +932,29 @@ fn lower_for_map(st: LowerState, var_name: String, map_val: Value, body: Block) 
     s = emit_instr(s, Instruction::Store(var_addr.value, key_r.value))
     s = define_var(s, var_name, var_addr.value, false)
 
+    // Advance the hidden counter after binding the current key, before any
+    // user control flow can continue to the header and skip the increment.
+    let one_r: LowerResult = make_value(s, mir_int(), "mapfor_one")
+    s = one_r.state
+    s = emit_instr(s, Instruction::Const(one_r.value, mir_int(), "1"))
+    let inc_r: LowerResult = make_value(s, mir_int(), "mapfor_inc")
+    s = inc_r.state
+    s = emit_instr(s, Instruction::BinOp(inc_r.value, BinOpKind::Add, idx_val.value, one_r.value))
+    s = emit_instr(s, Instruction::Store(counter_addr, inc_r.value))
+
+    let old_header: String = s.loop_header_label
+    let old_exit: String = s.loop_exit_label
+    s.loop_header_label = header_label
+    s.loop_exit_label = exit_label
     s = lower_push_scope(s)
     let body_result: LowerResult = lower_block(s, body)
     s = body_result.state
     s = lower_pop_scope(s)
+    s.loop_header_label = old_header
+    s.loop_exit_label = old_exit
 
-    // Increment counter, jump to header
+    // Normal fallthrough and continue both resume at the header.
     if !current_block_terminated(s):
-        let inc_i: LowerResult = make_value(s, mir_int(), "mapfor_ci")
-        s = inc_i.state
-        s = emit_instr(s, Instruction::Load(inc_i.value, counter_addr))
-        let one_r: LowerResult = make_value(s, mir_int(), "mapfor_one")
-        s = one_r.state
-        s = emit_instr(s, Instruction::Const(one_r.value, mir_int(), "1"))
-        let inc_r: LowerResult = make_value(s, mir_int(), "mapfor_inc")
-        s = inc_r.state
-        s = emit_instr(s, Instruction::BinOp(inc_r.value, BinOpKind::Add, inc_i.value, one_r.value))
-        s = emit_instr(s, Instruction::Store(counter_addr, inc_r.value))
         s = emit_instr(s, Instruction::Jump(header_label))
 
     s = set_block(s, exit_idx)
@@ -1030,6 +1039,17 @@ fn lower_for(st: LowerState, var_name: String, iterable: Expr, body: Block) -> L
     s = emit_instr(s, Instruction::Store(loop_addr_r.value, cur_i.value))
     s = define_var(s, var_name, loop_addr_r.value, false)
 
+    // The visible loop variable keeps the current value. Advance only the
+    // hidden counter now, so every path through the user body (including
+    // continue) makes progress without changing the loop's block layout.
+    let inc_val: LowerResult = make_value(s, mir_int(), "for_inc")
+    s = inc_val.state
+    let one_r: LowerResult = make_value(s, mir_int(), "one")
+    s = one_r.state
+    s = emit_instr(s, Instruction::Const(one_r.value, mir_int(), "1"))
+    s = emit_instr(s, Instruction::BinOp(inc_val.value, BinOpKind::Add, cur_i.value, one_r.value))
+    s = emit_instr(s, Instruction::Store(counter_addr, inc_val.value))
+
     let old_header2: String = s.loop_header_label
     let old_exit2: String = s.loop_exit_label
     s.loop_header_label = header_label
@@ -1041,18 +1061,8 @@ fn lower_for(st: LowerState, var_name: String, iterable: Expr, body: Block) -> L
     s.loop_header_label = old_header2
     s.loop_exit_label = old_exit2
 
-    // Increment counter and jump back to header
+    // Normal fallthrough and continue both resume at the header.
     if !current_block_terminated(s):
-        let inc_val: LowerResult = make_value(s, mir_int(), "for_inc")
-        s = inc_val.state
-        let inc_i: LowerResult = make_value(s, mir_int(), "for_ci")
-        s = inc_i.state
-        s = emit_instr(s, Instruction::Load(inc_i.value, counter_addr))
-        let one_r: LowerResult = make_value(s, mir_int(), "one")
-        s = one_r.state
-        s = emit_instr(s, Instruction::Const(one_r.value, mir_int(), "1"))
-        s = emit_instr(s, Instruction::BinOp(inc_val.value, BinOpKind::Add, inc_i.value, one_r.value))
-        s = emit_instr(s, Instruction::Store(counter_addr, inc_val.value))
         s = emit_instr(s, Instruction::Jump(header_label))
 
     // Exit block
@@ -1593,6 +1603,8 @@ fn lower_call(st: LowerState, callee: Expr, arg_exprs: List<Expr>) -> LowerResul
 
     // Dispatch on callee type
     let ck: String = expr_kind(callee)
+    if ck == "type_apply":
+        return lower_type_applied_call(s, callee, args)
     if ck == "ident":
         return lower_call_by_name(s, expr_ident_name(callee), args)
     if ck == "field_access":
@@ -1678,6 +1690,8 @@ fn mangle_generic_name(base: String, arg_types: List<MIRType>) -> String:
             if tk == TK_RESULT(): result = result + "Result"
             if tk == TK_VOID(): result = result + "Void"
             if tk == TK_UNKNOWN(): result = result + "Unknown"
+            if len(arg_types[i].args) > 0:
+                result = result + "_of_" + mangle_generic_name("", arg_types[i].args) + "_end"
             i = i + 1
     result
 
@@ -1709,20 +1723,156 @@ fn infer_type_args_from_call(gfn: FnDefData, arg_types: List<MIRType>) -> List<M
 
 fn substitute_type_annotation(ann: Option<TypeExpr>, type_params: List<String>, concrete: List<MIRType>) -> Option<TypeExpr>:
     match ann:
-        Some(te) =>:
-            let te_name: String = type_expr_name(te)
-            let mut i: Int = 0
-            for _ in 0..20:
-                if i < len(type_params):
-                    if type_params[i] == te_name:
-                        if i < len(concrete):
-                            // Replace with concrete type name
-                            let mut cname: String = concrete[i].name
-                            if cname == "": cname = kind_to_type_name(concrete[i].kind)
-                            return Some(TypeExpr::Named(cname))
-                    i = i + 1
-            return ann
+        Some(te) => return Some(specialize_type_expr(te, type_params, concrete))
         _ => return none
+
+fn concrete_type_expr(ty: MIRType) -> TypeExpr:
+    let mut name: String = ty.name
+    if name == "": name = kind_to_type_name(ty.kind)
+    if len(ty.args) == 0: return TypeExpr::Named(name)
+    let mut args: List<TypeExpr> = []
+    for i in 0..len(ty.args): args.push(concrete_type_expr(ty.args[i]))
+    return TypeExpr::Generic(name, args)
+
+fn specialize_types(items: List<TypeExpr>, names: List<String>, types: List<MIRType>) -> List<TypeExpr>:
+    let mut result: List<TypeExpr> = []
+    for i in 0..len(items): result.push(specialize_type_expr(items[i], names, types))
+    return result
+
+fn specialize_type_expr(te: TypeExpr, names: List<String>, types: List<MIRType>) -> TypeExpr:
+    match te:
+        Named(name) =>:
+            for i in 0..len(names):
+                if names[i] == name && i < len(types): return concrete_type_expr(types[i])
+            return te
+        Generic(name, args) => return TypeExpr::Generic(name, specialize_types(args, names, types))
+        FnTy(args, ret) => return TypeExpr::FnTy(specialize_types(args, names, types), specialize_type_expr(ret, names, types))
+        TensorTy(elem, shape) => return TypeExpr::TensorTy(specialize_type_expr(elem, names, types), specialize_exprs(shape, names, types))
+        _ => return te
+
+fn specialize_exprs(items: List<Expr>, names: List<String>, types: List<MIRType>) -> List<Expr>:
+    let mut result: List<Expr> = []
+    for i in 0..len(items): result.push(specialize_expr(items[i], names, types))
+    return result
+
+fn specialize_expr_opt(item: Option<Expr>, names: List<String>, types: List<MIRType>) -> Option<Expr>:
+    match item:
+        Some(e) => return Some(specialize_expr(e, names, types))
+        _ => return none
+
+fn specialize_params(items: List<Param>, names: List<String>, types: List<MIRType>) -> List<Param>:
+    let mut result: List<Param> = []
+    for i in 0..len(items):
+        let p: Param = items[i]
+        result.push(new Param { span: p.span, name: p.name, type_annotation: substitute_type_annotation(p.type_annotation, names, types) })
+    return result
+
+fn specialize_block(body: Block, names: List<String>, types: List<MIRType>) -> Block:
+    let mut stmts: List<Stmt> = []
+    for i in 0..len(body.stmts): stmts.push(specialize_stmt(body.stmts[i], names, types))
+    return new Block { span: body.span, stmts: stmts }
+
+fn specialize_block_opt(body: Option<Block>, names: List<String>, types: List<MIRType>) -> Option<Block>:
+    match body:
+        Some(b) => return Some(specialize_block(b, names, types))
+        _ => return none
+
+fn specialize_else(body: Option<ElseClause>, names: List<String>, types: List<MIRType>) -> Option<ElseClause>:
+    match body:
+        Some(ec) =>:
+            match ec:
+                ElseBlock(b) => return Some(ElseClause::ElseBlock(specialize_block(b, names, types)))
+                ElseIf(c, b, e) => return Some(ElseClause::ElseIf(specialize_expr(c, names, types), specialize_block(b, names, types), specialize_else(e, names, types)))
+                _ => return body
+        _ => return none
+
+fn specialize_stmt(stmt: Stmt, names: List<String>, types: List<MIRType>) -> Stmt:
+    match stmt:
+        Let(n, m, t, v) => return Stmt::Let(n, m, substitute_type_annotation(t, names, types), specialize_expr(v, names, types))
+        ExprStmt(e) => return Stmt::ExprStmt(specialize_expr(e, names, types))
+        Return(e) => return Stmt::Return(specialize_expr_opt(e, names, types))
+        For(n, e, b) => return Stmt::For(n, specialize_expr(e, names, types), specialize_block(b, names, types))
+        While(e, b) => return Stmt::While(specialize_expr(e, names, types), specialize_block(b, names, types))
+        Assert(e, msg) => return Stmt::Assert(specialize_expr(e, names, types), msg)
+        SignalDecl(n, m, t, v, c) => return Stmt::SignalDecl(n, m, substitute_type_annotation(t, names, types), specialize_expr(v, names, types), c)
+        StreamDecl(n, t, v) => return Stmt::StreamDecl(n, substitute_type_annotation(t, names, types), specialize_expr(v, names, types))
+        LetDestructure(p, m, t, v) => return Stmt::LetDestructure(p, m, substitute_type_annotation(t, names, types), specialize_expr(v, names, types))
+        LetElse(p, e, b) => return Stmt::LetElse(p, specialize_expr(e, names, types), specialize_block(b, names, types))
+        WhileLet(p, e, b) => return Stmt::WhileLet(p, specialize_expr(e, names, types), specialize_block(b, names, types))
+        _ => return stmt
+
+fn specialize_fields(items: List<FieldInit>, names: List<String>, types: List<MIRType>) -> List<FieldInit>:
+    let mut result: List<FieldInit> = []
+    for i in 0..len(items):
+        let f: FieldInit = items[i]
+        result.push(new FieldInit { span: f.span, name: f.name, value: specialize_expr(f.value, names, types) })
+    return result
+
+fn specialize_expr(expr: Expr, names: List<String>, types: List<MIRType>) -> Expr:
+    match expr:
+        Binary(l, op, r) => return Expr::Binary(specialize_expr(l, names, types), op, specialize_expr(r, names, types))
+        Unary(op, e) => return Expr::Unary(op, specialize_expr(e, names, types))
+        Call(c, args) => return Expr::Call(specialize_expr(c, names, types), specialize_exprs(args, names, types))
+        TypeApply(c, args) => return Expr::TypeApply(specialize_expr(c, names, types), specialize_types(args, names, types))
+        MethodCall(o, n, args) => return Expr::MethodCall(specialize_expr(o, names, types), n, specialize_exprs(args, names, types))
+        FieldAccess(o, n) => return Expr::FieldAccess(specialize_expr(o, names, types), n)
+        Index(o, i) => return Expr::Index(specialize_expr(o, names, types), specialize_expr(i, names, types))
+        TensorIndex(o, items) => return Expr::TensorIndex(specialize_expr(o, names, types), specialize_exprs(items, names, types))
+        TensorSlice(o, items) =>:
+            let mut result: List<IndexItem> = []
+            for i in 0..len(items):
+                let item: IndexItem = items[i]
+                result.push(new IndexItem { kind: item.kind, expr: specialize_expr(item.expr, names, types), start: specialize_expr(item.start, names, types), end: specialize_expr(item.end, names, types), step: specialize_expr(item.step, names, types) })
+            return Expr::TensorSlice(specialize_expr(o, names, types), result)
+        Pipe(l, r) => return Expr::Pipe(specialize_expr(l, names, types), specialize_expr(r, names, types))
+        Range(l, r, inc) => return Expr::Range(specialize_expr(l, names, types), specialize_expr(r, names, types), inc)
+        Lambda(params, body) =>:
+            let ps: List<Param> = specialize_params(params, names, types)
+            match body:
+                ExprBody(e) => return Expr::Lambda(ps, LambdaBody::ExprBody(specialize_expr(e, names, types)))
+                BlockBody(b) => return Expr::Lambda(ps, LambdaBody::BlockBody(specialize_block(b, names, types)))
+                _ => return expr
+        Spawn(c, args) => return Expr::Spawn(specialize_expr(c, names, types), specialize_exprs(args, names, types))
+        Sync(e) => return Expr::Sync(specialize_expr(e, names, types))
+        Send(l, r) => return Expr::Send(specialize_expr(l, names, types), specialize_expr(r, names, types))
+        ErrorProp(e) => return Expr::ErrorProp(specialize_expr(e, names, types))
+        ListLit(items) => return Expr::ListLit(specialize_exprs(items, names, types))
+        TensorLit(items, shape) => return Expr::TensorLit(specialize_exprs(items, names, types), shape)
+        MapLit(items) =>:
+            let mut result: List<MapEntry> = []
+            for i in 0..len(items):
+                result.push(new MapEntry { key: specialize_expr(items[i].key, names, types), value: specialize_expr(items[i].value, names, types) })
+            return Expr::MapLit(result)
+        Construct(n, fields) => return Expr::Construct(n, specialize_fields(fields, names, types))
+        ConstructUpdate(n, fields, base) => return Expr::ConstructUpdate(n, specialize_fields(fields, names, types), specialize_expr(base, names, types))
+        SomeWrap(e) => return Expr::SomeWrap(specialize_expr(e, names, types))
+        OkWrap(e) => return Expr::OkWrap(specialize_expr(e, names, types))
+        ErrWrap(e) => return Expr::ErrWrap(specialize_expr(e, names, types))
+        SignalVal(e, c) => return Expr::SignalVal(specialize_expr(e, names, types), c)
+        Assign(l, op, r) => return Expr::Assign(specialize_expr(l, names, types), op, specialize_expr(r, names, types))
+        If(c, b, e) => return Expr::If(specialize_expr(c, names, types), specialize_block(b, names, types), specialize_else(e, names, types))
+        IfLet(p, e, b, alt) => return Expr::IfLet(p, specialize_expr(e, names, types), specialize_block(b, names, types), specialize_block_opt(alt, names, types))
+        Match(e, arms) =>:
+            let mut result: List<MatchArm> = []
+            for i in 0..len(arms):
+                let arm: MatchArm = arms[i]
+                let mut body: MatchArmBody = arm.body
+                match arm.body:
+                    ExprBody(v) => body = MatchArmBody::ExprBody(specialize_expr(v, names, types))
+                    BlockBody(b) => body = MatchArmBody::BlockBody(specialize_block(b, names, types))
+                    _ => {}
+                result.push(new MatchArm { span: arm.span, pattern: arm.pattern, body: body, guard: specialize_expr_opt(arm.guard, names, types) })
+            return Expr::Match(specialize_expr(e, names, types), result)
+        Await(e) => return Expr::Await(specialize_expr(e, names, types))
+        Comprehension(k, e, key, val, clauses) =>:
+            let mut result: List<CompClause> = []
+            for i in 0..len(clauses):
+                let c: CompClause = clauses[i]
+                result.push(new CompClause { span: c.span, target: c.target, iter: specialize_expr(c.iter, names, types), conditions: specialize_exprs(c.conditions, names, types) })
+            return Expr::Comprehension(k, specialize_expr_opt(e, names, types), specialize_expr_opt(key, names, types), specialize_expr_opt(val, names, types), result)
+        InterpString(parts) => return Expr::InterpString(specialize_exprs(parts, names, types))
+        ChainedCmp(items, ops) => return Expr::ChainedCmp(specialize_exprs(items, names, types), ops)
+        _ => return expr
 
 fn specialize_fn(gfn: FnDefData, mangled: String, type_params: List<String>, concrete: List<MIRType>) -> FnDefData:
     // Build new params with substituted type annotations
@@ -1738,7 +1888,8 @@ fn specialize_fn(gfn: FnDefData, mangled: String, type_params: List<String>, con
     // Substitute return type
     let new_ret: Option<TypeExpr> = substitute_type_annotation(gfn.return_type, type_params, concrete)
     let empty_tp: List<String> = []
-    return new_fn_def_data(gfn.span, mangled, gfn.public, empty_tp, new_params, new_ret, gfn.body, gfn.decorators)
+    let body: Block = specialize_block(gfn.body, type_params, concrete)
+    return new_fn_def_data(gfn.span, mangled, gfn.public, empty_tp, new_params, new_ret, body, gfn.decorators)
 
 fn is_already_specialized(st: LowerState, mangled: String) -> Bool:
     // Check if __ret__mangled exists in lambda_vars
@@ -1759,24 +1910,62 @@ fn try_monomorphize_call(st: LowerState, fn_name: String, args: List<Value>) -> 
                     arg_types.push(args[ai].ty)
                     ai = ai + 1
             let concrete: List<MIRType> = infer_type_args_from_call(gfn, arg_types)
-            let mangled: String = mangle_generic_name(fn_name, concrete)
-
-            let mut s: LowerState = st
-            if !is_already_specialized(s, mangled):
-                // Specialize and lower the function
-                let specialized: FnDefData = specialize_fn(gfn, mangled, gfn.type_params, concrete)
-                s = lower_fn(s, specialized, "")
-
-            // Look up return type and emit call
-            let ret_key: String = "__ret__" + mangled
-            let ret_ty: MIRType = decode_ret_type(unwrap_or_default(find_lambda(s, ret_key), ""))
-
-            let dr: LowerResult = make_value(s, ret_ty, "t")
-            let s2: LowerState = emit_instr(dr.state, Instruction::Call(dr.value, mangled, args))
-            return new_lower_result(dr.value, s2)
+            return lower_specialized_call(st, gfn, args, concrete)
         _ =>:
             // Not a generic function — return sentinel
             return new_lower_result(void_value(), st)
+
+fn lower_specialized_call(st: LowerState, gfn: FnDefData, args: List<Value>, concrete: List<MIRType>) -> LowerResult:
+    let mangled: String = mangle_generic_name(gfn.name, concrete)
+    let specialized: FnDefData = specialize_fn(gfn, mangled, gfn.type_params, concrete)
+    let mut s: LowerState = st
+    if !is_already_specialized(s, mangled):
+        // Register before lowering the body, so recursion and repeated calls
+        // reuse one instantiation rather than emitting duplicate definitions.
+        s = register_definition(s, Definition::FnDef(specialized))
+        s = lower_fn(s, specialized, "")
+    let ret_ty: MIRType = resolve_return_type_checked(s, specialized.return_type)
+    let dr: LowerResult = make_value(s, ret_ty, "t")
+    let result: LowerState = emit_instr(dr.state, Instruction::Call(dr.value, mangled, args))
+    return new_lower_result(dr.value, result)
+
+fn lower_type_applied_call(st: LowerState, applied: Expr, args: List<Value>) -> LowerResult:
+    let callee: Expr = expr_type_apply_callee(applied)
+    let mut name: String = expr_ident_name(callee)
+    if expr_kind(callee) == "namespace_access": name = expr_ns_member(callee)
+    let annotations: List<TypeExpr> = expr_type_apply_args(applied)
+    if name == "__struct_meta" && len(annotations) == 1:
+        return lower_native_struct_meta(st, type_expr_name(annotations[0]))
+    let mut concrete: List<MIRType> = []
+    for i in 0..len(annotations): concrete.push(lower_resolve_type_checked(st, annotations[i]))
+    let generic_fn: Option<FnDefData> = find_generic_fn(st, name)
+    match generic_fn:
+        Some(gfn) => return lower_specialized_call(st, gfn, args, concrete)
+        _ => return new_lower_result(void_value(), st)
+
+fn native_schema_type(ty: MIRType) -> String:
+    if ty.kind == TK_INT(): return "integer"
+    if ty.kind == TK_FLOAT(): return "number"
+    if ty.kind == TK_BOOL(): return "boolean"
+    if ty.kind == TK_LIST(): return "array"
+    if ty.kind == TK_OPTION() && len(ty.args) > 0: return native_schema_type(ty.args[0])
+    return "string"
+
+fn lower_native_struct_meta(st: LowerState, name: String) -> LowerResult:
+    let mut props: List<String> = []
+    let mut required: List<String> = []
+    for struct_idx in 0..len(st.struct_fields):
+        let info: StructFieldInfo = st.struct_fields[struct_idx]
+        if info.name == name:
+            for fi in 0..len(info.field_names):
+                let field: String = "\"" + info.field_names[fi] + "\""
+                let ty: MIRType = info.field_types[fi]
+                props.push(field + ": {\"type\": \"" + native_schema_type(ty) + "\"}")
+                if ty.kind != TK_OPTION(): required.push(field)
+    let schema: String = "{\"type\": \"object\", \"properties\": {" + join(", ", props) + "}, \"required\": [" + join(", ", required) + "]}"
+    let dest: LowerResult = make_value(st, mir_string(), "schema")
+    let s: LowerState = emit_instr(dest.state, Instruction::Const(dest.value, mir_string(), schema))
+    return new_lower_result(dest.value, s)
 
 fn find_type_param_index(type_params: List<String>, name: String) -> Int:
     let mut i: Int = 0
@@ -1852,10 +2041,9 @@ fn try_monomorphize_struct(st: LowerState, struct_name: String, args: List<Value
                 let mut sf_lst: List<StructFieldInfo> = s.struct_fields
                 sf_lst.push(sfi)
                 s.struct_fields = sf_lst
-                // Cb.7 (v4.144.0): clear moved-ownership locals.
-                fields = []
-                field_names = []
-                field_types = []
+                // The new StructInfo and StructFieldInfo refer to these
+                // buffers. Rebinding a local would release the buffer
+                // while the registered metadata still references it.
 
                 // Monomorphize generic impl methods for this struct
                 s = monomorphize_impl_methods(s, struct_name, mangled, gs.type_params, concrete)
@@ -1868,10 +2056,11 @@ fn try_monomorphize_struct(st: LowerState, struct_name: String, args: List<Value
                     pi = pi + 1
             let struct_ty: MIRType = mir_struct(mangled)
             let dr: LowerResult = make_value(s, struct_ty, "t")
-            let s2: LowerState = emit_instr(dr.state, Instruction::StructInit(dr.value, struct_ty, init_pairs))
-            // v5.4.4 — StructInit takes ownership of each field value.
-            let s3: LowerState = emit_move_fields(s2, init_pairs)
-            return new_lower_result(dr.value, s3)
+                        let s2: LowerState = emit_instr(dr.state, Instruction::StructInit(dr.value, struct_ty, init_pairs))
+            // v5.6.13 -- The LLVM backend retains List/Map fields directly
+            // and releases source locals via drop glue, matching the Python
+            // bootstrap lowerer. No explicit Move instructions are emitted.
+            return new_lower_result(dr.value, s2)
         _ => return new_lower_result(void_value(), st)
 
 fn monomorphize_impl_methods(st: LowerState, base_name: String, mangled: String, type_params: List<String>, concrete: List<MIRType>) -> LowerState:
@@ -2016,12 +2205,8 @@ fn try_monomorphize_enum(st: LowerState, variant_name: String, args: List<Value>
                         let mut ev_lst: List<EnumVariantNames> = s.enum_variants
                         ev_lst.push(evn)
                         s.enum_variants = ev_lst
-                        // Ownership of the specialized enum metadata has moved
-                        // into the returned state. Clear the local list headers
-                        // so the function epilogue does not free the same
-                        // buffers while the emitter still needs them.
-                        new_variants = []
-                        new_variant_names = []
+                        // The metadata structs refer to these list buffers.
+                        // Rebinding here would release the live buffers.
 
                     // Emit EnumInit with mangled type name
                     let enum_ty: MIRType = mir_enum(mangled)
@@ -2219,13 +2404,14 @@ fn lower_call_by_name(st: LowerState, fn_name: String, args: List<Value>) -> Low
             return new_lower_result(dr_some.value, s_some2)
     if fn_name == "Ok":
         if len(args) == 1:
-            // Use the function's return type (with generic args) if available
+            // Use the function's return type (with generic args) if available.
+            // v5.6.13: read the cached return type directly; destructuring
+            // `st.current_fn` here triggers the same native-compiler lifetime-
+            // ordering bug that `get_current_fn_ret_type` was introduced to
+            // avoid (double-free when the Result contains a struct).
             let mut res_ty_ok: MIRType = mir_result()
-            match st.current_fn:
-                Some(cf) =>:
-                    if cf.return_type.kind == TK_RESULT():
-                        res_ty_ok = cf.return_type
-                _ => {}
+            if st.current_fn_ret.kind == TK_RESULT():
+                res_ty_ok = st.current_fn_ret
             // Eu.2 (v5.26.1): if no enclosing Result type was found, default
             // args to <ok_arg_ty, String> mirroring mapanare/lower.py:2398.
             // Without this, dest.ty.args is empty and emit_wrap_ok's outer
@@ -2242,12 +2428,11 @@ fn lower_call_by_name(st: LowerState, fn_name: String, args: List<Value>) -> Low
             return new_lower_result(dr_ok.value, s_ok2)
     if fn_name == "Err":
         if len(args) == 1:
+            // v5.6.13: use cached return type to avoid destructuring
+            // `st.current_fn` (see Ok branch above).
             let mut res_ty_err: MIRType = mir_result()
-            match st.current_fn:
-                Some(cf) =>:
-                    if cf.return_type.kind == TK_RESULT():
-                        res_ty_err = cf.return_type
-                _ => {}
+            if st.current_fn_ret.kind == TK_RESULT():
+                res_ty_err = st.current_fn_ret
             // Eu.2 (v5.26.1): default args to <Int, err_arg_ty> when no
             // enclosing Result type. Mirrors mapanare/lower.py:2411.
             if len(res_ty_err.args) < 2:
@@ -2281,9 +2466,9 @@ fn lower_call_by_name(st: LowerState, fn_name: String, args: List<Value>) -> Low
                         fi = fi + 1
             let dr_new: LowerResult = make_value(st, struct_ty, "t")
             let s_new: LowerState = emit_instr(dr_new.state, Instruction::StructInit(dr_new.value, struct_ty, field_pairs))
-            // v5.4.4 — StructInit takes ownership of each field value.
-            let s_new2: LowerState = emit_move_fields(s_new, field_pairs)
-            return new_lower_result(dr_new.value, s_new2)
+            // v5.6.13 — emitter retains List/Map fields; source locals are
+            // released by drop glue, so do not clear them here.
+            return new_lower_result(dr_new.value, s_new)
 
     // Check if it's a generic enum variant constructor (monomorphize on demand)
     if is_generic_enum_variant(st, fn_name):
@@ -2328,10 +2513,14 @@ fn lower_call_by_name(st: LowerState, fn_name: String, args: List<Value>) -> Low
                     fi = fi + 1
         let dr_ctor: LowerResult = make_value(st, struct_ty, "t")
         let s_ctor: LowerState = emit_instr(dr_ctor.state, Instruction::StructInit(dr_ctor.value, struct_ty, field_pairs))
-        // v5.4.4 — StructInit takes ownership of each field value.
-        let s_ctor2: LowerState = emit_move_fields(s_ctor, field_pairs)
-        return new_lower_result(dr_ctor.value, s_ctor2)
+        // v5.6.13 — emitter retains List/Map fields; source locals are
+        // released by drop glue, so do not clear them here.
+        return new_lower_result(dr_ctor.value, s_ctor)
 
+    // A captured lambda has extra parameters after its explicit arguments.
+    // Resolve that binding before the generic function-pointer call, which
+    // only passes the explicit arguments. Function parameters remain indirect.
+    let resolved: String = unwrap_or_default(find_lambda(st, fn_name), fn_name)
     // v5.7.0 Sh.7: indirect call through a fn-typed local variable.
     // Mirrors mapanare/lower.py::_lower_call (v4.103.0 docket #5). When
     // an identifier resolves to a parameter/binding annotated
@@ -2342,16 +2531,13 @@ fn lower_call_by_name(st: LowerState, fn_name: String, args: List<Value>) -> Low
     let var_lookup: Option<Value> = lookup_var(st, fn_name)
     match var_lookup:
         Some(addr_v) =>:
-            if addr_v.ty.kind == TK_FN():
+            if addr_v.ty.kind == TK_FN() && (resolved.find(":") < 0 || addr_v.name == "%" + fn_name + ".addr"):
                 let load_r: LowerResult = make_value(st, addr_v.ty, fn_name + "_val")
                 let load_s: LowerState = emit_instr(load_r.state, Instruction::Load(load_r.value, addr_v))
                 let dr_ind: LowerResult = make_value(load_s, mir_unknown(), "t")
                 let s_ind: LowerState = emit_instr(dr_ind.state, Instruction::Call(dr_ind.value, load_r.value.name, args))
                 return new_lower_result(dr_ind.value, s_ind)
         _ => {}
-
-    // Resolve lambda variable names to actual function names
-    let resolved: String = unwrap_or_default(find_lambda(st, fn_name), fn_name)
 
     // For non-lambda calls, emit directly (no state copy needed).
     // Look up function return type from lambda_vars registry (__ret__fn_name).
@@ -2535,6 +2721,20 @@ fn lower_method_call(st: LowerState, obj: Expr, method: String, arg_exprs: List<
             let s_red: LowerState = emit_instr(red_dest.state, Instruction::Call(red_dest.value, red_fn, red_args))
             return new_lower_result(red_dest.value, s_red)
 
+    // Map deletion routes to the runtime with the key passed by pointer.
+    // Mirrors mapanare/lower.py::_lower_method_call (__mn_map_del).
+    if method == "remove":
+        if obj_r.value.ty.kind == TK_MAP():
+            if len(arg_exprs) == 1:
+                let key_r: LowerResult = lower_expr(s, arg_exprs[0])
+                s = key_r.state
+                let mut del_args: List<Value> = []
+                del_args.push(obj_r.value)
+                del_args.push(key_r.value)
+                let del_dest: LowerResult = make_value(s, mir_int(), "t")
+                let s_del: LowerState = emit_instr(del_dest.state, Instruction::Call(del_dest.value, "__mn_map_del", del_args))
+                return new_lower_result(del_dest.value, s_del)
+
     // Build arg list: [obj_value, arg_values...]
     let mut all_args: List<Value> = []
     all_args.push(obj_r.value)
@@ -2562,7 +2762,19 @@ fn lower_method_call(st: LowerState, obj: Expr, method: String, arg_exprs: List<
         let impl_key: String = obj_type_name + "." + method
         let impl_opt: Option<String> = lookup_impl_method(s, impl_key)
         match impl_opt:
-            Some(mangled) => call_name = mangled
+            Some(mangled) =>:
+                call_name = mangled
+                // Specialized methods are already lowered. Preserve their full
+                // return type, including container arguments, at the call site.
+                let mut fn_idx: Int = 0
+                for _ in 0..5000:
+                    if fn_idx < len(s.module.functions):
+                        if s.module.functions[fn_idx].name == mangled:
+                            ret_ty = s.module.functions[fn_idx].return_type
+                            fn_idx = len(s.module.functions)
+                        fn_idx = fn_idx + 1
+                if ret_ty.kind == TK_UNKNOWN():
+                    return lower_call_by_name(s, mangled, all_args)
             _ => {}
 
     let dest_r: LowerResult = make_value(s, ret_ty, "t")
@@ -2588,7 +2800,12 @@ fn emit_move_vals(st: LowerState, vals: List<Value>) -> LowerState:
     let mut i: Int = 0
     for _ in 0..500:
         if i >= n: return s
-        s = emit_instr(s, Instruction::Move(vals[i]))
+        // EnumInit copies strings and retains list and map handles. A Move
+        // would clear the source slot even though it remains usable, e.g.
+        // the argument list read again immediately after lowering EnumInit.
+        let kind: Int = vals[i].ty.kind
+        if kind != TK_STRING() && kind != TK_LIST() && kind != TK_MAP():
+            s = emit_instr(s, Instruction::Move(vals[i]))
         i = i + 1
     return s
 
@@ -2628,6 +2845,13 @@ fn lower_push_method(st: LowerState, obj: Expr, obj_r: LowerResult, arg_exprs: L
     all_args.push(arg_r.value)
     let dest_r: LowerResult = make_value(s, mir_void(), "t")
     let new_s: LowerState = emit_instr(dest_r.state, Instruction::Call(dest_r.value, "push", all_args))
+    // Owned lists (String/List elements) copy the pushed value, so the
+    // caller keeps ownership; raw lists keep the v5.4.4 transfer marker.
+    let mut copy_in: Bool = false
+    if obj_r.value.ty.kind == TK_LIST() && len(obj_r.value.ty.args) > 0:
+        copy_in = list_copies_inputs(obj_r.value.ty.args[0].kind)
+    if copy_in:
+        return new_lower_result(dest_r.value, new_s)
     // v5.4.4 — list.push copies the element into the list buffer; the
     // container owns it now. Drop glue must skip the caller's slot.
     let moved_s: LowerState = emit_instr(new_s, Instruction::Move(arg_r.value))
@@ -2998,6 +3222,15 @@ fn lower_pipe_call(arg_r: LowerResult, fn_name: String, extra_exprs: List<Expr>)
     return new_lower_result(dest_r.value, new_s)
 
 fn lower_pipe_with_call(arg_r: LowerResult, callee: Expr, extra_arg_exprs: List<Expr>) -> LowerResult:
+    if expr_kind(callee) == "type_apply":
+        let mut s: LowerState = arg_r.state
+        let mut args: List<Value> = []
+        args.push(arg_r.value)
+        for i in 0..len(extra_arg_exprs):
+            let r: LowerResult = lower_expr(s, extra_arg_exprs[i])
+            s = r.state
+            args.push(r.value)
+        return lower_type_applied_call(s, callee, args)
     if expr_kind(callee) == "ident":
         return lower_pipe_call(arg_r, expr_ident_name(callee), extra_arg_exprs)
     return new_lower_result(arg_r.value, arg_r.state)
@@ -3334,7 +3567,7 @@ fn lower_list_typed(st: LowerState, elements: List<Expr>, hinted_elem_ty: MIRTyp
     else:
         if hinted_elem_ty.kind != TK_UNKNOWN():
             elem_type = hinted_elem_ty
-    let dest_r: LowerResult = make_value(s, mir_list(), "t")
+    let dest_r: LowerResult = make_value(s, mir_list_of(elem_type), "t")
     let new_s: LowerState = emit_instr(dest_r.state, Instruction::ListInit(dest_r.value, elem_type, vals))
     return new_lower_result(dest_r.value, new_s)
 
@@ -3435,6 +3668,11 @@ fn lower_tensor(st: LowerState, elements: List<Expr>, shape: List<Int>) -> Lower
 
 fn lower_map(st: LowerState, entries: List<MapEntry>) -> LowerResult:
     let mut s: LowerState = st
+    // v5.6.13 — consume an explicit Map<K, V> type hint for empty map literals.
+    // lower_let sets this from a `let m: Map<K, V> = #{}` annotation; it is
+    // cleared here so nested maps do not accidentally inherit it.
+    let hint_opt: Option<TypeExpr> = s.map_type_hint
+    s.map_type_hint = none
     let mut pairs: List<KVPair> = []
     let mut i: Int = 0
     let nent: Int = len(entries)
@@ -3453,9 +3691,22 @@ fn lower_map(st: LowerState, entries: List<MapEntry>) -> LowerResult:
     if len(pairs) > 0:
         key_ty = pairs[0].key.ty
         val_ty = pairs[0].val.ty
-    let dest_r: LowerResult = make_value(s, mir_map(), "t")
+    // Apply the type hint for an empty annotated map literal.
+    if len(entries) == 0:
+        match hint_opt:
+            Some(te_h) =>:
+                if type_expr_kind(te_h) == "generic" && type_expr_name(te_h) == "Map":
+                    let hint_args: List<TypeExpr> = type_expr_args(te_h)
+                    if len(hint_args) >= 2:
+                        key_ty = lower_resolve_type_checked(s, hint_args[0])
+                        val_ty = lower_resolve_type_checked(s, hint_args[1])
+            _ => {}
+    let dest_r: LowerResult = make_value(s, mir_map_of(key_ty, val_ty), "t")
     let new_s: LowerState = emit_instr(dest_r.state, Instruction::MapInit(dest_r.value, key_ty, val_ty, pairs))
-    // v5.4.4 — map owns each key/value pair.
+    // Copy-in maps keep caller ownership of their inputs; raw aggregate
+    // maps still transfer each key/value pair (v5.4.4).
+    if map_copies_inputs(key_ty.kind, val_ty.kind):
+        return new_lower_result(dest_r.value, new_s)
     let moved_s: LowerState = emit_move_kvpairs(new_s, pairs)
     return new_lower_result(dest_r.value, moved_s)
 
@@ -3557,17 +3808,6 @@ fn lower_comprehension(st: LowerState, expr: Expr) -> LowerResult:
     let let_r: LowerResult = lower_stmt(s, let_stmt)
     s = let_r.state
 
-    // For map comprehensions with an explicit `Map<K, V>` annotation,
-    // post-patch the most recent MapInit instruction's key/val types
-    // (mirror of Python `lower.py::_lower_let` v5.15.0 Te.2.C). Without
-    // this, indexing the comprehension's result would see UNKNOWN
-    // value type and the LLVM emitter would fall back to raw-pointer
-    // reads (printing `<?>`).
-    if kind == "map":
-        match type_hint:
-            Some(te) => s = patch_last_mapinit_types(s, te)
-            _ => {}
-
     // Build the loop body innermost-out: filters then for-clauses,
     // both in reverse source order.
     let mut body_stmts0: List<Stmt> = []
@@ -3602,39 +3842,6 @@ fn lower_comprehension(st: LowerState, expr: Expr) -> LowerResult:
 
     // Return the populated accumulator (Load from its alloca).
     return lower_identifier(s, result_name)
-
-// Find the most recent MapInit instruction in the current block and
-// patch its key_type / val_type from a `Map<K, V>` TypeExpr. No-op if
-// the type expression isn't shaped like Map<_, _>.
-fn patch_last_mapinit_types(st: LowerState, te: TypeExpr) -> LowerState:
-    if type_expr_kind(te) != "generic": return st
-    if type_expr_name(te) != "Map": return st
-    let args: List<TypeExpr> = type_expr_args(te)
-    if len(args) < 2: return st
-    let k_ty: MIRType = lower_resolve_type_checked(st, args[0])
-    let v_ty: MIRType = lower_resolve_type_checked(st, args[1])
-
-    let idx: Int = st.current_block_idx
-    if idx < 0: return st
-    if idx >= len(st.fn_blocks): return st
-    let bb: BasicBlock = st.fn_blocks[idx]
-    let mut instrs: List<Instruction> = bb.instructions
-    let mut j: Int = len(instrs) - 1
-    for _ in 0..512:
-        if j < 0: return st
-        let inst: Instruction = instrs[j]
-        match inst:
-            MapInit(dest, _, _, pairs) =>:
-                instrs[j] = Instruction::MapInit(dest, k_ty, v_ty, pairs)
-                let new_bb: BasicBlock = new BasicBlock { label: bb.label, instructions: instrs }
-                let mut blocks: List<BasicBlock> = st.fn_blocks
-                blocks[idx] = new_bb
-                let mut new_st: LowerState = st
-                new_st.fn_blocks = blocks
-                return new_st
-            _ => {}
-        j = j - 1
-    return st
 
 // ---------------------------------------------------------------------------
 // v5.20.1 Te.5.F.D — Let destructure lowering
@@ -3921,23 +4128,24 @@ fn lower_construct(st: LowerState, name: String, field_inits: List<FieldInit>) -
 
     let nfields: Int = len(field_inits)
 
-    // Lower each field value
-    let mut vals: List<Value> = []
+    // Lower each field value and pair it with the declared field name.
+    let mut field_pairs: List<FieldPair> = []
     let mut i: Int = 0
     for _ in 0..500:
         if i < nfields:
             let fi: FieldInit = field_inits[i]
             let val_r: LowerResult = lower_expr(s, fi.value)
             s = val_r.state
-            vals.push(val_r.value)
+            field_pairs.push(new_field_pair(fi.name, val_r.value))
             i = i + 1
 
-    // Emit as Call to "__new_<StructName>" (emitter handles this specially)
+    // Emit a StructInit directly.  This matches lower_call_by_name's __new_
+    // branch and avoids the broken Call-__new_ path in the native emitter.
     let struct_ty: MIRType = mir_struct(name)
     let dest_r: LowerResult = make_value(s, struct_ty, "t")
-    s = emit_instr(dest_r.state, Instruction::Call(dest_r.value, "__new_" + name, vals))
-    // v5.4.4 — struct literal takes ownership of each field expression.
-    s = emit_move_vals(s, vals)
+    s = emit_instr(dest_r.state, Instruction::StructInit(dest_r.value, struct_ty, field_pairs))
+    // v5.6.13 -- The emitter retains List/Map fields and source locals are
+    // released by drop glue.
     return new_lower_result(dest_r.value, s)
 
 // v5.6.13 Layer 1 extension — destination-passing variant of
@@ -3989,8 +4197,8 @@ fn lower_struct_new_into(st: LowerState, struct_name: String, arg_exprs: List<Ex
     // reserved the slot when it picked the variable's name.
     let dest_val: Value = new_value(dest_name, struct_ty)
     s = emit_instr(s, Instruction::StructInit(dest_val, struct_ty, field_pairs))
-    // v5.4.4 — StructInit takes ownership of each field value.
-    s = emit_move_fields(s, field_pairs)
+    // v5.6.13 — emitter retains List/Map fields; source locals are
+    // released by drop glue, so do not clear them here.
     return new_lower_result(dest_val, s)
 
 // ---------------------------------------------------------------------------
@@ -4106,11 +4314,23 @@ fn lower_assign(st: LowerState, target: Expr, op: String, value: Expr) -> LowerR
             s = emit_instr(void_dest_t.state, Instruction::Call(void_dest_t.value, fn_name_t, all_args_t))
             return new_lower_result(val_r.value, s)
         let idx_r: LowerResult = lower_expr(obj_r_idx.state, expr_index_idx(target))
-        s = emit_instr(idx_r.state, Instruction::IndexSet(obj_r_idx.value, idx_r.value, val_r.value))
-        // v5.4.4 — map_set / list_set memcpy key+val into the container;
-        // ownership transfers. Emit Move so drop glue skips the slot.
-        s = emit_instr(s, Instruction::Move(idx_r.value))
-        s = emit_instr(s, Instruction::Move(val_r.value))
+        // A list mutation can detach shared storage. Pass the binding's
+        // address so the emitter writes the new handle back to the caller.
+        let mut set_target: Value = obj_r_idx.value
+        if set_target.ty.kind == TK_LIST():
+            set_target = find_expr_alloca(idx_r.state, expr_index_obj(target), obj_r_idx)
+        s = emit_instr(idx_r.state, Instruction::IndexSet(set_target, idx_r.value, val_r.value))
+        // Copy-in maps and owned lists keep caller ownership of inputs;
+        // raw containers retain the v5.4.4 transfer markers.
+        let mut copying_idx: Bool = false
+        if obj_r_idx.value.ty.kind == TK_MAP():
+            if len(obj_r_idx.value.ty.args) == 2:
+                copying_idx = map_copies_inputs(obj_r_idx.value.ty.args[0].kind, obj_r_idx.value.ty.args[1].kind)
+        if obj_r_idx.value.ty.kind == TK_LIST() && len(obj_r_idx.value.ty.args) == 1:
+            copying_idx = list_copies_inputs(obj_r_idx.value.ty.args[0].kind)
+        if !copying_idx:
+            s = emit_instr(s, Instruction::Move(idx_r.value))
+            s = emit_instr(s, Instruction::Move(val_r.value))
         return new_lower_result(val_r.value, s)
     // v5.6.1 Sh.6 Phase 2 — `d[i, j] = val` for Tensor assignment. Lower as
     // a direct Call to __mn_tensor_set_{f64,i64}_nd (variadic); skip
@@ -4401,9 +4621,11 @@ fn lower_if(st: LowerState, cond: Expr, then_block: Block, else_clause: Option<E
     return new_lower_result(final_val, s)
 
 fn get_current_fn_ret_type(st: LowerState) -> MIRType:
-    match st.current_fn:
-        Some(f) => return f.return_type
-        _ => return mir_void()
+    // v5.6.13: return the cached return type instead of destructuring
+    // `current_fn`. The latter triggers a native-compiler lifetime-ordering
+    // bug where the destructured value is dropped before its string field
+    // is copied into the return value.
+    return st.current_fn_ret
 
 fn get_block_label(st: LowerState, idx: Int) -> String:
     if idx >= 0:
@@ -4439,7 +4661,9 @@ struct MatchBuildResult:
     state: LowerState
     arm_labels: List<String>
     arm_indices: List<Int>
-    cases: List<SwitchCase>
+    // Pre-formatted LLVM switch body string (avoids List<SwitchCase> ownership
+    // bug where the cases list was freed when this result went out of scope).
+    cases_text: String
     default_label: String
 
 // Eu.4 (v5.26.1): track tag values seen so far so we never add a
@@ -4469,7 +4693,45 @@ fn is_builtin_variant_name(name: String) -> Bool:
     if name == "Err": return true
     return false
 
-fn build_match_arms(st: LowerState, arms: List<MatchArm>, merge_label: String) -> MatchBuildResult:
+// Resolve a switch-case tag (variant name or literal integer string) to the
+// integer value that appears in the LLVM switch instruction. Built-in
+// Option/Result variants use their fixed tag values; custom enum variants
+// are looked up in the registered enum info.
+fn resolve_case_tag_value(st: LowerState, enum_name: String, tag: String) -> String:
+    if tag == "Ok" || tag == "Some": return "1"
+    if tag == "Err" || tag == "None": return "0"
+    // Literal integer tag (used by primitive-subject literal patterns that
+    // still reach the switch path in some code paths).
+    if len(tag) > 0:
+        let first: Int = tag.byte_at(0)
+        if first >= 48 && first <= 57: return tag
+        if first == 45 && len(tag) > 1: return tag
+    // Inspect the subject's variants in place. Older bootstrap compilers
+    // lose the list payload type when unpacking Option<List<String>> here.
+    for i in 0..len(st.enum_variants):
+        let ev: EnumVariantNames = st.enum_variants[i]
+        if ev.enum_name == enum_name:
+            for vi in 0..len(ev.variant_names):
+                if ev.variant_names[vi] == tag: return toString(vi)
+            return "0"
+    return "0"
+
+// Format a list of SwitchCase values as an LLVM switch body string.
+// Each case becomes one line: "    i64 N, label %label".
+fn format_switch_cases(st: LowerState, cases: List<SwitchCase>, enum_name: String) -> String:
+    let mut s: String = ""
+    let mut i: Int = 0
+    let n: Int = len(cases)
+    for _ in 0..500:
+        if i >= n: return s
+        let c: SwitchCase = cases[i]
+        let val: String = resolve_case_tag_value(st, enum_name, c.tag_value)
+        if i > 0: s = s + "\n"
+        s = s + "    i64 " + val + ", label %" + c.block_label
+        i = i + 1
+    return s
+
+fn build_match_arms(st: LowerState, enum_name: String, arms: List<MatchArm>, merge_label: String) -> MatchBuildResult:
     let mut labels: List<String> = []
     let mut indices: List<Int> = []
     let mut cases: List<SwitchCase> = []
@@ -4541,7 +4803,8 @@ fn build_match_arms(st: LowerState, arms: List<MatchArm>, merge_label: String) -
             i = i + 1
     // Build result ONLY after all mutations are done — avoids aliasing
     // the LowerState (which shares fn_blocks buffers with s)
-    return new MatchBuildResult { state: s, arm_labels: labels, arm_indices: indices, cases: cases, default_label: default_lbl }
+    let cases_text: String = format_switch_cases(s, cases, enum_name)
+    return new MatchBuildResult { state: s, arm_labels: labels, arm_indices: indices, cases_text: cases_text, default_label: default_lbl }
 
 fn lower_match(st: LowerState, subject: Expr, arms: List<MatchArm>) -> LowerResult:
     let subject_r: LowerResult = lower_expr(st, subject)
@@ -4558,11 +4821,12 @@ fn lower_match(st: LowerState, subject: Expr, arms: List<MatchArm>) -> LowerResu
     // Create arm blocks AND build switch cases.
     // Note: we use build_match_arms which returns accumulated results,
     // avoiding the for-loop local variable aliasing bug in the compiled binary.
-    let build_r: MatchBuildResult = build_match_arms(s, arms, merge_label)
+    let enum_name: String = subject_r.value.ty.name
+    let build_r: MatchBuildResult = build_match_arms(s, enum_name, arms, merge_label)
     s = build_r.state
     let arm_labels: List<String> = build_r.arm_labels
     let arm_indices: List<Int> = build_r.arm_indices
-    let cases: List<SwitchCase> = build_r.cases
+    let cases_text: String = build_r.cases_text
     let default_label: String = build_r.default_label
 
     // Emit switch or branch (in the entry block)
@@ -4581,11 +4845,11 @@ fn lower_match(st: LowerState, subject: Expr, arms: List<MatchArm>) -> LowerResu
             s = emit_instr(s, Instruction::Jump(arm_labels[0]))
         else:
             s = emit_instr(s, Instruction::Jump(merge_label))
-    else if len(cases) > 0:
+    else if len(cases_text) > 0:
         let tag_r: LowerResult = make_value(s, subject_r.value.ty, "tag")
         s = tag_r.state
         s = emit_instr(s, Instruction::EnumTag(tag_r.value, subject_r.value))
-        s = emit_instr(s, Instruction::Switch(tag_r.value, cases, default_label))
+        s = emit_instr(s, Instruction::Switch(tag_r.value, cases_text, default_label))
     else:
         if len(arm_labels) > 0:
             s = emit_instr(s, Instruction::Jump(arm_labels[0]))
@@ -4664,7 +4928,8 @@ fn lower_match(st: LowerState, subject: Expr, arms: List<MatchArm>) -> LowerResu
                     let or_tag_r: LowerResult = make_value(s, subject_r.value.ty, "ortag")
                     s = or_tag_r.state
                     s = emit_instr(s, Instruction::EnumTag(or_tag_r.value, subject_r.value))
-                    s = emit_instr(s, Instruction::Switch(or_tag_r.value, alt_cases, or_next_label))
+                    let alt_cases_text: String = format_switch_cases(s, alt_cases, enum_name)
+                    s = emit_instr(s, Instruction::Switch(or_tag_r.value, alt_cases_text, or_next_label))
                     // Pass 2: emit each payload-check block.
                     let mut ck: Int = 0
                     for _ in 0..20:
@@ -5065,18 +5330,11 @@ fn verify_function(f: MIRFunction) -> List<VerifyError>:
         errors.push(e)
         return errors
 
-    let mut i: Int = 0
-    for _ in 0..2000:
-        if i >= len(f.blocks): return errors
+    for i in 0..len(f.blocks):
         let bb: BasicBlock = f.blocks[i]
         let bb_errors: List<VerifyError> = verify_block(f.name, bb, f)
-        let mut j: Int = 0
-        let nbe: Int = len(bb_errors)
-        for _ in 0..2000:
-            if j < nbe:
-                errors.push(bb_errors[j])
-                j = j + 1
-        i = i + 1
+        for j in 0..len(bb_errors):
+            errors.push(bb_errors[j])
     return errors
 
 fn verify_block(fn_name: String, bb: BasicBlock, f: MIRFunction) -> List<VerifyError>:
@@ -5093,31 +5351,20 @@ fn verify_block(fn_name: String, bb: BasicBlock, f: MIRFunction) -> List<VerifyE
         let e_noterm: VerifyError = new_verify_error(fn_name, bb.label, "block does not end with a terminator")
         errors.push(e_noterm)
 
-    // Check no terminators in the middle
-    let mut i: Int = 0
-    let nbi_m1: Int = len(bb.instructions) - 1
-    for _ in 0..2000:
-        if i < nbi_m1:
-            let inst_mid: Instruction = bb.instructions[i]
-            if is_terminator(inst_mid):
-                let e_midterm: VerifyError = new_verify_error(fn_name, bb.label, "terminator at position " + toString(i) + " (not last)")
-                errors.push(e_midterm)
-            i = i + 1
-
-    // Check phi nodes are at the start
+    // Check the complete block, including instructions beyond index 1999.
     let mut seen_non_phi: Bool = false
-    let mut phi_i: Int = 0
-    let nbi_phi: Int = len(bb.instructions)
-    for _ in 0..2000:
-        if phi_i < nbi_phi:
-            let inst_phi: Instruction = bb.instructions[phi_i]
-            if instr_kind(inst_phi) == "phi":
-                if seen_non_phi:
-                    let e_phi: VerifyError = new_verify_error(fn_name, bb.label, "phi node after non-phi instruction")
-                    errors.push(e_phi)
-            else:
-                seen_non_phi = true
-            phi_i = phi_i + 1
+    let last_index: Int = len(bb.instructions) - 1
+    for i in 0..len(bb.instructions):
+        let inst: Instruction = bb.instructions[i]
+        if i < last_index && is_terminator(inst):
+            let e_midterm: VerifyError = new_verify_error(fn_name, bb.label, "terminator at position " + toString(i) + " (not last)")
+            errors.push(e_midterm)
+        if instr_kind(inst) == "phi":
+            if seen_non_phi:
+                let e_phi: VerifyError = new_verify_error(fn_name, bb.label, "phi node after non-phi instruction")
+                errors.push(e_phi)
+        else:
+            seen_non_phi = true
 
     return errors
 

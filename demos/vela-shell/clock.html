@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Clock</title>
+<style>
+  :root { color-scheme: dark; font-family: "Segoe UI", system-ui, sans-serif; }
+  body { margin: 0; min-height: 100vh; display: grid; place-content: center;
+         text-align: center; background: #202735; color: #f2f5fc; }
+  time { font-size: clamp(2rem, 11vw, 8rem); font-variant-numeric: tabular-nums; }
+  p { color: #bac4da; margin: .4rem 0 0; }
+</style>
+<time></time><p></p>
+<script>
+  const time = document.querySelector("time"), date = document.querySelector("p");
+  const clock = new Intl.DateTimeFormat(undefined, {timeStyle:"medium"});
+  const calendar = new Intl.DateTimeFormat(undefined, {dateStyle:"long"});
+  function tick() {
+    const now = new Date();
+    time.dateTime = now.toISOString();
+    time.textContent = clock.format(now);
+    date.textContent = calendar.format(now);
+    setTimeout(tick, 1000 - now.getMilliseconds());
+  }
+  tick();
+</script>
+</html>

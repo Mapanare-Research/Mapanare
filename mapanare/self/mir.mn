@@ -86,6 +86,33 @@ fn mir_tensor_of(elem: MIRType) -> MIRType:
     t.args.push(elem)
     t
 fn mir_map() -> MIRType: return new_mir_type("Map", TK_MAP())
+fn mir_map_of(key: MIRType, val: MIRType) -> MIRType:
+    let mut t: MIRType = new_mir_type("Map", TK_MAP())
+    t.args.push(key)
+    t.args.push(val)
+    t
+fn mir_list_of(elem: MIRType) -> MIRType:
+    let mut t: MIRType = new_mir_type("List", TK_LIST())
+    t.args.push(elem)
+    t
+
+// Copy-in map policy shared by lowering and emission. Mirrors
+// mapanare/container_policy.py: only supported keys and resource-free or
+// String values have a built-in owned policy; aggregate values keep the
+// legacy raw constructor and transfer markers.
+pub fn map_copies_inputs(key_kind: Int, val_kind: Int) -> Bool:
+    if key_kind != TK_INT() && key_kind != TK_FLOAT() && key_kind != TK_STRING(): return false
+    if val_kind == TK_INT(): return true
+    if val_kind == TK_FLOAT(): return true
+    if val_kind == TK_BOOL(): return true
+    if val_kind == TK_CHAR(): return true
+    if val_kind == TK_STRING(): return true
+    return false
+
+// Element types with a built-in owned-list copy/drop policy: String elements
+// get independent copies; List elements retain/release the inner COW buffer.
+pub fn list_copies_inputs(elem_kind: Int) -> Bool:
+    return elem_kind == TK_STRING() || elem_kind == TK_LIST() || elem_kind == TK_STRUCT()
 fn mir_signal() -> MIRType: return new_mir_type("Signal", TK_SIGNAL())
 fn mir_range() -> MIRType: return new_mir_type("Range", TK_RANGE())
 fn mir_fn_type() -> MIRType: return new_mir_type("<fn>", TK_FN())
@@ -187,7 +214,12 @@ enum Instruction:
     // Control flow
     Jump(String)
     Branch(Value, String, String)
-    Switch(Value, List<SwitchCase>, String)
+    // Switch cases are stored as a pre-formatted LLVM switch body string
+    // (one "    i64 N, label %label" line per case, joined by newlines).
+    // Using a String avoids the List<SwitchCase> ownership bug: the cases
+    // list was freed when the MatchBuildResult went out of scope, leaving
+    // the Switch instruction with a dangling list pointer (v5.6.13).
+    Switch(Value, String, String)
     // Agents
     AgentSpawn(Value, MIRType, List<Value>)
     AgentSend(Value, String, Value)
@@ -651,7 +683,14 @@ pub fn instr_call_args(i: Instruction) -> List<Value>:
 
 // Return
 pub fn instr_return_val(i: Instruction) -> Option<Value>:
-    match i { Return(v) => return v, _ => return none }
+    // Passes own the returned box. Keep the instruction's box alive for the
+    // next pass, including when the inliner decides to leave the call intact.
+    match i:
+        Return(v) =>:
+            match v:
+                Some(value) => return Some(value)
+                _ => return none
+        _ => return none
 
 // Jump
 pub fn instr_jump_target(i: Instruction) -> String:
@@ -668,8 +707,8 @@ pub fn instr_branch_false(i: Instruction) -> String:
 // Switch
 pub fn instr_switch_tag(i: Instruction) -> Value:
     match i { Switch(t, _, _) => return t, _ => return void_value() }
-pub fn instr_switch_cases(i: Instruction) -> List<SwitchCase>:
-    match i { Switch(_, c, _) => return c, _ => let empty: List<SwitchCase> = []; return empty }
+pub fn instr_switch_cases(i: Instruction) -> String:
+    match i { Switch(_, c, _) => return c, _ => return "" }
 pub fn instr_switch_default(i: Instruction) -> String:
     match i { Switch(_, _, d) => return d, _ => return "" }
 

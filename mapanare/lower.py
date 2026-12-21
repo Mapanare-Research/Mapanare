@@ -8,7 +8,7 @@ control flow becomes explicit jumps/branches.
 from __future__ import annotations
 
 from copy import deepcopy
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, fields, replace
 from typing import Any
 
 from mapanare.ast_nodes import (
@@ -71,6 +71,7 @@ from mapanare.ast_nodes import (
     NamespaceAccessExpr,
     NoneLiteral,
     OkExpr,
+    Param,
     PassStmt,
     PipeDef,
     PipeExpr,
@@ -99,6 +100,7 @@ from mapanare.ast_nodes import (
     WhileLoop,
     WildcardPattern,
 )
+from mapanare.container_policy import list_copies_inputs, map_copies_inputs
 from mapanare.mir import (
     AgentSend,
     AgentSpawn,
@@ -137,6 +139,7 @@ from mapanare.mir import (
     Move,
     Phi,
     Return,
+    SignalComputed,
     SignalGet,
     SignalInit,
     SignalSet,
@@ -529,6 +532,23 @@ class MIRLowerer:
 
         # Substitute return type
         specialized.return_type = self._substitute_type_expr(specialized.return_type, subst)
+
+        # Explicit type arguments and local annotations belong to this
+        # instantiation too. Walk the copied AST rather than the shared
+        # template so specializing one call cannot change later calls.
+        def rewrite(node: Any) -> Any:
+            if isinstance(node, (NamedType, GenericType)):
+                return self._substitute_type_expr(node, subst)
+            if isinstance(node, ASTNode):
+                for f in fields(node):
+                    setattr(node, f.name, rewrite(getattr(node, f.name)))
+            elif isinstance(node, list):
+                return [rewrite(item) for item in node]
+            elif isinstance(node, tuple):
+                return tuple(rewrite(item) for item in node)
+            return node
+
+        rewrite(specialized.body)
 
         return specialized
 
@@ -1207,8 +1227,18 @@ class MIRLowerer:
 
     def _lower_impl(self, impl_def: ImplDef) -> None:
         """Lower an impl block — each method becomes a standalone function."""
+        receiver_type = NamedType(name=impl_def.target)
         for method in impl_def.methods:
-            self._lower_fn(method, name_prefix=f"{impl_def.target}_")
+            # Bind bare self to the impl target without mutating the source AST.
+            params = [
+                (
+                    replace(p, type_annotation=receiver_type)
+                    if p.name == "self" and p.type_annotation is None
+                    else p
+                )
+                for p in method.params
+            ]
+            self._lower_fn(replace(method, params=params), name_prefix=f"{impl_def.target}_")
 
     # -- Block / statement lowering ----------------------------------------
 
@@ -1667,6 +1697,15 @@ class MIRLowerer:
         """
         # Lower the iterable
         iterable = self._lower_expr(loop.iterable)
+        elem_ty = self._infer_iterable_elem_type(iterable.ty)
+        is_map = iterable.ty.kind == TypeKind.MAP
+        if is_map:
+            # Each loop owns a distinct cursor, created before its header.
+            # The map itself remains borrowed, including nested loops over
+            # the same map. ANY represents this private opaque runtime handle.
+            iterator = self._make_value(ty=mir_any(), prefix="map_iter")
+            self._emit(Call(dest=iterator, fn_name="__mn_map_iter_new", args=[iterable]))
+            iterable = iterator
 
         # Create blocks
         header = self._new_block(self._fresh_block("for_header"))
@@ -1677,22 +1716,21 @@ class MIRLowerer:
         if not self._block_terminated():
             self._emit(Jump(target=header.label))
 
-        # Infer loop variable type from iterable
-        elem_ty = self._infer_iterable_elem_type(iterable.ty)
-
         # Header: we model the loop variable as receiving values
         self._set_block(header)
         iter_val = self._make_value(ty=elem_ty, prefix="iter")
         self._define_var(loop.var_name, iter_val)
         # For simplicity, we use a Call to a runtime iterator function
         has_next = self._make_value(ty=mir_bool(), prefix="has_next")
-        self._emit(Call(dest=has_next, fn_name="__iter_has_next", args=[iterable]))
+        next_test = "__map_iter_has_next" if is_map else "__iter_has_next"
+        self._emit(Call(dest=has_next, fn_name=next_test, args=[iterable]))
         self._emit(Branch(cond=has_next, true_block=body.label, false_block=exit_bb.label))
 
         # Body
         self._set_block(body)
         next_val = self._make_value(ty=elem_ty, prefix="next")
-        self._emit(Call(dest=next_val, fn_name="__iter_next", args=[iterable]))
+        next_fn = "__map_iter_next" if is_map else "__iter_next"
+        self._emit(Call(dest=next_val, fn_name=next_fn, args=[iterable]))
         self._define_var(loop.var_name, next_val)
         self._push_scope()
         self._loop_exit_stack.append(exit_bb.label)
@@ -1722,7 +1760,10 @@ class MIRLowerer:
 
         # Exit — free range iterator if the iterable was a range
         self._set_block(exit_bb)
-        if iterable.ty.kind == TypeKind.RANGE:
+        if is_map:
+            free_dest = self._make_value(ty=mir_void(), prefix="map_iter_free")
+            self._emit(Call(dest=free_dest, fn_name="__mn_map_iter_free", args=[iterable]))
+        elif iterable.ty.kind == TypeKind.RANGE:
             free_dest = self._make_value(ty=mir_bool(), prefix="range_free")
             self._emit(Call(dest=free_dest, fn_name="__mn_range_free", args=[iterable]))
 
@@ -1813,7 +1854,12 @@ class MIRLowerer:
         """Lower a signal declaration."""
         init_val = self._lower_expr(decl.value)
         sig_type = _resolve_type_expr(decl.type_annotation)
-        dest = self._make_value(ty=MIRType(TypeInfo(kind=TypeKind.SIGNAL)), prefix="sig")
+        if sig_type.kind == TypeKind.UNKNOWN:
+            sig_type = init_val.ty
+        elif sig_type.kind != init_val.ty.kind:
+            raise ValueError("signal initializer does not match its payload type")
+        sig_ty = MIRType(TypeInfo(kind=TypeKind.SIGNAL, args=[sig_type.type_info]))
+        dest = self._make_value(ty=sig_ty, prefix="sig")
         self._emit(SignalInit(dest=dest, signal_type=sig_type, initial_val=init_val))
         self._define_var(decl.name, dest, mutable=decl.mutable)
 
@@ -1949,7 +1995,8 @@ class MIRLowerer:
             opt_ty = MIRType(TypeInfo(kind=TypeKind.OPTION, args=[inner_ti]))
             dest = self._make_value(ty=opt_ty)
             self._emit(WrapSome(dest=dest, val=val))
-            self._emit(Move(value=val))
+            if val.ty.kind not in (TypeKind.STRING, TypeKind.STRUCT):
+                self._emit(Move(value=val))
             return dest
 
         if isinstance(expr, OkExpr):
@@ -2401,7 +2448,8 @@ class MIRLowerer:
                 opt_ty = MIRType(TypeInfo(kind=TypeKind.OPTION, args=[inner_ti]))
                 dest = self._make_value(ty=opt_ty)
                 self._emit(WrapSome(dest=dest, val=args[0]))
-                self._emit(Move(value=args[0]))
+                if args[0].ty.kind not in (TypeKind.STRING, TypeKind.STRUCT):
+                    self._emit(Move(value=args[0]))
                 return dest
             if fn_name == "Ok" and len(args) == 1:
                 ok_ti = (
@@ -2523,7 +2571,8 @@ class MIRLowerer:
                         EnumInit(dest=dest, enum_type=enum_ty, variant=fn_name, payload=args)
                     )
                     for _a in args:
-                        self._emit(Move(value=_a))
+                        if _a.ty.kind not in (TypeKind.STRUCT, TypeKind.STRING):
+                            self._emit(Move(value=_a))
                     return dest
             # Check imported enums
             for enum_name, variants in self._imported_enum_defs.items():
@@ -2535,7 +2584,8 @@ class MIRLowerer:
                             EnumInit(dest=dest, enum_type=enum_ty, variant=fn_name, payload=args)
                         )
                         for _a in args:
-                            self._emit(Move(value=_a))
+                            if _a.ty.kind not in (TypeKind.STRUCT, TypeKind.STRING):
+                                self._emit(Move(value=_a))
                         self._patch_list_elem_types_for_enum(enum_name, fn_name, args)
                         return dest
 
@@ -2546,10 +2596,9 @@ class MIRLowerer:
                 fields = list(zip(field_names, args))
                 dest = self._make_value(ty=struct_ty)
                 self._emit(StructInit(dest=dest, struct_type=struct_ty, fields=fields))
-                for _a in args:
-                    self._emit(Move(value=_a))
                 self._patch_list_elem_types_for_struct(fn_name, field_names, args)
                 self._patch_arg_types_from_params(fn_name, args)
+                self._emit_struct_field_moves(args)
                 return dest
 
             # Check if this is a closure call (lambda with captures)
@@ -2592,7 +2641,8 @@ class MIRLowerer:
                 dest = self._make_value(ty=enum_ty)
                 self._emit(EnumInit(dest=dest, enum_type=enum_ty, variant=member, payload=args))
                 for _a in args:
-                    self._emit(Move(value=_a))
+                    if _a.ty.kind not in (TypeKind.STRUCT, TypeKind.STRING):
+                        self._emit(Move(value=_a))
                 return dest
             # Look up return type: try NS_Member first, then bare Member
             ns_ret = self._fn_return_types.get(
@@ -3358,9 +3408,7 @@ class MIRLowerer:
                 fields=[("message", err_msg), ("line", err_line), ("col", err_col)],
             )
         )
-        self._emit(Move(value=err_msg))
-        self._emit(Move(value=err_line))
-        self._emit(Move(value=err_col))
+        self._emit_struct_field_moves([err_msg, err_line, err_col])
         err_result = self._make_value(ty=result_ty)
         self._emit(WrapErr(dest=err_result, val=err_struct))
         self._emit(Move(value=err_struct))
@@ -3421,8 +3469,7 @@ class MIRLowerer:
         # Construct the struct
         struct_val = self._make_value(ty=struct_ty)
         self._emit(StructInit(dest=struct_val, struct_type=struct_ty, fields=field_values))
-        for _fn_, _fv_ in field_values:
-            self._emit(Move(value=_fv_))
+        self._emit_struct_field_moves([value for _, value in field_values])
         return struct_val
 
     def _lower_from_json(self, expr: CallExpr, str_val: Value) -> Value:
@@ -4054,6 +4101,11 @@ class MIRLowerer:
         obj = self._lower_expr(expr.object)
         args = [self._lower_expr(a) for a in expr.args]
 
+        if obj.ty.kind == TypeKind.MAP and expr.method == "remove" and len(args) == 1:
+            dest = self._make_value(ty=mir_int())
+            self._emit(Call(dest=dest, fn_name="__mn_map_del", args=[obj, args[0]]))
+            return dest
+
         # Check if this is a stream operation
         stream_op = _STREAM_OP_MAP.get(expr.method)
         if stream_op is not None:
@@ -4078,9 +4130,7 @@ class MIRLowerer:
 
         # Check if this is a signal .value access
         if expr.method == "value" and not args:
-            dest = self._make_value()
-            self._emit(SignalGet(dest=dest, signal=obj))
-            return dest
+            return self._lower_signal_get(obj)
 
         # Tensor reshape (v5.41.0 Ts.1 → v5.45.0 Ts.2.B) and tensor view
         # (v5.45.0 Ts.2.B). Both route to refcount-aliased shared-data
@@ -4128,7 +4178,11 @@ class MIRLowerer:
             self._emit(ListPush(dest=dest, list_val=obj, element=args[0]))
             # v5.4.4 — list.push copies the element into the list buffer;
             # the list owns it now. Drop glue must skip the caller's slot.
-            self._emit(Move(value=args[0]))
+            # Owned lists (String/List elements) copy the input instead, so
+            # caller cleanup still runs.
+            _push_args = obj.ty.type_info.args
+            if not (_push_args and list_copies_inputs(_push_args[0].kind)):
+                self._emit(Move(value=args[0]))
             # Update the variable so subsequent reads see the modified list
             if isinstance(expr.object, Identifier):
                 self._update_var(expr.object.name, dest)
@@ -4276,9 +4330,7 @@ class MIRLowerer:
 
         # Check for signal .value — only if the object is actually a signal type
         if expr.field_name == "value" and obj.ty.kind == TypeKind.SIGNAL:
-            dest = self._make_value()
-            self._emit(SignalGet(dest=dest, signal=obj))
-            return dest
+            return self._lower_signal_get(obj)
 
         # Infer field type from struct definition
         field_ty = self._infer_field_type(obj.ty, expr.field_name)
@@ -5064,13 +5116,28 @@ class MIRLowerer:
         pairs = [(self._lower_expr(e.key), self._lower_expr(e.value)) for e in expr.entries]
         key_type = pairs[0][0].ty if pairs else mir_unknown()
         val_type = pairs[0][1].ty if pairs else mir_unknown()
-        dest = self._make_value(ty=MIRType(TypeInfo(kind=TypeKind.MAP)))
+        dest = self._make_value(
+            ty=MIRType(TypeInfo(kind=TypeKind.MAP, args=[key_type.type_info, val_type.type_info]))
+        )
         self._emit(MapInit(dest=dest, key_type=key_type, val_type=val_type, pairs=pairs))
-        # v5.4.4 — map owns each key/value pair.
-        for _k, _v in pairs:
-            self._emit(Move(value=_k))
-            self._emit(Move(value=_v))
+        # String/scalar maps copy their inputs; raw aggregate maps still transfer.
+        if not map_copies_inputs(key_type.kind, val_type.kind):
+            for _k, _v in pairs:
+                self._emit(Move(value=_k))
+                self._emit(Move(value=_v))
         return dest
+
+    def _emit_struct_field_moves(self, values: list[Value]) -> None:
+        """Move only fields whose StructInit representation transfers ownership."""
+        for value in values:
+            kind = value.ty.kind
+            if kind in (TypeKind.STRING, TypeKind.MAP, TypeKind.STRUCT):
+                continue
+            if kind == TypeKind.LIST:
+                args = value.ty.type_info.args
+                if args and list_copies_inputs(args[0].kind):
+                    continue
+            self._emit(Move(value=value))
 
     def _lower_construct(self, expr: ConstructExpr) -> Value:
         """Lower struct construction: `Point { x: 1.0, y: 2.0 }`."""
@@ -5086,10 +5153,8 @@ class MIRLowerer:
         struct_ty = MIRType(TypeInfo(kind=TypeKind.STRUCT, name=struct_name))
         dest = self._make_value(ty=struct_ty)
         self._emit(StructInit(dest=dest, struct_type=struct_ty, fields=fields))
-        # v5.4.4 — StructInit takes ownership of each field value.
-        for _v in field_vals:
-            self._emit(Move(value=_v))
         self._patch_arg_types_from_params(struct_name, field_vals)
+        self._emit_struct_field_moves(field_vals)
         return dest
 
     def _lower_struct_update(self, expr: StructUpdate) -> Value:
@@ -5147,12 +5212,98 @@ class MIRLowerer:
         synthetic = ConstructExpr(name=struct_name, fields=full_fields)
         return self._lower_construct(synthetic)
 
+    def _lower_signal_get(self, signal: Value) -> Value:
+        args = signal.ty.type_info.args if signal.ty.kind == TypeKind.SIGNAL else []
+        dest = self._make_value(ty=MIRType(args[0]) if args else mir_unknown())
+        self._emit(SignalGet(dest=dest, signal=signal))
+        return dest
+
     def _lower_signal_expr(self, expr: SignalExpr) -> Value:
-        """Lower signal expression: `signal(value)`."""
+        """A signal handle carries the type of its separately stored payload."""
+        if expr.is_computed:
+            return self._lower_computed_signal(expr.value)
         init_val = self._lower_expr(expr.value)
-        sig_ty = MIRType(TypeInfo(kind=TypeKind.SIGNAL))
+        sig_ty = MIRType(TypeInfo(kind=TypeKind.SIGNAL, args=[init_val.ty.type_info]))
         dest = self._make_value(ty=sig_ty)
-        self._emit(SignalInit(dest=dest, signal_type=sig_ty, initial_val=init_val))
+        self._emit(SignalInit(dest=dest, signal_type=init_val.ty, initial_val=init_val))
+        return dest
+
+    def _lower_computed_signal(self, body: Block | Expr) -> Value:
+        """Lower a pure scalar expression to a typed helper over signal handles."""
+        if isinstance(body, Block):
+            if len(body.stmts) != 1 or not isinstance(body.stmts[0], ExprStmt):
+                raise ValueError("computed signals require one scalar expression")
+            body = body.stmts[0].expr
+
+        # The callback context is local to the enclosing stack frame. One
+        # creation site must own one context until the signal is dropped.
+        scalar = {TypeKind.INT: "Int", TypeKind.FLOAT: "Float", TypeKind.BOOL: "Bool"}
+        if self._loop_header_stack or (
+            self._fn and self._fn.return_type.kind not in (*scalar, TypeKind.VOID)
+        ):
+            raise ValueError("computed signals require a local, non-loop scalar or void function")
+
+        captures: dict[str, Value] = {}
+
+        def collect(node: Expr) -> None:
+            if isinstance(node, (IntLiteral, FloatLiteral, BoolLiteral)):
+                return
+            if isinstance(node, BinaryExpr):
+                collect(node.left)
+                collect(node.right)
+                return
+            if isinstance(node, UnaryExpr):
+                collect(node.operand)
+                return
+            if isinstance(node, FieldAccessExpr) and node.field_name == "value":
+                source = node.object
+            elif isinstance(node, MethodCallExpr) and node.method == "value" and not node.args:
+                source = node.object
+            else:
+                raise ValueError("computed signals support scalar operations on signal.value")
+            if isinstance(source, Identifier):
+                value = self._lookup_var(source.name)
+                if value is not None and value.ty.kind == TypeKind.SIGNAL:
+                    args = value.ty.type_info.args
+                    if args and args[0].kind in scalar:
+                        captures[source.name] = value
+                        return
+            raise ValueError("computed signals require Int, Float or Bool signal dependencies")
+
+        collect(body)
+        params = [
+            Param(
+                name=name,
+                type_annotation=GenericType(
+                    name="Signal", args=[NamedType(name=scalar[val.ty.type_info.args[0].kind])]
+                ),
+            )
+            for name, val in captures.items()
+        ]
+        helper_name = f"__mn_signal_expr_{len(self._module.functions)}"
+        while helper_name in self._fn_return_types:
+            helper_name += "_"
+        helper = self._lower_fn(
+            FnDef(
+                name=helper_name,
+                params=params,
+                body=Block(stmts=[ReturnStmt(value=body)]),
+            )
+        )
+        result = helper.blocks[-1].instructions[-1]
+        if not isinstance(result, Return) or not result.val or result.val.ty.kind not in scalar:
+            raise ValueError("computed signal result must be Int, Float or Bool")
+        helper.return_type = result.val.ty
+        sig_ty = MIRType(TypeInfo(kind=TypeKind.SIGNAL, args=[helper.return_type.type_info]))
+        dest = self._make_value(ty=sig_ty)
+        self._emit(
+            SignalComputed(
+                dest=dest,
+                compute_fn=helper.name,
+                deps=list(captures.values()),
+                val_size=1 if helper.return_type.kind == TypeKind.BOOL else 8,
+            )
+        )
         return dest
 
     def _lower_assign(self, expr: AssignExpr) -> Value:
@@ -5182,6 +5333,19 @@ class MIRLowerer:
             obj = self._lower_expr(expr.target.object)
             # Signal .value assignment → emit SignalSet for reactivity
             if expr.target.field_name == "value" and obj.ty.kind == TypeKind.SIGNAL:
+                # The runtime copies the original slot width. Do not pass an
+                # incompatible value, even when semantic checks are disabled.
+                args = obj.ty.type_info.args
+                if args and args[0].kind != val.ty.kind:
+                    raise ValueError("signal assignment does not match its payload type")
+                if expr.op != "=":
+                    op = _BINOP_MAP.get(expr.op[:-1])
+                    if op is None or val.ty.kind not in (TypeKind.INT, TypeKind.FLOAT):
+                        raise ValueError("unsupported compound signal assignment")
+                    old = self._lower_signal_get(obj)
+                    updated = self._make_value(ty=old.ty)
+                    self._emit(BinOp(dest=updated, op=op, lhs=old, rhs=val))
+                    val = updated
                 self._emit(SignalSet(signal=obj, val=val))
                 return val
             self._emit(FieldSet(obj=obj, field_name=expr.target.field_name, val=val))
@@ -5203,9 +5367,20 @@ class MIRLowerer:
                 return val
             index = indices[0] if indices else self._make_value()
             self._emit(IndexSet(obj=obj, index=index, val=val))
-            # v5.4.4 — map_set / list_set memcpy key+val into the container.
-            self._emit(Move(value=index))
-            self._emit(Move(value=val))
+            # Copy-in maps and owned lists keep caller ownership of inputs.
+            types = obj.ty.type_info.args
+            copying = (
+                obj.ty.kind == TypeKind.MAP
+                and len(types) == 2
+                and map_copies_inputs(types[0].kind, types[1].kind)
+            ) or (
+                obj.ty.kind == TypeKind.LIST
+                and len(types) >= 1
+                and list_copies_inputs(types[0].kind)
+            )
+            if not copying:
+                self._emit(Move(value=index))
+                self._emit(Move(value=val))
             # Write back: if the list came from a struct field, the IndexSet
             # only modifies a local copy.  Emit FieldSet to persist the change.
             if isinstance(expr.target.object, FieldAccessExpr):

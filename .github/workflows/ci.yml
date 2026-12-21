@@ -12,6 +12,16 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  compiler-source:
+    name: Check generated compiler source
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python scripts/concat_self.py --check
+
   ci:
     runs-on: ubuntu-latest
     strategy:
@@ -268,7 +278,7 @@ jobs:
       - name: Build mnc-stage1 (regenerate IR from .mn sources)
         run: python scripts/build_stage1.py
 
-      - name: Run golden tests (45/45)
+      - name: Run golden tests
         if: success()
         run: python scripts/ir_doctor.py golden
 
@@ -298,6 +308,7 @@ jobs:
   # ---------------------------------------------------------------------------
   bootstrap:
     name: Bootstrap (No Python)
+    needs: compiler-source
     runs-on: ubuntu-latest
     steps:
       - name: Checkout code
@@ -306,8 +317,8 @@ jobs:
       - name: Install LLVM + clang
         run: sudo apt-get update -qq && sudo apt-get install -y llvm-18 clang-18
 
-      - name: Symlink clang
-        run: sudo ln -sf /usr/bin/clang-18 /usr/bin/clang
+      - name: Use LLVM 18 for compilation and verification
+        run: echo "/usr/lib/llvm-18/bin" >> "$GITHUB_PATH"
 
       - name: Two-stage bootstrap + verify
         run: bash scripts/build_from_seed.sh --verify
@@ -843,48 +854,42 @@ jobs:
   # ---------------------------------------------------------------------------
   bootstrap-from-seed:
     name: Bootstrap from Seed (No Python)
+    needs: compiler-source
     runs-on: ubuntu-latest
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
 
-      - name: Install LLVM + gcc
-        run: sudo apt-get update -qq && sudo apt-get install -y llvm gcc
+      - name: Install LLVM, clang and gcc
+        run: sudo apt-get update -qq && sudo apt-get install -y llvm clang gcc
 
       - name: Build from seed
         run: bash scripts/build_from_seed.sh
 
-      - name: Validate output (compile hello → llvm-as)
+      - name: Compile and execute the seed compiler smoke tests
+        shell: bash
         run: |
-          # v5.9.1 DX.5 / v5.10.0 Bb.4: explicit `emit-llvm` subcommand
-          # required. v5.10.0's refreshed seed defaults to run-program
-          # for bare `mnc <file.mn>`.
-          ./mnc emit-llvm tests/golden/01_hello.mn > /tmp/hello.ll
-          llvm-as /tmp/hello.ll -o /dev/null
-          echo "Bootstrap compiler produces valid IR"
-
-      - name: Run golden subset (smoke test)
-        run: |
-          PASS=0; FAIL=0
-          for mn in tests/golden/01_hello.mn tests/golden/02_arithmetic.mn tests/golden/03_functions.mn; do
-            if [ -f "$mn" ]; then
-              # v5.9.1 DX.5 / v5.10.0 Bb.4: explicit emit-llvm subcommand.
-              if ./mnc emit-llvm "$mn" | llvm-as -o /dev/null 2>/dev/null; then
-                PASS=$((PASS + 1))
-              else
-                FAIL=$((FAIL + 1))
-                echo "FAIL: $mn"
-              fi
-            fi
+          set -euo pipefail
+          make build-rt
+          work=$(mktemp -d)
+          for fixture in 01_hello 02_arithmetic 03_function; do
+            src="tests/golden/$fixture.mn"
+            test -s "$src"
+            ./mnc emit-llvm "$src" > "$work/$fixture.ll"
+            test -s "$work/$fixture.ll"
+            llvm-as "$work/$fixture.ll" -o /dev/null
+            clang -O2 "$work/$fixture.ll" runtime/native/libmapanare_rt.a \
+              -lm -lpthread -ldl -o "$work/$fixture"
+            timeout 30 "$work/$fixture" > "$work/$fixture.stdout"
+            diff -u "tests/integration/expected/$fixture.expected" "$work/$fixture.stdout"
           done
-          echo "Golden smoke: ${PASS} pass, ${FAIL} fail"
-          [ "${FAIL}" -eq 0 ]
 
   # ---------------------------------------------------------------------------
   # Fixed-point verification: compiler compiles itself
   # ---------------------------------------------------------------------------
   fixed-point:
     name: Fixed-Point Bootstrap
+    needs: compiler-source
     runs-on: ubuntu-latest
     steps:
       - name: Checkout code
@@ -918,8 +923,8 @@ jobs:
       # "fixed-point bootstrap" claim unfalsifiable by construction
       # (v4.26.0 panel: Rattler #7, Anaconda). All of that logic is
       # now inside ``scripts/verify_fixed_point.sh`` with real teeth
-      # (``set -e``, explicit regression threshold, non-empty
-      # stage3.ll check, llvm-as validation). This job delegates to
+      # (successful compiler exits, exact stage2/stage3 equality,
+      # non-empty IR, llvm-as validation, executable goldens). This job delegates to
       # the script and propagates its exit code.
       - name: Verify fixed-point bootstrap
         shell: bash
@@ -927,6 +932,20 @@ jobs:
           set -e
           ulimit -s 65536
           bash scripts/verify_fixed_point.sh
+
+      - name: Exercise the verified successor at O0 and O2
+        shell: bash
+        run: |
+          set -euo pipefail
+          # A fresh checkout must have exactly one verified build. Match its
+          # input to the source used by the seed and native release jobs.
+          set -- build/fixed-point-*/mnc-stage2
+          test "$#" -eq 1
+          test -x "$1"
+          cmp mapanare/self/mnc_all.mn "$(dirname "$1")/mnc_all.mn"
+          export MAPANARE_TEST_MNC="$1"
+          export MAPANARE_TEST_RUNTIME=runtime/native/libmapanare_rt.a
+          python -m pytest -q tests/bootstrap/test_compiler_source.py
 
   # v5.19.1 Dk.6 — build the docker images locally on every CI run and
   # exercise the multi-stage hello-world. Catches Dockerfile drift,

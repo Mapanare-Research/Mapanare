@@ -52,8 +52,111 @@ struct FnEntry:
     name: String
     ret_type: String
     param_types: List<String>
+    borrows_strings: Bool
 
-fn new_fn_entry(name: String, ret: String, params: List<String>) -> FnEntry = new FnEntry { name: name, ret_type: ret, param_types: params }
+fn new_fn_entry(name: String, ret: String, params: List<String>, borrows: Bool) -> FnEntry = new FnEntry { name: name, ret_type: ret, param_types: params, borrows_strings: borrows }
+
+// A deliberately small, fail-closed borrowing proof. Only scalar/String/List
+// reads are allowed: no escaping stores, user/extern calls, moves, or async suspension
+// are allowed. Inspect every block, including unreachable ones. In particular,
+// a scalar return alone says nothing about whether a callee captures an input.
+fn borrow_scalar_type(ty: MIRType) -> Bool:
+    return ty.kind == TK_INT() || ty.kind == TK_FLOAT() || ty.kind == TK_BOOL() || ty.kind == TK_CHAR()
+
+fn borrow_read_type(ty: MIRType, depth: Int) -> Bool:
+    if depth > 32: return false
+    if borrow_scalar_type(ty) || ty.kind == TK_STRING(): return true
+    if ty.kind == TK_LIST():
+        if len(ty.args) == 0: return true
+        if len(ty.args) == 1: return borrow_read_type(ty.args[0], depth + 1)
+    return false
+
+fn borrow_local_type(ty: MIRType) -> Bool:
+    return borrow_read_type(ty, 0)
+
+fn borrow_instruction_safe(inst: Instruction, local_slots: List<String>) -> Bool:
+    let kind: String = instr_kind(inst)
+    if kind == "alloca" || kind == "jump": return true
+    if kind == "const":
+        let const_ty: MIRType = instr_const_type(inst)
+        return borrow_scalar_type(const_ty) || const_ty.kind == TK_STRING() || const_ty.kind == TK_VOID()
+    if kind == "copy":
+        return borrow_local_type(instr_dest(inst).ty) && borrow_local_type(instr_copy_src(inst).ty)
+    if kind == "index_get":
+        let obj: Value = instr_indexget_obj(inst)
+        let idx: Value = instr_indexget_idx(inst)
+        return obj.ty.kind == TK_LIST() && borrow_local_type(obj.ty) && idx.ty.kind == TK_INT() && borrow_local_type(instr_dest(inst).ty)
+    if kind == "index_set":
+        let obj: Value = instr_indexset_obj(inst)
+        let idx: Value = instr_indexset_idx(inst)
+        let val: Value = instr_indexset_val(inst)
+        return obj.ty.kind == TK_LIST() && idx.ty.kind == TK_INT() && val.ty.kind == TK_STRING()
+    if kind == "load" || kind == "store":
+        let mut ptr_name: String = ""
+        if kind == "load":
+            if !borrow_local_type(instr_dest(inst).ty): return false
+            ptr_name = instr_load_ptr(inst).name
+        else:
+            if !borrow_local_type(instr_store_val(inst).ty): return false
+            ptr_name = instr_store_ptr(inst).name
+        for slot_idx in 0..len(local_slots):
+            if local_slots[slot_idx] == ptr_name: return true
+        return false
+    if kind == "binop":
+        return borrow_scalar_type(instr_dest(inst).ty) && borrow_scalar_type(instr_binop_lhs(inst).ty) && borrow_scalar_type(instr_binop_rhs(inst).ty)
+    if kind == "unaryop":
+        return borrow_scalar_type(instr_dest(inst).ty) && borrow_scalar_type(instr_unaryop_operand(inst).ty)
+    if kind == "cast":
+        return borrow_scalar_type(instr_dest(inst).ty) && borrow_scalar_type(instr_cast_src(inst).ty) && borrow_scalar_type(instr_cast_type(inst))
+    if kind == "call":
+        // len(String/List) borrows; range construction/extraction only manipulates
+        // two integers. No other runtime or user calls are proven here.
+        let name: String = instr_call_fn(inst)
+        let args: List<Value> = instr_call_args(inst)
+        if name == "len":
+            if len(args) != 1: return false
+            let arg_kind: Int = args[0].ty.kind
+            return (arg_kind == TK_STRING() || arg_kind == TK_LIST()) && borrow_local_type(args[0].ty) && instr_dest(inst).ty.kind == TK_INT()
+        if name == "__mn_range" || name == "__mn_range_inclusive":
+            if len(args) != 2: return false
+            return args[0].ty.kind == TK_INT() && args[1].ty.kind == TK_INT() && instr_dest(inst).ty.kind == TK_RANGE()
+        if name == "__mn_range_start" || name == "__mn_range_end":
+            if len(args) != 1: return false
+            return args[0].ty.kind == TK_RANGE() && instr_dest(inst).ty.kind == TK_INT()
+        return false
+    if kind == "phi":
+        if !borrow_local_type(instr_dest(inst).ty): return false
+        let incoming: List<PhiEntry> = instr_phi_entries(inst)
+        for vi in 0..len(incoming):
+            if !borrow_local_type(incoming[vi].val.ty): return false
+        return true
+    if kind == "return":
+        let val: Option<Value> = instr_return_val(inst)
+        match val:
+            Some(v) => return borrow_scalar_type(v.ty)
+            _ => return true
+    if kind == "branch": return borrow_scalar_type(instr_branch_cond(inst).ty)
+    if kind == "switch": return borrow_scalar_type(instr_switch_tag(inst).ty)
+    return false
+
+fn function_borrows_strings(f: MIRFunction) -> Bool:
+    if len(f.blocks) == 0 || fn_is_async(f): return false
+    if !borrow_scalar_type(f.return_type) && f.return_type.kind != TK_VOID(): return false
+    for pi in 0..len(f.params):
+        if !borrow_local_type(f.params[pi].ty): return false
+    let mut local_slots: List<String> = []
+    for bi in 0..len(f.blocks):
+        let bb: BasicBlock = f.blocks[bi]
+        for ii in 0..len(bb.instructions):
+            let inst: Instruction = bb.instructions[ii]
+            if instr_kind(inst) == "alloca":
+                if !borrow_local_type(instr_alloca_type(inst)): return false
+                local_slots.push(instr_dest(inst).name)
+    for bi in 0..len(f.blocks):
+        let bb: BasicBlock = f.blocks[bi]
+        for ii in 0..len(bb.instructions):
+            if !borrow_instruction_safe(bb.instructions[ii], local_slots): return false
+    return true
 
 struct EmitState:
     lines: List<String>
@@ -110,6 +213,27 @@ struct EmitState:
     boxed_owned_source: List<String>
     // v5.6.4 — parallel source-SSA list for tensor_owned.
     tensor_owned_source: List<String>
+    // Native map ownership: shadow slots mirroring str_owned.
+    map_owned: List<String>
+    map_owned_source: List<String>
+    // v5.6.13 — call results returning structs carry one retained reference
+    // that is transferred to the first local that stores them.  Names in this
+    // set are consumed on that first store so list/map fields are not retained
+    // again.
+    fresh_struct_values: List<String>
+    // v5.6.13 — payload type for each boxed_owned slot. Used by drop glue
+    // to free owned resources inside Option/enum boxes before freeing the
+    // box itself. mir_void() means "no payload resources" (closure envs).
+    boxed_payload_ty: List<MIRType>
+    owned_struct_names: List<String>
+    owned_struct_list_indices: List<Int>
+    owned_struct_string_names: List<String>
+    owned_struct_string_indices: List<Int>
+    owned_struct_map_names: List<String>
+    owned_struct_map_indices: List<Int>
+    // MIR kind of the current function's return type — distinguishes
+    // Map from String, which share the {ptr, i64} LLVM layout.
+    current_ret_kind: Int
     // v5.8.6 We.1: host target detection (OS-1 mechanism, refined).
     // Replaces the v5.8.4 single `is_win64` flag — that name claimed
     // to mean "Win64" but was set whenever `_WIN32` was defined
@@ -148,7 +272,17 @@ fn new_emit_state(module_name: String) -> EmitState:
     let list_owned_source: List<String> = []
     let boxed_owned_source: List<String> = []
     let tensor_owned_source: List<String> = []
-    return new EmitState { lines: lines, counter: 0, functions: functions, structs: structs, module_name: module_name, str_counter: 0, str_globals: str_globals, current_ret_type: "void", enum_names: enum_names, enum_infos: enum_infos, enum_inline_slots: enum_inline_slots, str_owned: str_owned, list_owned: list_owned, boxed_owned: boxed_owned, tensor_owned: tensor_owned, moved_locals: moved_locals, entry_prelude_lines: entry_prelude_lines, entry_block_body: entry_block_body, in_entry_block: false, loop_depth: 0, str_owned_source: str_owned_source, list_owned_source: list_owned_source, boxed_owned_source: boxed_owned_source, tensor_owned_source: tensor_owned_source, is_windows: false, win_arch: 0 }
+    let map_owned: List<String> = []
+    let map_owned_source: List<String> = []
+    let fresh_struct_values: List<String> = []
+    let boxed_payload_ty: List<MIRType> = []
+    let owned_struct_names: List<String> = []
+    let owned_struct_list_indices: List<Int> = []
+    let owned_struct_string_names: List<String> = []
+    let owned_struct_string_indices: List<Int> = []
+    let owned_struct_map_names: List<String> = []
+    let owned_struct_map_indices: List<Int> = []
+    return new EmitState { lines: lines, counter: 0, functions: functions, structs: structs, module_name: module_name, str_counter: 0, str_globals: str_globals, current_ret_type: "void", enum_names: enum_names, enum_infos: enum_infos, enum_inline_slots: enum_inline_slots, str_owned: str_owned, list_owned: list_owned, boxed_owned: boxed_owned, tensor_owned: tensor_owned, moved_locals: moved_locals, entry_prelude_lines: entry_prelude_lines, entry_block_body: entry_block_body, in_entry_block: false, loop_depth: 0, str_owned_source: str_owned_source, list_owned_source: list_owned_source, boxed_owned_source: boxed_owned_source, tensor_owned_source: tensor_owned_source, map_owned: map_owned, map_owned_source: map_owned_source, fresh_struct_values: fresh_struct_values, boxed_payload_ty: boxed_payload_ty, owned_struct_names: owned_struct_names, owned_struct_list_indices: owned_struct_list_indices, owned_struct_string_names: owned_struct_string_names, owned_struct_string_indices: owned_struct_string_indices, owned_struct_map_names: owned_struct_map_names, owned_struct_map_indices: owned_struct_map_indices, current_ret_kind: 0, is_windows: false, win_arch: 0 }
 
 fn build_internal_struct_list() -> List<StructEntry>:
     let mut list: List<StructEntry> = []
@@ -157,12 +291,12 @@ fn build_internal_struct_list() -> List<StructEntry>:
     // insertvalue indices for subsequent make_entry calls.
     list.push(make_entry("StructEntry", ["name", "field_names", "field_types", "llvm_type"]))
     list.push(make_entry("MIRModule", ["name", "functions", "structs", "enums", "extern_fns", "agents", "pipes", "imports", "trait_names", "consts"]))
-    list.push(make_entry("LowerState", ["module", "current_fn", "current_block_idx", "tmp_counter", "block_counter", "vars", "scope_stack", "impl_methods", "struct_fields", "enum_variants", "lambda_vars", "fn_blocks", "generic_fns", "generic_structs", "generic_enums", "loop_header_label", "loop_exit_label", "comp_type_hint", "struct_update_counter", "chain_compare_counter", "expected_enum_name"]))
-    list.push(make_entry("EmitState", ["lines", "counter", "functions", "structs", "module_name", "str_counter", "str_globals", "current_ret_type", "enum_names", "enum_infos", "enum_inline_slots", "str_owned", "list_owned", "boxed_owned", "tensor_owned", "moved_locals", "entry_prelude_lines", "entry_block_body", "in_entry_block", "loop_depth", "str_owned_source", "list_owned_source", "boxed_owned_source", "tensor_owned_source", "is_windows", "win_arch"]))
+    list.push(make_entry("LowerState", ["module", "current_fn", "current_block_idx", "tmp_counter", "block_counter", "vars", "scope_stack", "impl_methods", "struct_fields", "enum_variants", "lambda_vars", "fn_blocks", "generic_fns", "generic_structs", "generic_enums", "loop_header_label", "loop_exit_label", "comp_type_hint", "map_type_hint", "struct_update_counter", "chain_compare_counter", "expected_enum_name", "current_fn_ret"]))
+    list.push(make_entry("EmitState", ["lines", "counter", "functions", "structs", "module_name", "str_counter", "str_globals", "current_ret_type", "enum_names", "enum_infos", "enum_inline_slots", "str_owned", "list_owned", "boxed_owned", "tensor_owned", "moved_locals", "entry_prelude_lines", "entry_block_body", "in_entry_block", "loop_depth", "str_owned_source", "list_owned_source", "boxed_owned_source", "tensor_owned_source", "map_owned", "map_owned_source", "fresh_struct_values", "boxed_payload_ty", "owned_struct_names", "owned_struct_list_indices", "owned_struct_string_names", "owned_struct_string_indices", "owned_struct_map_names", "owned_struct_map_indices", "current_ret_kind", "is_windows", "win_arch"]))
     list.push(make_entry("LowerResult", ["value", "state"]))
     list.push(make_entry("CompileResult", ["success", "ir_text", "errors"]))
-    list.push(make_entry("MatchBuildResult", ["state", "arm_labels", "arm_indices", "cases", "default_label"]))
-    list.push(make_entry("FnEntry", ["name", "ret_type", "param_types"]))
+    list.push(make_entry("MatchBuildResult", ["state", "arm_labels", "arm_indices", "cases_text", "default_label"]))
+    list.push(make_entry("FnEntry", ["name", "ret_type", "param_types", "borrows_strings"]))
     // StructEntry already registered first (above)
     list.push(make_entry("VarInfo", ["name", "current", "mutable"]))
     list.push(make_entry("StructFieldInfo", ["name", "field_names", "field_types"]))
@@ -197,18 +331,18 @@ fn register_all_internal_structs(st: EmitState) -> EmitState:
     let mut s: EmitState = st
     // MIRModule: name, functions, structs, enums, extern_fns, agents, pipes, imports, trait_names, consts
     s = register_internal_struct(s, "MIRModule", ["name", "functions", "structs", "enums", "extern_fns", "agents", "pipes", "imports", "trait_names", "consts"])
-    // LowerState: module, current_fn, current_block_idx, tmp_counter, block_counter, vars, scope_stack, impl_methods, struct_fields, enum_variants, lambda_vars, fn_blocks, generic_fns, generic_structs, generic_enums, loop_header_label, loop_exit_label, comp_type_hint, struct_update_counter, chain_compare_counter, expected_enum_name
-    s = register_internal_struct(s, "LowerState", ["module", "current_fn", "current_block_idx", "tmp_counter", "block_counter", "vars", "scope_stack", "impl_methods", "struct_fields", "enum_variants", "lambda_vars", "fn_blocks", "generic_fns", "generic_structs", "generic_enums", "loop_header_label", "loop_exit_label", "comp_type_hint", "struct_update_counter", "chain_compare_counter", "expected_enum_name"])
-    // EmitState: lines, counter, functions, structs, module_name, str_counter, str_globals, current_ret_type, enum_names, enum_infos, enum_inline_slots, str_owned, list_owned, boxed_owned, tensor_owned, moved_locals, entry_prelude_lines, entry_block_body, in_entry_block, loop_depth, str_owned_source, list_owned_source, boxed_owned_source, tensor_owned_source, is_windows, win_arch
-    s = register_internal_struct(s, "EmitState", ["lines", "counter", "functions", "structs", "module_name", "str_counter", "str_globals", "current_ret_type", "enum_names", "enum_infos", "enum_inline_slots", "str_owned", "list_owned", "boxed_owned", "tensor_owned", "moved_locals", "entry_prelude_lines", "entry_block_body", "in_entry_block", "loop_depth", "str_owned_source", "list_owned_source", "boxed_owned_source", "tensor_owned_source", "is_windows", "win_arch"])
+    // LowerState: module, current_fn, current_block_idx, tmp_counter, block_counter, vars, scope_stack, impl_methods, struct_fields, enum_variants, lambda_vars, fn_blocks, generic_fns, generic_structs, generic_enums, loop_header_label, loop_exit_label, comp_type_hint, map_type_hint, struct_update_counter, chain_compare_counter, expected_enum_name, current_fn_ret
+    s = register_internal_struct(s, "LowerState", ["module", "current_fn", "current_block_idx", "tmp_counter", "block_counter", "vars", "scope_stack", "impl_methods", "struct_fields", "enum_variants", "lambda_vars", "fn_blocks", "generic_fns", "generic_structs", "generic_enums", "loop_header_label", "loop_exit_label", "comp_type_hint", "map_type_hint", "struct_update_counter", "chain_compare_counter", "expected_enum_name", "current_fn_ret"])
+    // EmitState: lines, counter, functions, structs, module_name, str_counter, str_globals, current_ret_type, enum_names, enum_infos, enum_inline_slots, str_owned, list_owned, boxed_owned, tensor_owned, moved_locals, entry_prelude_lines, entry_block_body, in_entry_block, loop_depth, str_owned_source, list_owned_source, boxed_owned_source, tensor_owned_source, map_owned, map_owned_source, boxed_payload_ty, owned_struct_names, owned_struct_list_indices, owned_struct_string_names, owned_struct_string_indices, owned_struct_map_names, owned_struct_map_indices, current_ret_kind, is_windows, win_arch
+    s = register_internal_struct(s, "EmitState", ["lines", "counter", "functions", "structs", "module_name", "str_counter", "str_globals", "current_ret_type", "enum_names", "enum_infos", "enum_inline_slots", "str_owned", "list_owned", "boxed_owned", "tensor_owned", "moved_locals", "entry_prelude_lines", "entry_block_body", "in_entry_block", "loop_depth", "str_owned_source", "list_owned_source", "boxed_owned_source", "tensor_owned_source", "map_owned", "map_owned_source", "fresh_struct_values", "boxed_payload_ty", "owned_struct_names", "owned_struct_list_indices", "owned_struct_string_names", "owned_struct_string_indices", "owned_struct_map_names", "owned_struct_map_indices", "current_ret_kind", "is_windows", "win_arch"])
     // LowerResult: value, state
     s = register_internal_struct(s, "LowerResult", ["value", "state"])
     // CompileResult: success, ir_text, errors
     s = register_internal_struct(s, "CompileResult", ["success", "ir_text", "errors"])
-    // MatchBuildResult: state, arm_labels, arm_indices, cases, default_label
-    s = register_internal_struct(s, "MatchBuildResult", ["state", "arm_labels", "arm_indices", "cases", "default_label"])
-    // FnEntry: name, ret_type, param_types
-    s = register_internal_struct(s, "FnEntry", ["name", "ret_type", "param_types"])
+    // MatchBuildResult: state, arm_labels, arm_indices, cases_text, default_label
+    s = register_internal_struct(s, "MatchBuildResult", ["state", "arm_labels", "arm_indices", "cases_text", "default_label"])
+    // FnEntry: name, ret_type, param_types, borrows_strings
+    s = register_internal_struct(s, "FnEntry", ["name", "ret_type", "param_types", "borrows_strings"])
     // StructEntry: name, field_names, field_types, llvm_type
     s = register_internal_struct(s, "StructEntry", ["name", "field_names", "field_types", "llvm_type"])
     // VarInfo: name, current, mutable
@@ -258,7 +392,13 @@ fn emit_line(st: EmitState, line: String) -> EmitState:
     // (tracking-slot allocas queued by emit_track_string / _boxed /
     // _closure) can be flushed in front of it before pushing to lines.
     if st.in_entry_block:
-        st.entry_block_body.push(line)
+        // Fixed-size stack slots must execute once per invocation. Keeping
+        // them in loop blocks grows the stack on every iteration, including
+        // temporary runtime-call arguments. Preserve dynamic-count allocas.
+        if line.starts_with("  %") && line.contains(" = alloca ") && !line.contains(", i64 %") && !line.contains(", i32 %"):
+            st.entry_prelude_lines.push(line)
+        else:
+            st.entry_block_body.push(line)
     else:
         st.lines.push(line)
     st
@@ -829,6 +969,7 @@ fn get_fn_ret_prefix(name: String) -> String:
     if name == "malloc": return "noalias "
     if name == "__mn_alloc": return "noalias "
     if name == "__mn_map_new": return "noalias "
+    if name == "__mn_map_new_copying": return "noalias "
     if name == "__mn_signal_new": return "noalias "
     if name == "mapanare_agent_new": return "noalias "
     if name == "mn_arena_create": return "noalias "
@@ -915,6 +1056,8 @@ fn get_fn_attrs(name: String) -> String:
     if name == "__mn_list_new": return " nounwind willreturn"
     if name == "__mn_list_concat": return " nounwind willreturn"
     if name == "__mn_map_new": return " nounwind willreturn"
+    if name == "__mn_map_new_copying": return " nounwind willreturn"
+    if name == "__mn_map_del": return " nounwind willreturn"
     if name == "__mn_map_keys": return " nounwind willreturn"
     if name == "__mn_signal_new": return " nounwind willreturn"
     if name == "mapanare_agent_new": return " nounwind willreturn"
@@ -1073,6 +1216,9 @@ fn declare_all_runtime(st: EmitState) -> EmitState:
     let mut s: EmitState = st
 
     // String runtime
+    s = declare_runtime_fn(s, "__mn_sb_new", "ptr", "i64")
+    s = declare_runtime_fn(s, "__mn_sb_append", "void", "ptr, " + llvm_string())
+    s = declare_runtime_fn(s, "__mn_sb_finish", llvm_string(), "ptr")
     s = declare_runtime_fn(s, "__mn_str_concat", llvm_string(), llvm_string() + ", " + llvm_string())
     s = declare_runtime_fn(s, "__mn_str_eq", llvm_int(), llvm_string() + ", " + llvm_string())
     s = declare_runtime_fn(s, "__mn_str_cmp", llvm_int(), llvm_string() + ", " + llvm_string())
@@ -1140,6 +1286,8 @@ fn declare_all_runtime(st: EmitState) -> EmitState:
     s = declare_runtime_fn(s, "__mn_argv", llvm_string(), "i64")
     s = declare_runtime_fn(s, "__mn_file_read_or_empty", llvm_string(), llvm_string())
     s = declare_runtime_fn(s, "__mn_file_write", "i64", llvm_string() + ", " + llvm_string())
+    s = declare_runtime_fn(s, "__mn_build_cache_lookup", "i64", llvm_string() + ", " + llvm_string())
+    s = declare_runtime_fn(s, "__mn_build_cache_store", "i64", llvm_string() + ", " + llvm_string())
     s = declare_runtime_fn(s, "__mn_system", "i64", llvm_string())
     s = declare_runtime_fn(s, "__mn_str_eprint", "void", llvm_string())
     s = declare_runtime_fn(s, "__mn_str_eprintln", "void", llvm_string())
@@ -1207,6 +1355,16 @@ fn declare_all_runtime(st: EmitState) -> EmitState:
     // passed four args; the self-hosted emitter was declaring three
     // (panel carry-forward, 7th cycle closed here).
     s = declare_runtime_fn(s, "__mn_map_new", "ptr", "i64, i64, i64, i64")
+    s = declare_runtime_fn(s, "__mn_map_new_copying", "ptr", "i64, i64, i64, i64")
+    s = declare_runtime_fn(s, "__mn_map_del", "i64", "ptr, ptr")
+    s = declare_runtime_fn(s, "__mn_map_retain", "ptr", "ptr")
+    s = declare_runtime_fn(s, "__mn_map_free_deep", "void", "ptr")
+    s = declare_runtime_fn(s, "__mn_str_copy", "{ptr, i64}", "{ptr, i64}")
+    s = declare_runtime_fn(s, "__mn_str_clear_matching_owners", "void", "ptr, ptr")
+    s = declare_runtime_fn(s, "__mn_list_str_new_owned", llvm_list_rt(), "")
+    s = declare_runtime_fn(s, "__mn_list_list_new_owned", llvm_list_rt(), "")
+    s = declare_runtime_fn(s, "__mn_list_struct_new_owned", llvm_list_rt(), "i64, ptr, i64")
+    s = declare_runtime_fn(s, "__mn_list_retain", "void", "ptr")
     s = declare_runtime_fn(s, "__mn_map_set", "void", "ptr, ptr, ptr")
     s = declare_runtime_fn(s, "__mn_map_get", "ptr", "ptr, ptr")
     s = declare_runtime_fn(s, "__mn_map_len", "i64", "ptr")
@@ -1385,20 +1543,31 @@ fn declare_all_runtime(st: EmitState) -> EmitState:
 // ---------------------------------------------------------------------------
 
 fn register_mir_struct(st: EmitState, info: StructInfo) -> EmitState:
+    let mut s: EmitState = st
     let mut field_names: List<String> = []
     let mut field_types: List<String> = []
-    let mut llvm_fields: String = ""
     let mut fi: Int = 0
 
     for _ in 0..500:
         if fi >= len(info.fields):
+            // Build the LLVM field list after all field types are known.
+            // Doing this incrementally while mutating EmitState corrupted the
+            // accumulated string in some field orders (v5.6.13).
+            let mut llvm_fields: String = ""
+            let mut ft_i: Int = 0
+            for _ in 0..500:
+                if ft_i >= len(field_types): break
+                if ft_i > 0:
+                    llvm_fields = llvm_fields + ", " + field_types[ft_i]
+                else:
+                    llvm_fields = field_types[ft_i]
+                ft_i = ft_i + 1
             let ty: String = "{ " + llvm_fields + " }"
             let entry: StructEntry = new_struct_entry(info.name, field_names, field_types, ty)
-            st.structs.push(entry)
+            s.structs.push(entry)
 
             // Emit named struct type definition
-            let mut s: EmitState = emit_line(st, "%struct." + info.name + " = type " + ty)
-            return s
+            return emit_line(s, "%struct." + info.name + " = type " + ty)
         let fp: FieldPair = info.fields[fi]
         let mut fty: String = resolve_mir_type(fp.val.ty)
         // Detect self-referential fields (e.g. TypeInfo has Option<TypeInfo>).
@@ -1412,14 +1581,19 @@ fn register_mir_struct(st: EmitState, info: StructInfo) -> EmitState:
         let self_enum2: String = "%enum." + info.name + "}"
         if fty.contains(self_struct) || fty.contains(self_struct2) || fty.contains(self_enum) || fty.contains(self_enum2):
             fty = llvm_ptr()
+        if list_type_copies_inputs(fp.val.ty):
+            s.owned_struct_names.push(info.name)
+            s.owned_struct_list_indices.push(fi)
+        if fp.val.ty.kind == TK_STRING():
+            s.owned_struct_string_names.push(info.name)
+            s.owned_struct_string_indices.push(fi)
+        if fp.val.ty.kind == TK_MAP():
+            s.owned_struct_map_names.push(info.name)
+            s.owned_struct_map_indices.push(fi)
         field_names.push(fp.name)
         field_types.push(fty)
-        if fi > 0:
-            llvm_fields = llvm_fields + ", " + fty
-        else:
-            llvm_fields = fty
         fi = fi + 1
-    return st
+    return s
 
 // ---------------------------------------------------------------------------
 // Enum type registration from MIR
@@ -1640,7 +1814,23 @@ fn emit_mir_instruction(st: EmitState, inst: Instruction) -> EmitState:
     // of which compiler produced this binary.  Dispatches via match-on-string
     // (not match-on-enum) for cross-compilation stability.
     let kind: String = instr_kind(inst)
-    emit_mir_by_kind(st, inst, kind)
+    let emitted: EmitState = emit_mir_by_kind(st, inst, kind)
+    if kind == "call" || kind == "copy" || kind == "struct_init":
+        let dest: Value = instr_dest(inst)
+        if dest.ty.kind == TK_STRUCT():
+                        // v5.6.13: both copy and struct_init acquire an independent
+            // reference for the new struct's List/Map fields. The source
+            // locals are released by their own shadow slots, so no explicit
+            // move/clear is required here.
+            // v5.6.13 — call results and struct_init results own their fields
+            // (callee retained or source locals were moved/copied).  Take the
+            // reference without an extra retain.  Copies are borrowed aliases
+            // and must retain.
+            let borrow: Bool = kind == "copy"
+            let mut with_lists: EmitState = emit_track_struct_lists(emitted, dest, dest.name, borrow)
+            let with_strings: EmitState = emit_track_struct_strings(with_lists, dest, dest.name, borrow)
+            return emit_track_struct_maps(with_strings, dest, dest.name, borrow)
+    return emitted
 
 fn emit_mir_by_kind(st: EmitState, inst: Instruction, kind: String) -> EmitState:
     if kind == "const": return emit_const(st, instr_dest(inst), instr_const_type(inst), instr_const_val(inst))
@@ -1711,7 +1901,13 @@ fn emit_mir_by_kind(st: EmitState, inst: Instruction, kind: String) -> EmitState
         // this handler is symmetric with the Python _do_move stub
         // installed in Phase 1 and ready to consume lowerer output.
         let mv_val: Value = instr_move_val(inst)
-        let stripped: String = ret_val_base(mv_val.name)
+        if mv_val.ty.kind == TK_STRING():
+            return emit_move_string(st, mv_val.name)
+        if mv_val.ty.kind == TK_MAP():
+            return emit_move_map(st, mv_val.name)
+        if mv_val.ty.kind == TK_LIST():
+            return emit_move_list(st, mv_val.name)
+        let stripped: String = local_owner_base(mv_val.name)
         if stripped == "": return st
         if list_has_string(st.moved_locals, stripped): return st
         let mut s: EmitState = st
@@ -2105,13 +2301,51 @@ fn emit_copy(st: EmitState, dest: Value, src: Value) -> EmitState:
     // Bool: use bitwise identity (and true)
     if ty == "i1":
         return emit_line(s, "  " + dest.name + " = and i1 " + src.name + ", true")
+    // Owned map alias: acquire a reference for the new binding so both
+    // bindings release independently at exit (retain/free_deep balance).
+    if src.ty.kind == TK_MAP():
+        let msrc: String = "%copy.mp" + toString(s.counter)
+        s.counter = s.counter + 1
+        s = emit_line(s, "  " + msrc + " = extractvalue {ptr, i64} " + src.name + ", 0")
+        let mkeep: String = "%copy.mr" + toString(s.counter)
+        s.counter = s.counter + 1
+        s = emit_rt_call(s, mkeep, "ptr", "__mn_map_retain", "ptr " + msrc)
+        let map_tmp: String = dest.name + ".cpy"
+        s = emit_line(s, "  " + map_tmp + " = alloca " + use_ty)
+        s = emit_line(s, "  store " + use_ty + " " + src.name + ", ptr " + map_tmp)
+        s = emit_line(s, "  " + dest.name + " = load " + use_ty + ", ptr " + map_tmp)
+        return emit_track_map(s, dest.name)
     // Aggregate types (structs, enums, options, results, lists) cannot use `add`.
     // Use alloca/store/load to copy the value through memory.
     if use_ty.starts_with("%struct.") || use_ty.starts_with("%enum.") || use_ty.starts_with("{"):
+        let mut copied: String = src.name
+        if src.ty.kind == TK_STRUCT():
+            let indices: List<String> = owned_struct_string_paths(s, src.ty.name)
+            for fi in 0..len(indices):
+                let path: String = indices[fi]
+                let id: String = toString(s.counter)
+                s.counter = s.counter + 1
+                let source: String = if fi == 0 { src.name } else { "%copy.struct.updated." + toString(s.counter - 2) }
+                let old_field: String = "%copy.struct.string." + id
+                let new_field: String = "%copy.struct.string.owned." + id
+                let updated: String = "%copy.struct.updated." + id
+                s = emit_line(s, "  " + old_field + " = extractvalue " + use_ty + " " + source + ", " + path)
+                s = emit_rt_call(s, new_field, llvm_string(), "__mn_str_copy", llvm_string() + " " + old_field)
+                s = emit_line(s, "  " + updated + " = insertvalue " + use_ty + " " + source + ", " + llvm_string() + " " + new_field + ", " + path)
+            if len(indices) > 0:
+                copied = "%copy.struct.updated." + toString(s.counter - 1)
+            // List/Map fields are reference-counted shared handles.  The
+            // destination store will retain them via emit_track_struct_*,
+            // and the source's owner slot will release on scope exit, so
+            // no extra retain is needed here (unlike moving into a heap
+            // box, which leaves the source owner behind).
         let tmp_a: String = dest.name + ".cpy"
         s = emit_line(s, "  " + tmp_a + " = alloca " + use_ty)
-        s = emit_line(s, "  store " + use_ty + " " + src.name + ", " + "ptr " + tmp_a)
-        return emit_line(s, "  " + dest.name + " = load " + use_ty + ", " + "ptr " + tmp_a)
+        s = emit_line(s, "  store " + use_ty + " " + copied + ", " + "ptr " + tmp_a)
+        s = emit_line(s, "  " + dest.name + " = load " + use_ty + ", " + "ptr " + tmp_a)
+        // Shadow slots for struct resource fields are registered and filled
+        // by emit_mir_instruction's post-processing for this copy instruction.
+        return s
     // Scalars (i64, double, ptr, etc.): use add 0 identity
     return emit_line(s, "  " + dest.name + " = add " + use_ty + " 0, " + src.name)
 
@@ -2206,6 +2440,7 @@ fn emit_binop(st: EmitState, dest: Value, op: BinOpKind, lhs: Value, rhs: Value)
             s = emit_line(s, "  " + ra_name + " = alloca " + llvm_list_rt())
             s = emit_line(s, "  store " + llvm_list_rt() + " " + rn + ", ptr " + ra_name)
             s = emit_rt_call(s, dn, llvm_list_rt(), "__mn_list_concat", "ptr " + la_name + ", ptr " + ra_name)
+            s = emit_track_list(s, dn)
         else:
             if is_float { s = emit_line(s, emit_fadd(dn, ln, rn)) } else { s = emit_line(s, emit_add(dn, llvm_int(), ln, rn)) }
     else if op_str == "sub":
@@ -2309,11 +2544,87 @@ fn emit_struct_init(st: EmitState, dest: Value, ty: MIRType, fields: List<FieldP
             let fp: FieldPair = fields[i]
             let mut fty: String = resolve_mir_type(fp.val.ty)
             let val_name: String = fp.val.name
+            let mut final_val: String = val_name
             // If MIR type is unknown, use the registered struct field type
             if fty == "i64" && fp.val.ty.kind == TK_UNKNOWN() && i < len(field_types):
                 fty = field_types[i]
+            // Determine actual field kind from MIR type or resolved LLVM type.
+            let is_struct_field: Bool = fp.val.ty.kind == TK_STRUCT() || (fp.val.ty.kind == TK_UNKNOWN() && fty.starts_with("%struct."))
+            let is_string_field: Bool = fp.val.ty.kind == TK_STRING() || (fp.val.ty.kind == TK_UNKNOWN() && fty == llvm_string())
+            let is_list_field: Bool = fp.val.ty.kind == TK_LIST() || (fp.val.ty.kind == TK_UNKNOWN() && fty == llvm_list_rt())
+            let is_map_field: Bool = fp.val.ty.kind == TK_MAP() || (fp.val.ty.kind == TK_UNKNOWN() && fty == llvm_map_type())
+            let mut field_struct_name: String = ""
+            if is_struct_field && fp.val.ty.kind == TK_STRUCT():
+                field_struct_name = fp.val.ty.name
+            else if is_struct_field && fty.starts_with("%struct."):
+                field_struct_name = fty.substr(8, len(fty) - 8)
+            if is_struct_field:
+                // The source struct keeps its own owner slots. Copy nested
+                // strings into this new aggregate before it takes ownership.
+                let child_paths: List<String> = owned_struct_string_paths(s, field_struct_name)
+                for ci in 0..len(child_paths):
+                    let id: String = toString(s.counter)
+                    s.counter = s.counter + 1
+                    let source: String = if ci == 0 { val_name } else { "%init.nested.updated." + toString(s.counter - 2) }
+                    let old_field: String = "%init.nested.string." + id
+                    let copied: String = "%init.nested.string.copy." + id
+                    let updated: String = "%init.nested.updated." + id
+                    s = emit_line(s, "  " + old_field + " = extractvalue " + fty + " " + source + ", " + child_paths[ci])
+                    s = emit_rt_call(s, copied, llvm_string(), "__mn_str_copy", llvm_string() + " " + old_field)
+                    s = emit_line(s, "  " + updated + " = insertvalue " + fty + " " + source + ", " + llvm_string() + " " + copied + ", " + child_paths[ci])
+                let insert_val: String = if len(child_paths) > 0 { "%init.nested.updated." + toString(s.counter - 1) } else { val_name }
+                final_val = insert_val
+                // Nested List/Map fields are retained so the outer struct owns an
+                // independent share; the inner struct keeps its own share and is
+                // dropped normally.  This avoids double-frees when both inner and
+                // outer struct owner slots hold the same moved handle.
+                let child_lists: List<String> = owned_struct_list_paths(s, field_struct_name)
+                for ci in 0..len(child_lists):
+                    let id: String = toString(s.counter)
+                    s.counter = s.counter + 1
+                    let field: String = "%init.nested.list." + id
+                    let held: String = "%init.nested.list.keep." + id
+                    s = emit_line(s, "  " + field + " = extractvalue " + fty + " " + insert_val + ", " + child_lists[ci])
+                    s = emit_line(s, "  " + held + " = alloca " + llvm_list_rt())
+                    s = emit_line(s, "  store " + llvm_list_rt() + " " + field + ", ptr " + held)
+                    s = emit_rt_call_void(s, "__mn_list_retain", "ptr " + held)
+                let child_maps: List<String> = owned_struct_map_paths(s, field_struct_name)
+                for ci in 0..len(child_maps):
+                    let id: String = toString(s.counter)
+                    s.counter = s.counter + 1
+                    let field: String = "%init.nested.map." + id
+                    let map_ptr: String = "%init.nested.map.ptr." + id
+                    let kept: String = "%init.nested.map.keep." + id
+                    s = emit_line(s, "  " + field + " = extractvalue " + fty + " " + insert_val + ", " + child_maps[ci])
+                    s = emit_line(s, "  " + map_ptr + " = extractvalue " + llvm_map_type() + " " + field + ", 0")
+                    s = emit_rt_call(s, kept, "ptr", "__mn_map_retain", "ptr " + map_ptr)
+            // v5.6.13 — direct String fields are copied into the aggregate so the
+            // source local can still free its original while the struct owns a
+            // independent snapshot.
+            if is_string_field:
+                let copied: String = "%init.string.copy." + toString(s.counter)
+                s.counter = s.counter + 1
+                s = emit_rt_call(s, copied, llvm_string(), "__mn_str_copy", llvm_string() + " " + val_name)
+                final_val = copied
             let tmp_name: String = dn + ".f" + toString(i)
-            s = emit_line(s, emit_insertvalue(tmp_name, struct_ty, agg, val_name, fty, toString(i)))
+            s = emit_line(s, emit_insertvalue(tmp_name, struct_ty, agg, final_val, fty, toString(i)))
+            // v5.6.13 — List/Map fields are retained so the new struct owns an
+            // independent share.  String fields are copied above.  Struct fields
+            // retain their nested resource leaves above.  The source locals keep
+            // their own shares and are released by their own drop glue.
+            if is_list_field:
+                let held: String = "%init.list.keep." + toString(s.counter)
+                s.counter = s.counter + 1
+                s = emit_line(s, "  " + held + " = alloca " + llvm_list_rt())
+                s = emit_line(s, "  store " + llvm_list_rt() + " " + val_name + ", ptr " + held)
+                s = emit_rt_call_void(s, "__mn_list_retain", "ptr " + held)
+            else if is_map_field:
+                let map_ptr: String = "%init.map.ptr." + toString(s.counter)
+                s.counter = s.counter + 1
+                s = emit_line(s, "  " + map_ptr + " = extractvalue " + llvm_map_type() + " " + val_name + ", 0")
+                let kept: String = "%init.map.keep." + toString(s.counter)
+                s.counter = s.counter + 1
+                s = emit_rt_call(s, kept, "ptr", "__mn_map_retain", "ptr " + map_ptr)
             agg = tmp_name
             i = i + 1
     // Copy the final insertvalue result to dest via alloca/store/load
@@ -2377,6 +2688,20 @@ fn emit_field_get(st: EmitState, dest: Value, obj: Value, field_name: String) ->
     match struct_opt:
         Some(se) =>:
             let idx: Int = find_field_index(se.field_names, field_name)
+            if dest.ty.kind == TK_STRING() && idx < len(se.field_types):
+                if se.field_types[idx] == llvm_string():
+                    let borrowed: String = dn + ".borrowed"
+                    s = emit_line(s, emit_extractvalue(borrowed, obj_ty, on, toString(idx)))
+                    s = emit_rt_call(s, dn, llvm_string(), "__mn_str_copy", llvm_string() + " " + borrowed)
+                    return emit_track_string(s, dn)
+            if dest.ty.kind == TK_MAP() && idx < len(se.field_types):
+                if se.field_types[idx] == llvm_map_type():
+                    s = emit_line(s, emit_extractvalue(dn, obj_ty, on, toString(idx)))
+                    let field_ptr: String = dn + ".map.ptr"
+                    let kept: String = dn + ".map.keep"
+                    s = emit_line(s, "  " + field_ptr + " = extractvalue " + llvm_map_type() + " " + dn + ", 0")
+                    s = emit_rt_call(s, kept, "ptr", "__mn_map_retain", "ptr " + field_ptr)
+                    return emit_track_map(s, dn)
             s = emit_line(s, emit_extractvalue(dn, obj_ty, on, toString(idx)))
             return s
         _ =>:
@@ -2425,7 +2750,46 @@ fn emit_field_set(st: EmitState, obj: Value, field_name: String, val: Value) -> 
         let gep: String = "%" + strip_percent(obj.name) + "_fp" + toString(s.counter)
         s.counter = s.counter + 1
         s = emit_line(s, "  " + gep + " = getelementptr inbounds " + struct_ty + ", ptr " + obj.name + ", i32 0, i32 " + toString(idx))
-        s = emit_line(s, "  store " + val_ty + " " + val.name + ", ptr " + gep)
+        let slot: String = struct_string_slot(obj, toString(idx))
+        if val_ty == llvm_string() && list_has_string(s.str_owned, slot):
+            let id: String = toString(s.counter)
+            s.counter = s.counter + 1
+            let copied: String = "%field.string.copy." + id
+            let previous: String = "%field.string.previous." + id
+            s = emit_rt_call(s, copied, llvm_string(), "__mn_str_copy", llvm_string() + " " + val.name)
+            s = emit_line(s, "  " + previous + " = load " + llvm_string() + ", ptr %" + slot)
+            s = emit_rt_call_void(s, "__mn_str_free", llvm_string() + " " + previous)
+            s = emit_line(s, "  store " + val_ty + " " + copied + ", ptr " + gep)
+            s = emit_line(s, "  store " + val_ty + " " + copied + ", ptr %" + slot)
+        else if val_ty == llvm_list_rt() && list_has_string(s.list_owned, struct_list_slot(obj, toString(idx))):
+            // Field and shadow slot represent one share. Retain before
+            // releasing so self-assignment and aliases are safe.
+            let list_slot: String = struct_list_slot(obj, toString(idx))
+            let held: String = "%field.list.keep." + toString(s.counter)
+            s.counter = s.counter + 1
+            s.entry_prelude_lines.push("  " + held + " = alloca " + llvm_list_rt() + ", align 8")
+            s = emit_line(s, "  store " + val_ty + " " + val.name + ", ptr " + held)
+            s = emit_rt_call_void(s, "__mn_list_retain", "ptr " + held)
+            s = emit_rt_call_void(s, "__mn_list_free", "ptr %" + list_slot)
+            s = emit_line(s, "  store " + val_ty + " " + val.name + ", ptr " + gep)
+            s = emit_line(s, "  store " + val_ty + " " + val.name + ", ptr %" + list_slot)
+        else if val_ty == llvm_map_type() && list_has_string(s.map_owned, struct_map_slot(obj, toString(idx))):
+            let id: String = toString(s.counter)
+            s.counter = s.counter + 1
+            let map_slot: String = struct_map_slot(obj, toString(idx))
+            let new_ptr: String = "%field.map.new.ptr." + id
+            let kept: String = "%field.map.keep." + id
+            let previous: String = "%field.map.previous." + id
+            let previous_ptr: String = "%field.map.previous.ptr." + id
+            s = emit_line(s, "  " + new_ptr + " = extractvalue " + llvm_map_type() + " " + val.name + ", 0")
+            s = emit_rt_call(s, kept, "ptr", "__mn_map_retain", "ptr " + new_ptr)
+            s = emit_line(s, "  " + previous + " = load " + llvm_map_type() + ", ptr %" + map_slot)
+            s = emit_line(s, "  " + previous_ptr + " = extractvalue " + llvm_map_type() + " " + previous + ", 0")
+            s = emit_rt_call_void(s, "__mn_map_free_deep", "ptr " + previous_ptr)
+            s = emit_line(s, "  store " + val_ty + " " + val.name + ", ptr " + gep)
+            s = emit_line(s, "  store " + val_ty + " " + val.name + ", ptr %" + map_slot)
+        else:
+            s = emit_line(s, "  store " + val_ty + " " + val.name + ", ptr " + gep)
     else:
         let tmp_name: String = "%" + strip_percent(obj.name) + "_set" + toString(s.counter)
         s.counter = s.counter + 1
@@ -2462,45 +2826,23 @@ fn try_emit_struct_construct(st: EmitState, dest: Value, fn_name: String, args: 
     return result
 
 fn emit_struct_init_from_values(st: EmitState, dest: Value, ty: MIRType, values: List<Value>) -> EmitState:
-    // Build struct from a list of values (field order matches struct definition)
-    let struct_ty: String = resolve_mir_type(ty)
-    let mut s: EmitState = st
-    let dn: String = dest.name
-    let mut agg: String = "undef"
-    let nfields: Int = len(values)
-
-    // Lookup registered field types for this struct
-    let field_types: List<String> = lookup_struct_field_types(s, ty.name)
-
+    // v5.6.13 — Reuse emit_struct_init so __new_<Struct> paths get the same
+    // String copying and List/Map/Struct source-slot clearing as named-field
+    // construction.
+    let se_opt: Option<StructEntry> = find_struct_entry(st, ty.name)
+    let mut field_names: List<String> = []
+    match se_opt:
+        Some(se) => field_names = se.field_names
+        _ => field_names = []
+    let mut pairs: List<FieldPair> = []
+    let n: Int = len(values)
     let mut i: Int = 0
     for _ in 0..500:
-        if i < nfields:
-            let v: Value = values[i]
-            let mut fty: String = resolve_type(st, v.ty)
-            let vname: String = v.name
-            // Always prefer registered field types for struct construction.
-            // MIR value types are often wrong (unknown/empty name) due to
-            // COW corruption in nested lists. The emitter's struct registry
-            // (from type definitions) is authoritative.
-            if i < len(field_types):
-                let rft: String = field_types[i]
-                if len(rft) > 2 && rft != "i64":
-                    fty = rft
-            let tmp_name: String = dn + ".f" + toString(i)
-            s = emit_line(s, emit_insertvalue(tmp_name, struct_ty, agg, vname, fty, toString(i)))
-            agg = tmp_name
+        if i < n:
+            let name: String = if i < len(field_names) { field_names[i] } else { "f" + toString(i) }
+            pairs.push(new_field_pair(name, values[i]))
             i = i + 1
-    // Copy the final insertvalue result to dest.
-    //
-    // v5.6.13 — scratch alloca renamed `.si` → `.addr` to align with
-    // emit_struct_init above. See that function's comment for the
-    // destination-passing rationale.
-    if nfields > 0:
-        let cpy_a: String = dn + ".addr"
-        s = emit_line(s, "  " + cpy_a + " = alloca " + struct_ty)
-        s = emit_line(s, "  store " + struct_ty + " " + agg + ", " + "ptr " + cpy_a)
-        s = emit_line(s, "  " + dn + " = load " + struct_ty + ", " + "ptr " + cpy_a)
-    return s
+    return emit_struct_init(st, dest, ty, pairs)
 
 fn find_list_field_index(st: EmitState, struct_name: String, dest: Value) -> String:
     // The struct_name may be "StructName:field_name" (encoded by lowerer)
@@ -2799,6 +3141,11 @@ fn emit_list_push_call(st: EmitState, dest: Value, args: List<Value>) -> EmitSta
             let wb_sf: String = "%push_wb" + cnt
             s = emit_line(s, "  " + wb_sf + " = load " + llvm_list_rt() + ", ptr " + tmp_sf)
             s = emit_line(s, "  store " + llvm_list_rt() + " " + wb_sf + ", ptr " + gep)
+            // Push may detach a shared list. Keep the struct field owner
+            // pointed at the new handle; the runtime consumed its old share.
+            let owner_slot: String = "struct_owner." + ret_val_base(list_ref) + "." + field_idx
+            if list_has_string(s.list_owned, owner_slot):
+                s = emit_line(s, "  store " + llvm_list_rt() + " " + wb_sf + ", ptr %" + owner_slot)
         else if list_ref.contains(".addr"):
             // Simple alloca push: same temp+writeback pattern
             let tmp_sa: String = "%push_tmp" + cnt
@@ -2842,23 +3189,62 @@ fn emit_list_init(st: EmitState, dest: Value, elem_ty: MIRType, elements: List<V
     // ~376 bytes of dead stack space per List<scalar>.
     let list_name: String = dn + ".new"
     let elem_llvm_ty: String = resolve_mir_type(elem_ty)
+    // Owned constructors carry the element copy/drop policy: push/set
+    // copy in, final release drops elements. Mirrors container_policy.py.
     let mut use_gep_trick: Bool = false
     if elem_llvm_ty.starts_with("%struct."): use_gep_trick = true
     if elem_llvm_ty.starts_with("%enum."): use_gep_trick = true
     if elem_llvm_ty.starts_with("{"): use_gep_trick = true
-    if use_gep_trick:
-        let elem_sz: String = dn + ".elem.sz"
-        s = emit_line(s, "  " + elem_sz + " = ptrtoint ptr getelementptr (" + elem_llvm_ty + ", ptr null, i32 1) to i64")
-        s = emit_rt_call(s, list_name, llvm_list_rt(), "__mn_list_new", "i64 " + elem_sz)
+    if elem_ty.kind == TK_STRING():
+        s = emit_rt_call(s, list_name, llvm_list_rt(), "__mn_list_str_new_owned", "")
     else:
-        let mut elem_sz_n: Int = llvm_type_size(elem_llvm_ty)
-        if elem_ty.kind == TK_UNKNOWN():
-            // Genuinely unknown elem_ty — keep a defensive 384-byte
-            // floor. Investigation candidate for v5.6.13: every UNKNOWN
-            // here is a potential lowerer-side gap (let lower_let_list_hint
-            // failed to propagate the type).
-            if elem_sz_n < 384: elem_sz_n = 384
-        s = emit_rt_call(s, list_name, llvm_list_rt(), "__mn_list_new", "i64 " + toString(elem_sz_n))
+        if elem_ty.kind == TK_LIST():
+            s = emit_rt_call(s, list_name, llvm_list_rt(), "__mn_list_list_new_owned", "")
+        else:
+            let mut struct_paths: List<String> = []
+            let mut struct_kinds: List<Int> = []
+            if elem_llvm_ty.starts_with("%struct."):
+                let elem_name: String = elem_llvm_ty.substr(8, len(elem_llvm_ty) - 8)
+                struct_paths = owned_struct_string_paths(s, elem_name)
+                for fi in 0..len(struct_paths): struct_kinds.push(1)
+                let list_paths: List<String> = owned_struct_list_paths(s, elem_name)
+                for fi in 0..len(list_paths):
+                    struct_paths.push(list_paths[fi])
+                    struct_kinds.push(2)
+                let map_paths: List<String> = owned_struct_map_paths(s, elem_name)
+                for fi in 0..len(map_paths):
+                    struct_paths.push(map_paths[fi])
+                    struct_kinds.push(3)
+            if len(struct_paths) > 0:
+                let elem_sz: String = dn + ".elem.sz"
+                let fields_ptr: String = dn + ".owned.fields"
+                let field_ty: String = "[" + toString(len(struct_paths)) + " x {i64, i64}]"
+                s.entry_prelude_lines.push("  " + fields_ptr + " = alloca " + field_ty + ", align 8")
+                for fi in 0..len(struct_paths):
+                    let off: String = dn + ".field.off." + toString(fi)
+                    let off_slot: String = dn + ".field.off.slot." + toString(fi)
+                    let kind_slot: String = dn + ".field.kind.slot." + toString(fi)
+                    let indices: String = "i32 0, i32 " + struct_paths[fi].replace(", ", ", i32 ")
+                    s.entry_prelude_lines.push("  " + off + " = ptrtoint ptr getelementptr (" + elem_llvm_ty + ", ptr null, " + indices + ") to i64")
+                    s.entry_prelude_lines.push("  " + off_slot + " = getelementptr inbounds " + field_ty + ", ptr " + fields_ptr + ", i32 0, i32 " + toString(fi) + ", i32 0")
+                    s.entry_prelude_lines.push("  store i64 " + off + ", ptr " + off_slot)
+                    s.entry_prelude_lines.push("  " + kind_slot + " = getelementptr inbounds " + field_ty + ", ptr " + fields_ptr + ", i32 0, i32 " + toString(fi) + ", i32 1")
+                    s.entry_prelude_lines.push("  store i64 " + toString(struct_kinds[fi]) + ", ptr " + kind_slot)
+                s = emit_line(s, "  " + elem_sz + " = ptrtoint ptr getelementptr (" + elem_llvm_ty + ", ptr null, i32 1) to i64")
+                s = emit_rt_call(s, list_name, llvm_list_rt(), "__mn_list_struct_new_owned", "i64 " + elem_sz + ", ptr " + fields_ptr + ", i64 " + toString(len(struct_paths)))
+            else if use_gep_trick:
+                let elem_sz: String = dn + ".elem.sz"
+                s = emit_line(s, "  " + elem_sz + " = ptrtoint ptr getelementptr (" + elem_llvm_ty + ", ptr null, i32 1) to i64")
+                s = emit_rt_call(s, list_name, llvm_list_rt(), "__mn_list_new", "i64 " + elem_sz)
+            else:
+                let mut elem_sz_n: Int = llvm_type_size(elem_llvm_ty)
+                if elem_ty.kind == TK_UNKNOWN():
+                    // Genuinely unknown elem_ty — keep a defensive 384-byte
+                    // floor. Investigation candidate for v5.6.13: every UNKNOWN
+                    // here is a potential lowerer-side gap (let lower_let_list_hint
+                    // failed to propagate the type).
+                    if elem_sz_n < 384: elem_sz_n = 384
+                s = emit_rt_call(s, list_name, llvm_list_rt(), "__mn_list_new", "i64 " + toString(elem_sz_n))
 
     // v5.4.1 Phase 3.7 — hoist the alloca to the entry-block prelude
     // so it dominates drop-glue loads at every function exit, even
@@ -2928,8 +3314,16 @@ fn emit_index_get(st: EmitState, dest: Value, obj: Value, idx: Value) -> EmitSta
         // Call __mn_map_get → ptr to value
         let vptr: String = "%mg_vp" + cnt_mg
         s = emit_line(s, "  " + vptr + " = call ptr @__mn_map_get(ptr " + mptr + ", ptr " + ka + ")")
-        // Load value from pointer
+        // Load value from pointer. Runtime get returns a borrow, so
+        // String results take an owned snapshot that survives entry
+        // replacement/deletion (mirrors the Python unproven-view copy).
         let dest_ty: String = resolve_type(st, dest.ty)
+        if dest.ty.kind == TK_STRING():
+            let rawv: String = dn + ".raw"
+            s = emit_line(s, "  " + rawv + " = load " + llvm_string() + ", ptr " + vptr)
+            s = emit_rt_call(s, dn, llvm_string(), "__mn_str_copy", llvm_string() + " " + rawv)
+            s = emit_track_string(s, dn)
+            return s
         if dest_ty != "i64" && dest_ty != "ptr":
             s = emit_line(s, "  " + dn + " = load " + dest_ty + ", ptr " + vptr)
         else:
@@ -2989,9 +3383,16 @@ fn emit_index_get(st: EmitState, dest: Value, obj: Value, idx: Value) -> EmitSta
         s = emit_line(s, "  " + dn + " = load " + dest_ty + ", ptr " + ep)
     else:
         // Slow path: opaque call for String, Bool, structs, etc.
+        // String results take an owned snapshot: the borrow dies at
+        // the next mutation/growth of the owning buffer.
         let raw: String = dn + ".raw"
         s = emit_rt_call(s, raw, "ptr", "__mn_list_get", "ptr " + tmp + ", i64 " + idx.name)
-        s = emit_line(s, "  " + dn + " = load " + dest_ty + ", ptr " + raw)
+        if dest.ty.kind == TK_STRING():
+            s = emit_line(s, "  " + raw + ".v = load " + llvm_string() + ", ptr " + raw)
+            s = emit_rt_call(s, dn, llvm_string(), "__mn_str_copy", llvm_string() + " " + raw + ".v")
+            s = emit_track_string(s, dn)
+        else:
+            s = emit_line(s, "  " + dn + " = load " + dest_ty + ", ptr " + raw)
     return s
 
 // ---------------------------------------------------------------------------
@@ -3105,19 +3506,100 @@ fn emit_index_set(st: EmitState, obj: Value, idx: Value, val: Value) -> EmitStat
 // Alloca/Load/Store instructions
 // ---------------------------------------------------------------------------
 
-fn emit_alloca(st: EmitState, dest: Value, ty: MIRType) -> EmitState = emit_line(st, llvm_alloca(dest.name, resolve_type(st, ty)))
+fn list_type_copies_inputs(ty: MIRType) -> Bool:
+    if ty.kind != TK_LIST(): return false
+    if len(ty.args) == 0: return false
+    // A list of enums still owns its buffer. Sharing the handle needs a
+    // retain for copy-on-write, even though push does not copy enum boxes.
+    let kind: Int = ty.args[0].kind
+    return kind == TK_ENUM() || list_copies_inputs(kind)
 
-fn emit_load(st: EmitState, dest: Value, ptr: Value) -> EmitState = emit_line(st, llvm_load(dest.name, resolve_type(st, dest.ty), ptr.name))
+fn emit_alloca(st: EmitState, dest: Value, ty: MIRType) -> EmitState:
+    if list_type_copies_inputs(ty) && dest.name.ends_with(".addr"):
+        let mut s: EmitState = st
+        s.entry_prelude_lines.push("  " + dest.name + " = alloca " + llvm_list_rt() + ", align 8")
+        s.entry_prelude_lines.push("  store " + llvm_list_rt() + " zeroinitializer, ptr " + dest.name)
+        return s
+    return emit_line(st, llvm_alloca(dest.name, resolve_type(st, ty)))
+
+fn emit_load(st: EmitState, dest: Value, ptr: Value) -> EmitState:
+    let mut s: EmitState = emit_line(st, llvm_load(dest.name, resolve_type(st, dest.ty), ptr.name))
+    // v5.6.13 — propagate "fresh call result" marker through the load from
+    // an sret scratch alloca to the SSA value that is actually stored.
+    if ptr.ty.kind == TK_STRUCT() && list_has_string(s.fresh_struct_values, ptr.name):
+        s.fresh_struct_values = list_remove_string(s.fresh_struct_values, ptr.name)
+        if !list_has_string(s.fresh_struct_values, dest.name):
+            s.fresh_struct_values.push(dest.name)
+    return s
 
 fn emit_store(st: EmitState, ptr: Value, val: Value) -> EmitState:
     let val_ty: String = resolve_type(st, val.ty)
     let ptr_ty: String = resolve_type(st, ptr.ty)
+    // A struct parameter is a shallow copy. Unlike a standalone borrowed
+    // argument, its mutable list fields have local owner slots. Give each
+    // slot a share before a push can detach it or replace the handle.
+    if ptr.name == val.name + ".addr":
+        let stored: EmitState = emit_line(st, llvm_store(val_ty, val.name, ptr.name))
+        if ptr.ty.kind == TK_STRUCT():
+            return emit_track_struct_lists(stored, ptr, val.name, true)
+        return stored
+    if ptr.ty.kind == TK_STRUCT() && val.ty.kind == TK_STRUCT() && ptr.name.ends_with(".addr"):
+        let mut s: EmitState = st
+        // A fresh call result already carries a retained reference for the
+        // return transfer; the receiving local takes it over without an extra
+        // retain.  Local-to-local copies still need COW detach (borrow=true).
+        let is_fresh: Bool = list_has_string(s.fresh_struct_values, val.name)
+        let borrow: Bool = !is_fresh
+        if is_fresh:
+            s.fresh_struct_values = list_remove_string(s.fresh_struct_values, val.name)
+            s = emit_move_struct_owner_slots(s, val.name)
+        let mut copied: String = val.name
+        // For borrowed (non-fresh) copies, duplicate String fields so the
+        // destination owns independent buffers.  Fresh results already own
+        // their strings from the callee/source; moving them avoids a leak.
+        if borrow:
+            let indices: List<String> = owned_struct_string_paths(s, ptr.ty.name)
+            for fi in 0..len(indices):
+                let path: String = indices[fi]
+                let id: String = toString(s.counter)
+                s.counter = s.counter + 1
+                let source: String = if fi == 0 { val.name } else { "%store.struct.updated." + toString(s.counter - 2) }
+                let old_field: String = "%store.struct.string." + id
+                let new_field: String = "%store.struct.string.owned." + id
+                let updated: String = "%store.struct.updated." + id
+                s = emit_line(s, "  " + old_field + " = extractvalue " + val_ty + " " + source + ", " + path)
+                s = emit_rt_call(s, new_field, llvm_string(), "__mn_str_copy", llvm_string() + " " + old_field)
+                s = emit_line(s, "  " + updated + " = insertvalue " + val_ty + " " + source + ", " + llvm_string() + " " + new_field + ", " + path)
+            if len(indices) > 0:
+                copied = "%store.struct.updated." + toString(s.counter - 1)
+        s = emit_line(s, llvm_store(val_ty, copied, ptr.name))
+        s = emit_track_struct_lists(s, ptr, copied, borrow)
+        s = emit_track_struct_strings(s, ptr, copied, borrow)
+        return emit_track_struct_maps(s, ptr, copied, borrow)
+    if list_type_copies_inputs(ptr.ty) && val.ty.kind == TK_LIST() && ptr.name.ends_with(".addr"):
+        let mut s: EmitState = st
+        let held: String = "%store.lr" + toString(s.counter)
+        s.counter = s.counter + 1
+        s = emit_line(s, "  " + held + " = alloca " + llvm_list_rt())
+        s = emit_line(s, "  store " + llvm_list_rt() + " " + val.name + ", ptr " + held)
+        s = emit_rt_call_void(s, "__mn_list_retain", "ptr " + held)
+        let slot: String = ret_val_base(ptr.name)
+        // A loop store executes again on each backedge even though the
+        // emitter sees it only once. Its hoisted slot begins at zero.
+        if s.loop_depth > 0 || list_has_string(s.list_owned, slot):
+            s = emit_rt_call_void(s, "__mn_list_free", "ptr " + ptr.name)
+        if !list_has_string(s.list_owned, slot):
+            s.list_owned.push(slot)
+            s.list_owned_source.push(local_owner_base(val.name))
+        return emit_line(s, llvm_store(val_ty, val.name, ptr.name))
     // When storing a generic None ({i1, ptr}) to a specific Option alloca
     // ({i1, %enum.T}), use zeroinitializer with the alloca's type instead.
     // None has tag=0 and null payload — zeroinitializer is equivalent.
     if val.ty.kind == TK_OPTION() && ptr_ty != val_ty && ptr_ty.starts_with("{"):
-        return emit_line(st, "  store " + ptr_ty + " zeroinitializer, " + "ptr " + ptr.name)
-    return emit_line(st, llvm_store(val_ty, val.name, ptr.name))
+        let s_none: EmitState = emit_line(st, "  store " + ptr_ty + " zeroinitializer, " + "ptr " + ptr.name)
+        return emit_track_option_box(s_none, ptr, val)
+    let s_store: EmitState = emit_line(st, llvm_store(val_ty, val.name, ptr.name))
+    return emit_track_option_box(s_store, ptr, val)
 
 // ---------------------------------------------------------------------------
 // MapInit instruction
@@ -3152,11 +3634,14 @@ fn emit_map_init(st: EmitState, dest: Value, key_ty: MIRType, val_ty: MIRType, p
     if val_ty.kind == TK_STRUCT(): val_size = "64"
     if val_ty.kind == TK_ENUM(): val_size = "64"
 
-    // Call __mn_map_new(key_size, val_size, key_type, val_type) — 4 args
+    // Call __mn_map_new(key_size, val_size, key_type, val_type) — 4 args,
+    // or __mn_map_new_copying when the copy-in policy applies.
     // (v4.32.0 Phase 1.2 closes the arity mismatch flagged as a 7-cycle
     // carry-forward by Rattler at the v4.31.0 arc-end panel).
+    let mut map_ctor: String = "__mn_map_new"
+    if map_copies_inputs(key_ty.kind, val_ty.kind): map_ctor = "__mn_map_new_copying"
     let map_ptr: String = dn + ".mp"
-    s = emit_line(s, "  " + map_ptr + " = call ptr @__mn_map_new(i64 " + key_size + ", i64 " + val_size + ", i64 " + key_tag + ", i64 " + val_tag + ")")
+    s = emit_line(s, "  " + map_ptr + " = call ptr @" + map_ctor + "(i64 " + key_size + ", i64 " + val_size + ", i64 " + key_tag + ", i64 " + val_tag + ")")
 
     // Insert each pair
     let npairs: Int = len(pairs)
@@ -3166,7 +3651,7 @@ fn emit_map_init(st: EmitState, dest: Value, key_ty: MIRType, val_ty: MIRType, p
             // Store map pointer into result: {ptr, i64} with ptr=map, i64=0
             s = emit_line(s, "  " + dn + ".s0 =insertvalue {ptr, i64} undef, ptr " + map_ptr + ", 0")
             s = emit_line(s, "  " + dn + " = insertvalue {ptr, i64} " + dn + ".s0, i64 0, 1")
-            return s
+            return emit_track_map(s, dn)
         let pair: KVPair = pairs[i]
         let pi: String = toString(i)
         let k_ty: String = resolve_mir_type(pair.key.ty)
@@ -3186,7 +3671,7 @@ fn emit_map_init(st: EmitState, dest: Value, key_ty: MIRType, val_ty: MIRType, p
     // Fallback: return empty map
     s = emit_line(s, "  " + dn + ".s0 =insertvalue {ptr, i64} undef, ptr " + map_ptr + ", 0")
     s = emit_line(s, "  " + dn + " = insertvalue {ptr, i64} " + dn + ".s0, i64 0, 1")
-    return s
+    return emit_track_map(s, dn)
 
 // ---------------------------------------------------------------------------
 // EnumInit instruction
@@ -3284,9 +3769,66 @@ fn emit_enum_init(st: EmitState, dest: Value, ty: MIRType, variant: String, payl
                 if pty.starts_with("%struct."):
                     if is_enum_type(s, p.ty.name):
                         pty = "%enum." + p.ty.name
+                let mut payload_value: String = p.name
+                // The box may escape into a container after its source
+                // locals are dropped. Own direct leaves just like fields
+                // inside a struct payload (including non-first arguments).
+                if p.ty.kind == TK_STRING():
+                    let copied_leaf: String = dn + ".s" + toString(i)
+                    s = emit_rt_call(s, copied_leaf, llvm_string(), "__mn_str_copy", llvm_string() + " " + p.name)
+                    payload_value = copied_leaf
+                if p.ty.kind == TK_MAP():
+                    let leaf_map: String = dn + ".map" + toString(i)
+                    s = emit_line(s, "  " + leaf_map + " = extractvalue " + pty + " " + p.name + ", 0")
+                    s = emit_rt_call(s, leaf_map + ".keep", "ptr", "__mn_map_retain", "ptr " + leaf_map)
+                if p.ty.kind == TK_STRUCT() && !is_enum_type(s, p.ty.name):
+                    // The enum box outlives the source struct. Copy its
+                    // resource leaves before local struct cleanup runs.
+                    let strings: List<String> = owned_struct_string_paths(s, p.ty.name)
+                    // Keep the numeric id across iterations. The bootstrap
+                    // compiler reuses the temporary for the updated SSA name
+                    // before the next extractvalue has consumed that name.
+                    let mut last_copy: Int = -1
+                    for sj in 0..len(strings):
+                        let mut source_name: String = p.name
+                        if last_copy >= 0:
+                            source_name = "%enum.struct.updated." + toString(last_copy)
+                        last_copy = s.counter
+                        let id: String = toString(s.counter)
+                        s.counter = s.counter + 1
+                        let field: String = "%enum.struct.string." + id
+                        let copied: String = "%enum.struct.string.copy." + id
+                        let updated: String = "%enum.struct.updated." + id
+                        s = emit_line(s, "  " + field + " = extractvalue " + pty + " " + source_name + ", " + strings[sj])
+                        s = emit_rt_call(s, copied, llvm_string(), "__mn_str_copy", llvm_string() + " " + field)
+                        s = emit_line(s, "  " + updated + " = insertvalue " + pty + " " + source_name + ", " + llvm_string() + " " + copied + ", " + strings[sj])
+                    if last_copy >= 0:
+                        payload_value = "%enum.struct.updated." + toString(last_copy)
+                    let lists: List<String> = owned_struct_list_paths(s, p.ty.name)
+                    for li in 0..len(lists):
+                        let id: String = toString(s.counter)
+                        s.counter = s.counter + 1
+                        let field: String = "%enum.struct.list." + id
+                        let held: String = "%enum.struct.keep." + id
+                        s = emit_line(s, "  " + field + " = extractvalue " + pty + " " + payload_value + ", " + lists[li])
+                        s = emit_line(s, "  " + held + " = alloca " + llvm_list_rt())
+                        s = emit_line(s, "  store " + llvm_list_rt() + " " + field + ", ptr " + held)
+                        s = emit_rt_call_void(s, "__mn_list_retain", "ptr " + held)
+                    let maps: List<String> = owned_struct_map_paths(s, p.ty.name)
+                    for mi in 0..len(maps):
+                        let id: String = toString(s.counter)
+                        s.counter = s.counter + 1
+                        let field: String = "%enum.struct.map." + id
+                        let map_ptr: String = "%enum.struct.map.ptr." + id
+                        let kept: String = "%enum.struct.map.keep." + id
+                        s = emit_line(s, "  " + field + " = extractvalue " + pty + " " + payload_value + ", " + maps[mi])
+                        s = emit_line(s, "  " + map_ptr + " = extractvalue " + llvm_map_type() + " " + field + ", 0")
+                        s = emit_rt_call(s, kept, "ptr", "__mn_map_retain", "ptr " + map_ptr)
                 let ef: String = dn + ".ef" + toString(i)
                 s = emit_line(s, "  " + ef + " = getelementptr inbounds " + payload_ty + ", ptr " + ep + ", i32 0, i32 " + toString(i))
-                s = emit_line(s, "  store " + pty + " " + p.name + ", ptr " + ef)
+                s = emit_line(s, "  store " + pty + " " + payload_value + ", ptr " + ef)
+                if p.ty.kind == TK_LIST():
+                    s = emit_rt_call_void(s, "__mn_list_retain", "ptr " + ef)
                 i = i + 1
         // v5.4.2 Phase 3.2 — track the payload box for drop glue. The
         // box is malloc'd here and owned by this frame; caller is the
@@ -3296,7 +3838,15 @@ fn emit_enum_init(st: EmitState, dest: Value, ty: MIRType, variant: String, payl
         // tracking is UAF-safe and closes the 50_match_or_patterns leak:
         //   fn main() { print(category(Token::Ident("x"))) }
         // where the box is consumed locally and never escapes.
-        s = emit_track_boxed(s, ep)
+        // A single value occupies the start of the box. Multiple values
+        // need the exact LLVM layout and individual field types for drop.
+        let mut payload_track_ty: MIRType = payload[0].ty
+        if npayload > 1:
+            let mut field_types: List<MIRType> = []
+            for fi in 0..npayload:
+                field_types.push(payload[fi].ty)
+            payload_track_ty = new MIRType { name: payload_ty, kind: TK_ENUM(), args: field_types }
+        s = emit_track_boxed_payload(s, ep, payload_track_ty)
         let ei1_pay: String = dn + ".ei1"
         s = emit_line(s, "  " + ei1_pay + " = insertvalue " + enum_ty + " undef, i64 " + tag_val + ", 0")
         s = emit_line(s, "  " + dn + " = insertvalue " + enum_ty + " " + ei1_pay + ", ptr " + ep + ", 1")
@@ -3653,8 +4203,52 @@ fn emit_wrap_some(st: EmitState, dest: Value, val: Value) -> EmitState:
     // — the Te.5 if-let / while-let / let-else NEW LEAK class on
     // tests/golden/{88,90,91}.mn surfaces this latent gap, but it's also
     // the load-bearing leak in golden 17_option since v5.4.2.
-    s = emit_track_boxed(s, ea)
-    s = emit_line(s, "  store " + val_ty + " " + val.name + ", ptr " + ea)
+    // v5.6.13 — pass payload type so drop glue frees the owned contents.
+    s = emit_track_boxed_payload(s, ea, val.ty)
+    let mut payload: String = val.name
+    // A struct payload moves by value: the String/List/Map fields inside the
+    // local copy are still owned by the local and will be freed on scope exit.
+    // Deep-copy those fields into the heap payload so the Option owns an
+    // independent copy and the local destructor remains safe.
+    if val.ty.kind == TK_STRUCT():
+        let sname: String = val.ty.name
+        let string_paths: List<String> = owned_struct_string_paths(s, sname)
+        for fi in 0..len(string_paths):
+            let path: String = string_paths[fi]
+            let id: String = toString(s.counter)
+            s.counter = s.counter + 1
+            let source: String = if fi == 0 { payload } else { "%wrap.struct.updated." + toString(s.counter - 2) }
+            let old_field: String = "%wrap.struct.string." + id
+            let new_field: String = "%wrap.struct.string.copy." + id
+            let updated: String = "%wrap.struct.updated." + id
+            s = emit_line(s, "  " + old_field + " = extractvalue " + val_ty + " " + source + ", " + path)
+            s = emit_rt_call(s, new_field, llvm_string(), "__mn_str_copy", llvm_string() + " " + old_field)
+            s = emit_line(s, "  " + updated + " = insertvalue " + val_ty + " " + source + ", " + llvm_string() + " " + new_field + ", " + path)
+        if len(string_paths) > 0:
+            payload = "%wrap.struct.updated." + toString(s.counter - 1)
+        let list_paths: List<String> = owned_struct_list_paths(s, sname)
+        for fi in 0..len(list_paths):
+            let path: String = list_paths[fi]
+            let id: String = toString(s.counter)
+            s.counter = s.counter + 1
+            let field: String = "%wrap.struct.list." + id
+            let held: String = "%wrap.struct.keep." + id
+            s = emit_line(s, "  " + field + " = extractvalue " + val_ty + " " + payload + ", " + path)
+            s = emit_line(s, "  " + held + " = alloca " + llvm_list_rt())
+            s = emit_line(s, "  store " + llvm_list_rt() + " " + field + ", ptr " + held)
+            s = emit_rt_call_void(s, "__mn_list_retain", "ptr " + held)
+        let map_paths: List<String> = owned_struct_map_paths(s, sname)
+        for fi in 0..len(map_paths):
+            let path: String = map_paths[fi]
+            let id: String = toString(s.counter)
+            s.counter = s.counter + 1
+            let field: String = "%wrap.struct.map." + id
+            let map_ptr: String = "%wrap.struct.map.ptr." + id
+            let kept: String = "%wrap.struct.map.keep." + id
+            s = emit_line(s, "  " + field + " = extractvalue " + val_ty + " " + payload + ", " + path)
+            s = emit_line(s, "  " + map_ptr + " = extractvalue " + llvm_map_type() + " " + field + ", 0")
+            s = emit_rt_call(s, kept, "ptr", "__mn_map_retain", "ptr " + map_ptr)
+    s = emit_line(s, "  store " + val_ty + " " + payload + ", ptr " + ea)
     let opt_ty: String = llvm_option_type(llvm_ptr())
     let tag_name: String = dn + ".tag"
     s = emit_line(s, emit_insertvalue(tag_name, opt_ty, "undef", "1", "i1", "0"))
@@ -3665,7 +4259,7 @@ fn emit_wrap_none(st: EmitState, dest: Value, ty: MIRType) -> EmitState:
     // Universal erasure: all Option types are {i1, ptr}. None = {i1=0, null}.
     let opt_ty: String = llvm_option_type(llvm_ptr())
     let dn: String = dest.name
-    let s: EmitState = emit_line(st, emit_insertvalue(dn, opt_ty, "undef", "0", "i1", "0"))
+    let s: EmitState = emit_line(st, emit_insertvalue(dn, opt_ty, "zeroinitializer", "0", "i1", "0"))
     s
 
 fn emit_wrap_ok(st: EmitState, dest: Value, val: Value) -> EmitState:
@@ -3750,6 +4344,15 @@ fn emit_unwrap(st: EmitState, dest: Value, val: Value) -> EmitState:
 fn emit_mir_call(st: EmitState, dest: Value, fn_name: String, args: List<Value>) -> EmitState:
     let dn: String = dest.name
 
+    // Optimizer-generated builder calls use the C runtime ABI (including
+    // by-reference String arguments and sret results on Windows).
+    if fn_name == "__mn_sb_new":
+        return emit_rt_call(st, dn, "ptr", fn_name, "i64 " + args[0].name)
+    if fn_name == "__mn_sb_append":
+        return emit_rt_call_void(st, fn_name, "ptr " + args[0].name + ", " + llvm_string() + " " + args[1].name)
+    if fn_name == "__mn_sb_finish":
+        return emit_rt_call(st, dn, llvm_string(), fn_name, "ptr " + args[0].name)
+
     // Built-in: print / println
     if fn_name == "print":
         return emit_builtin_print(st, args)
@@ -3777,15 +4380,29 @@ fn emit_mir_call(st: EmitState, dest: Value, fn_name: String, args: List<Value>)
         return emit_rt_call(st, dn, llvm_string(), "__mn_file_read_or_empty", as_fr)
     if fn_name == "__mn_exit":
         return emit_rt_call_void(st, "__mn_exit", "i64 " + args[0].name)
-    if fn_name == "__mn_file_write":
+    if fn_name == "__mn_file_write" || fn_name == "__mn_build_cache_lookup" || fn_name == "__mn_build_cache_store":
         let as_fw: String = llvm_string() + " " + args[0].name + ", " + llvm_string() + " " + args[1].name
-        return emit_rt_call(st, dn, "i64", "__mn_file_write", as_fw)
+        return emit_rt_call(st, dn, "i64", fn_name, as_fw)
     if fn_name == "__mn_system":
         let as_sys: String = llvm_string() + " " + args[0].name
         return emit_rt_call(st, dn, "i64", "__mn_system", as_sys)
     if fn_name == "__mn_str_eprint":
         let as_epr: String = llvm_string() + " " + args[0].name
         return emit_rt_call_void(st, "__mn_str_eprint", as_epr)
+
+    // Owned-map deletion: the runtime takes the key by pointer, so
+    // store it into an alloca first. Mirrors the Python emitter.
+    if fn_name == "__mn_map_del":
+        let mut s_md: EmitState = st
+        let cnt_md: String = toString(s_md.counter)
+        s_md.counter = s_md.counter + 1
+        let mptr_md: String = "%md_mptr" + cnt_md
+        s_md = emit_line(s_md, "  " + mptr_md + " = extractvalue " + llvm_map_type() + " " + args[0].name + ", 0")
+        let kty_md: String = resolve_type(s_md, args[1].ty)
+        let ka_md: String = "%md_ka" + cnt_md
+        s_md = emit_line(s_md, "  " + ka_md + " = alloca " + kty_md)
+        s_md = emit_line(s_md, "  store " + kty_md + " " + args[1].name + ", ptr " + ka_md)
+        return emit_rt_call(s_md, dn, llvm_int(), "__mn_map_del", "ptr " + mptr_md + ", ptr " + ka_md)
     // v5.26.0 Mb.9: route the v5.23.2 Te.3.B.2 brace-deprecation
     // functions through emit_rt_call(_void). The default user-call
     // path uses is_byref_type_st (64-byte threshold), but MnString
@@ -4314,9 +4931,19 @@ fn emit_mir_call(st: EmitState, dest: Value, fn_name: String, args: List<Value>)
     // Look up registered function parameter types (more reliable than MIR)
     let fn_opt_pre: Option<FnEntry> = find_function(s, fn_name)
     let mut reg_param_types: List<String> = []
+    let mut borrows_strings: Bool = false
     match fn_opt_pre:
-        Some(fe) => reg_param_types = fe.param_types
+        Some(fe) =>:
+            reg_param_types = fe.param_types
+            borrows_strings = fe.borrows_strings
         _ => {}
+
+    // Unknown/capturing callees still transfer matching ownership slots,
+    // including local aliases. Proven borrowers leave cleanup in the caller.
+    if !fn_name.starts_with("__mn_") && !borrows_strings:
+        for ai in 0..len(args):
+            if args[ai].ty.kind == TK_STRING():
+                s = emit_move_string(s, args[ai].name)
 
     // Build args with byref: large struct args → alloca + pass pointer
     let mut args_str: String = ""
@@ -4376,8 +5003,16 @@ fn emit_mir_call(st: EmitState, dest: Value, fn_name: String, args: List<Value>)
                 if len(args_str) > 0: full_args = sret_arg + ", " + args_str
                 s = emit_line(s, "  call void @" + fn_name + "(" + full_args + ")")
                 s = emit_line(s, "  " + dn + " = load " + fe.ret_type + ", ptr " + sret_a)
+                if dest.ty.kind == TK_MAP():
+                    s = emit_track_map(s, dn)
+                if dest.ty.kind == TK_LIST():
+                    s = emit_track_list(s, dn)
                 return s
             s = emit_line(s, emit_call_ir(dn, fe.ret_type, fn_name, args_str))
+            if dest.ty.kind == TK_MAP():
+                s = emit_track_map(s, dn)
+            if dest.ty.kind == TK_LIST():
+                s = emit_track_list(s, dn)
             // v5.6.4 Rt.06 — attach tensor drop-glue tracking for the
             // 20 tensor binop runtime fns (broadcast / scalar / rscalar).
             // The non-Some arm (below) mirrors this injection for fns
@@ -4400,8 +5035,16 @@ fn emit_mir_call(st: EmitState, dest: Value, fn_name: String, args: List<Value>)
                 if len(args_str) > 0: full_args_b = sret_arg_b + ", " + args_str
                 s = emit_line(s, "  call void @" + fn_name + "(" + full_args_b + ")")
                 s = emit_line(s, "  " + dn + " = load " + ret_ty + ", ptr " + sret_b)
+                if dest.ty.kind == TK_MAP():
+                    s = emit_track_map(s, dn)
+                if dest.ty.kind == TK_LIST():
+                    s = emit_track_list(s, dn)
                 return s
             s = emit_line(s, emit_call_ir(dn, ret_ty, fn_name, args_str))
+            if dest.ty.kind == TK_MAP():
+                s = emit_track_map(s, dn)
+            if dest.ty.kind == TK_LIST():
+                s = emit_track_list(s, dn)
             // v5.6.4 Rt.06 — tensor tracking for non-FnEntry-registered calls.
             if is_tensor_allocating_fn(fn_name):
                 s = emit_track_tensor(s, dn)
@@ -4430,7 +5073,9 @@ fn emit_builtin_print(st: EmitState, args: List<Value>) -> EmitState:
         s.counter = s.counter + 1
         let bext: String = "%bext" + cnt_b
         s = emit_line(s, "  " + bext + " = zext i1 " + an + " to i64")
-        return emit_line(s, "  call i32 (ptr, ...) @printf(ptr @.fmt_int_nl, i64 " + bext + ")")
+        let bstr: String = "%bstr" + cnt_b
+        s = emit_rt_call(s, bstr, llvm_string(), "__mn_str_from_bool", "i64 " + bext)
+        return emit_rt_call_void(s, "__mn_str_println", llvm_string() + " " + bstr)
     // Unknown type: default to integer (impl methods return i64)
     return emit_line(s, "  call i32 (ptr, ...) @printf(ptr @.fmt_int_nl, i64 " + an + ")")
 
@@ -4452,7 +5097,9 @@ fn emit_builtin_println(st: EmitState, args: List<Value>) -> EmitState:
         s.counter = s.counter + 1
         let bextp: String = "%bext" + cnt_bp
         s = emit_line(s, "  " + bextp + " = zext i1 " + an + " to i64")
-        return emit_line(s, "  call i32 (ptr, ...) @printf(ptr @.fmt_int_nl, i64 " + bextp + ")")
+        let bstrp: String = "%bstr" + cnt_bp
+        s = emit_rt_call(s, bstrp, llvm_string(), "__mn_str_from_bool", "i64 " + bextp)
+        return emit_rt_call_void(s, "__mn_str_println", llvm_string() + " " + bstrp)
     // Unknown type: default to integer (impl methods return i64)
     return emit_line(s, "  call i32 (ptr, ...) @printf(ptr @.fmt_int_nl, i64 " + an + ")")
 
@@ -4565,12 +5212,17 @@ fn emit_builtin_float(st: EmitState, dest: Value, args: List<Value>) -> EmitStat
 
 fn list_has_string(lst: List<String>, name: String) -> Bool:
     let n: Int = len(lst)
-    let mut i: Int = 0
-    for _ in 0..1024:
-        if i >= n: return false
+    for i in 0..n:
         if lst[i] == name: return true
-        i = i + 1
     return false
+
+fn list_remove_string(lst: List<String>, name: String) -> List<String>:
+    let n: Int = len(lst)
+    let mut result: List<String> = []
+    for i in 0..n:
+        if lst[i] != name:
+            result.push(lst[i])
+    return result
 
 fn ret_val_base(ret_val: String) -> String:
     // Strip a leading '%' so we can compare against the local name stored
@@ -4580,6 +5232,44 @@ fn ret_val_base(ret_val: String) -> String:
     if len(ret_val) == 0: return ""
     if ret_val.substr(0, 1) == "%": return ret_val.substr(1, len(ret_val) - 1)
     return ret_val
+
+// v5.6.13 — normalize an SSA/alloca name to the owning local base.  Strips a
+// leading '%' and a trailing '.addr' so both the value loaded from a mutable
+// local (%foo) and the local alloca itself (%foo.addr) map to "foo".  Owner
+// slots and moved_locals can then agree on which local has been consumed.
+fn local_owner_base(name: String) -> String:
+    let base: String = ret_val_base(name)
+    if base.ends_with(".addr"):
+        return base.substr(0, len(base) - 5)
+    return base
+
+// v5.6.13 — When a fresh struct value (call result or struct_init) is moved
+// into a receiving local, the source's struct owner slots (List/Map/String)
+// must be zeroed so the transfer is not freed twice.  For struct_init the
+// source local retains responsibility for any originals that were copied
+// (Strings), but the struct-result shadow slot itself is cleared because the
+// destination slot now owns the copy.  Zeroing the slot is sufficient: drop
+// glue calls free/free_deep on a null handle as a no-op.
+fn emit_move_struct_owner_slots(st: EmitState, value_name: String) -> EmitState:
+    let base: String = local_owner_base(value_name)
+    if base == "": return st
+    let mut s: EmitState = st
+    let nlists: Int = len(s.list_owned)
+    for i in 0..nlists:
+        let slot: String = s.list_owned[i]
+        if slot.starts_with("struct_owner.") && i < len(s.list_owned_source) && s.list_owned_source[i] == base:
+            s = emit_line(s, "  store " + llvm_list_rt() + " zeroinitializer, ptr %" + slot)
+    let nmaps: Int = len(s.map_owned)
+    for i in 0..nmaps:
+        let slot: String = s.map_owned[i]
+        if slot.starts_with("struct_map_owner.") && i < len(s.map_owned_source) && s.map_owned_source[i] == base:
+            s = emit_line(s, "  store " + llvm_map_type() + " zeroinitializer, ptr %" + slot)
+    let nstrings: Int = len(s.str_owned)
+    for i in 0..nstrings:
+        let slot: String = s.str_owned[i]
+        if slot.starts_with("struct_string_owner.") && i < len(s.str_owned_source) && s.str_owned_source[i] == base:
+            s = emit_line(s, "  store " + llvm_string() + " zeroinitializer, ptr %" + slot)
+    return s
 
 // ---------------------------------------------------------------------------
 // v5.4.2 Phase 3.1 — String-returning builtin recognition
@@ -4641,6 +5331,20 @@ fn is_string_returning_builtin(fn_name: String) -> Bool:
 // slot, so drop-glue frees both. __mn_str_free / @free tolerate null,
 // so the zero-init is safe even when the slot is never stored to.
 
+// Clear the actual slot at the transfer point. Merely recording a moved SSA
+// name skips final drop glue but leaves loop free-before-store active. Compare
+// data pointers so loads/copies of the source transfer the same owner as well.
+fn emit_move_string(st: EmitState, value: String) -> EmitState:
+    let mut s: EmitState = st
+    if len(s.str_owned) == 0: return s
+    let id: String = toString(s.counter)
+    s.counter = s.counter + 1
+    let value_ptr: String = "%move.string.ptr." + id
+    s = emit_line(s, "  " + value_ptr + " = extractvalue {ptr, i64} " + value + ", 0")
+    // One runtime loop replaces O(owners) emitted instructions at every Move.
+    // The table is filled in the entry prelude after all owner slots are known.
+    return emit_rt_call_void(s, "__mn_str_clear_matching_owners", "ptr " + value_ptr + ", ptr %str.owner.table")
+
 fn emit_track_string(st: EmitState, val_name: String) -> EmitState:
     let mut s: EmitState = st
     let idx: Int = s.counter
@@ -4663,10 +5367,332 @@ fn emit_track_string(st: EmitState, val_name: String) -> EmitState:
     s.str_owned.push(slot_base)
     // v5.4.4 — record the SSA source name in parallel so drop glue
     // can consult moved_locals when the lowerer emits Move(val_name).
-    s.str_owned_source.push(ret_val_base(val_name))
+    s.str_owned_source.push(local_owner_base(val_name))
+    return s
+
+// Native map ownership: snapshot an owned map handle into a shadow slot.
+// Mirrors emit_track_string; drop glue releases each slot once with
+// __mn_map_free_deep. Aliases acquire their own reference via
+// __mn_map_retain at Copy time, so slot frees always balance.
+fn emit_track_map(st: EmitState, val_name: String) -> EmitState:
+    let mut s: EmitState = st
+    let idx: Int = s.counter
+    s.counter = s.counter + 1
+    let slot_base: String = "map_track." + toString(idx)
+    let slot: String = "%" + slot_base
+    s.entry_prelude_lines.push("  " + slot + " = alloca {ptr, i64}, align 8")
+    s.entry_prelude_lines.push("  store {ptr, i64} zeroinitializer, ptr " + slot)
+    if s.loop_depth > 0:
+        let prev_tmp: String = "%prev.map." + toString(s.counter)
+        s.counter = s.counter + 1
+        let prev_ptr: String = "%prev.mapp." + toString(s.counter)
+        s.counter = s.counter + 1
+        s = emit_line(s, "  " + prev_tmp + " = load {ptr, i64}, ptr " + slot)
+        s = emit_line(s, "  " + prev_ptr + " = extractvalue {ptr, i64} " + prev_tmp + ", 0")
+        s = emit_line(s, "  call void @__mn_map_free_deep(ptr " + prev_ptr + ")")
+    s = emit_line(s, "  store {ptr, i64} " + val_name + ", ptr " + slot)
+    s.map_owned.push(slot_base)
+    s.map_owned_source.push(local_owner_base(val_name))
+    return s
+
+// Shadow-slot tracking for owned lists (call results). Mirrors
+// emit_track_map; __mn_list_free releases the COW/owned reference.
+fn emit_track_list(st: EmitState, val_name: String) -> EmitState:
+    let mut s: EmitState = st
+    let idx: Int = s.counter
+    s.counter = s.counter + 1
+    let slot_base: String = "list_track." + toString(idx)
+    let slot: String = "%" + slot_base
+    s.entry_prelude_lines.push("  " + slot + " = alloca " + llvm_list_rt() + ", align 8")
+    s.entry_prelude_lines.push("  store " + llvm_list_rt() + " zeroinitializer, ptr " + slot)
+    if s.loop_depth > 0:
+        // Release the previous binding before overwriting.
+        s = emit_line(s, "  call void @__mn_list_free(ptr " + slot + ")")
+    s = emit_line(s, "  store " + llvm_list_rt() + " " + val_name + ", ptr " + slot)
+    s.list_owned.push(slot_base)
+    s.list_owned_source.push(local_owner_base(val_name))
+    return s
+
+fn owned_struct_list_indices(st: EmitState, name: String) -> List<Int>:
+    let mut result: List<Int> = []
+    let n: Int = len(st.owned_struct_names)
+    for i in 0..n:
+        if st.owned_struct_names[i] == name:
+            result.push(st.owned_struct_list_indices[i])
+    return result
+
+fn owned_struct_list_paths(st: EmitState, name: String) -> List<String>:
+    let mut result: List<String> = []
+    let direct: List<Int> = owned_struct_list_indices(st, name)
+    for i in 0..len(direct): result.push(toString(direct[i]))
+    let fields: List<String> = lookup_struct_field_types(st, name)
+    for fi in 0..len(fields):
+        let field_ty: String = fields[fi]
+        if field_ty.starts_with("%struct."):
+            let child: String = field_ty.substr(8, len(field_ty) - 8)
+            let paths: List<String> = owned_struct_list_paths(st, child)
+            for ci in 0..len(paths): result.push(toString(fi) + ", " + paths[ci])
+    return result
+
+fn owned_struct_string_indices(st: EmitState, name: String) -> List<Int>:
+    let mut result: List<Int> = []
+    for i in 0..len(st.owned_struct_string_names):
+        if st.owned_struct_string_names[i] == name:
+            result.push(st.owned_struct_string_indices[i])
+    return result
+
+// LLVM extractvalue/insertvalue accept a comma-separated path. Flatten
+// resource-bearing nested structs so each leaf has one local owner slot.
+fn owned_struct_string_paths(st: EmitState, name: String) -> List<String>:
+    let mut result: List<String> = []
+    let direct: List<Int> = owned_struct_string_indices(st, name)
+    for i in 0..len(direct): result.push(toString(direct[i]))
+    let fields: List<String> = lookup_struct_field_types(st, name)
+    for fi in 0..len(fields):
+        let field_ty: String = fields[fi]
+        if field_ty.starts_with("%struct."):
+            let child_name: String = field_ty.substr(8, len(field_ty) - 8)
+            let child_paths: List<String> = owned_struct_string_paths(st, child_name)
+            for ci in 0..len(child_paths):
+                result.push(toString(fi) + ", " + child_paths[ci])
+    return result
+
+fn owned_struct_map_indices(st: EmitState, name: String) -> List<Int>:
+    let mut result: List<Int> = []
+    for i in 0..len(st.owned_struct_map_names):
+        if st.owned_struct_map_names[i] == name:
+            result.push(st.owned_struct_map_indices[i])
+    return result
+
+fn owned_struct_map_paths(st: EmitState, name: String) -> List<String>:
+    let mut result: List<String> = []
+    let direct: List<Int> = owned_struct_map_indices(st, name)
+    for i in 0..len(direct): result.push(toString(direct[i]))
+    let fields: List<String> = lookup_struct_field_types(st, name)
+    for fi in 0..len(fields):
+        let field_ty: String = fields[fi]
+        if field_ty.starts_with("%struct."):
+            let child: String = field_ty.substr(8, len(field_ty) - 8)
+            let paths: List<String> = owned_struct_map_paths(st, child)
+            for ci in 0..len(paths): result.push(toString(fi) + ", " + paths[ci])
+    return result
+
+fn struct_list_slot(dest: Value, path: String) -> String:
+    return "struct_owner." + ret_val_base(dest.name) + "." + path.replace(", ", ".")
+
+fn struct_string_slot(dest: Value, path: String) -> String:
+    return "struct_string_owner." + ret_val_base(dest.name) + "." + path.replace(", ", ".")
+
+fn struct_map_slot(dest: Value, path: String) -> String:
+    return "struct_map_owner." + ret_val_base(dest.name) + "." + path.replace(", ", ".")
+
+fn register_struct_owner_slots(st: EmitState, f: MIRFunction) -> EmitState:
+    let mut s: EmitState = st
+    for bi in 0..len(f.blocks):
+        let bb: BasicBlock = f.blocks[bi]
+        for ii in 0..len(bb.instructions):
+            let inst: Instruction = bb.instructions[ii]
+            let kind: String = instr_kind(inst)
+            if kind == "call" || kind == "copy" || kind == "struct_init" || kind == "store":
+                let mut dest: Value = instr_dest(inst)
+                if kind == "store": dest = instr_store_ptr(inst)
+                // v5.6.13 — Sret call results are scratch buffers that already
+                // carry the callee's return-transfer retain.  Mark them fresh so
+                // the first load+store moves the reference instead of retaining
+                // again, and skip owner slots for the scratch itself.
+                let mut dest_is_sret_scratch: Bool = false
+                // Call results can transfer a box to the caller. Local
+                // loads and match bindings borrow it, and Some already
+                // has an owner at its construction site.
+                if kind == "call" && dest.ty.kind == TK_OPTION():
+                    if !list_has_string(s.fresh_struct_values, dest.name):
+                        s.fresh_struct_values.push(dest.name)
+                if kind == "call" && dest.ty.kind == TK_STRUCT():
+                    let ret_ty: String = resolve_type(s, dest.ty)
+                    if use_sret_return(s, ret_ty):
+                        dest_is_sret_scratch = true
+                        if !list_has_string(s.fresh_struct_values, dest.name):
+                            s.fresh_struct_values.push(dest.name)
+                    else:
+                        if !list_has_string(s.fresh_struct_values, dest.name):
+                            s.fresh_struct_values.push(dest.name)
+                if dest.ty.kind == TK_STRUCT() && !dest_is_sret_scratch:
+                    let indices: List<String> = owned_struct_list_paths(s, dest.ty.name)
+                    for fi in 0..len(indices):
+                        let slot: String = struct_list_slot(dest, indices[fi])
+                        if !list_has_string(s.list_owned, slot):
+                            s.entry_prelude_lines.push("  %" + slot + " = alloca " + llvm_list_rt() + ", align 8")
+                            s.entry_prelude_lines.push("  store " + llvm_list_rt() + " zeroinitializer, ptr %" + slot)
+                            s.list_owned.push(slot)
+                            s.list_owned_source.push(local_owner_base(dest.name))
+                    let string_indices: List<String> = owned_struct_string_paths(s, dest.ty.name)
+                    for fi in 0..len(string_indices):
+                        let slot: String = struct_string_slot(dest, string_indices[fi])
+                        if !list_has_string(s.str_owned, slot):
+                            s.entry_prelude_lines.push("  %" + slot + " = alloca " + llvm_string() + ", align 8")
+                            s.entry_prelude_lines.push("  store " + llvm_string() + " zeroinitializer, ptr %" + slot)
+                            s.str_owned.push(slot)
+                            s.str_owned_source.push(local_owner_base(dest.name))
+                    let map_indices: List<String> = owned_struct_map_paths(s, dest.ty.name)
+                    for fi in 0..len(map_indices):
+                        let slot: String = struct_map_slot(dest, map_indices[fi])
+                        if !list_has_string(s.map_owned, slot):
+                            s.entry_prelude_lines.push("  %" + slot + " = alloca " + llvm_map_type() + ", align 8")
+                            s.entry_prelude_lines.push("  store " + llvm_map_type() + " zeroinitializer, ptr %" + slot)
+                            s.map_owned.push(slot)
+                            s.map_owned_source.push(local_owner_base(dest.name))
+    return s
+
+fn emit_track_struct_lists(st: EmitState, dest: Value, value_name: String, borrow: Bool) -> EmitState:
+    if dest.ty.kind != TK_STRUCT(): return st
+    let mut s: EmitState = st
+    let indices: List<String> = owned_struct_list_paths(s, dest.ty.name)
+    let sty: String = resolve_type(s, dest.ty)
+    for fi in 0..len(indices):
+        let path: String = indices[fi]
+        let slot: String = struct_list_slot(dest, path)
+        if list_has_string(s.list_owned, slot):
+            let field: String = "%struct.list." + toString(s.counter)
+            s.counter = s.counter + 1
+            s = emit_line(s, "  " + field + " = extractvalue " + sty + " " + value_name + ", " + path)
+            if borrow:
+                let held: String = "%struct.retain." + toString(s.counter)
+                s.counter = s.counter + 1
+                s = emit_line(s, "  " + held + " = alloca " + llvm_list_rt())
+                s = emit_line(s, "  store " + llvm_list_rt() + " " + field + ", ptr " + held)
+                s = emit_rt_call_void(s, "__mn_list_retain", "ptr " + held)
+            s = emit_rt_call_void(s, "__mn_list_free", "ptr %" + slot)
+            s = emit_line(s, "  store " + llvm_list_rt() + " " + field + ", ptr %" + slot)
+    return s
+
+fn emit_track_struct_strings(st: EmitState, dest: Value, value_name: String, borrow: Bool) -> EmitState:
+    if dest.ty.kind != TK_STRUCT(): return st
+    let mut s: EmitState = st
+    let indices: List<String> = owned_struct_string_paths(s, dest.ty.name)
+    let sty: String = resolve_type(s, dest.ty)
+    for fi in 0..len(indices):
+        let path: String = indices[fi]
+        let slot: String = struct_string_slot(dest, path)
+        if list_has_string(s.str_owned, slot):
+            let field: String = "%struct.string." + toString(s.counter)
+            s.counter = s.counter + 1
+            let previous: String = "%struct.string.prev." + toString(s.counter)
+            s.counter = s.counter + 1
+            s = emit_line(s, "  " + field + " = extractvalue " + sty + " " + value_name + ", " + path)
+            s = emit_line(s, "  " + previous + " = load " + llvm_string() + ", ptr %" + slot)
+            s = emit_rt_call_void(s, "__mn_str_free", llvm_string() + " " + previous)
+            s = emit_line(s, "  store " + llvm_string() + " " + field + ", ptr %" + slot)
+    return s
+
+fn emit_track_struct_maps(st: EmitState, dest: Value, value_name: String, borrow: Bool) -> EmitState:
+    if dest.ty.kind != TK_STRUCT(): return st
+    let mut s: EmitState = st
+    let indices: List<String> = owned_struct_map_paths(s, dest.ty.name)
+    let sty: String = resolve_type(s, dest.ty)
+    for fi in 0..len(indices):
+        let path: String = indices[fi]
+        let slot: String = struct_map_slot(dest, path)
+        if list_has_string(s.map_owned, slot):
+            let id: String = toString(s.counter)
+            s.counter = s.counter + 1
+            let field: String = "%struct.map." + id
+            let ptr: String = "%struct.map.ptr." + id
+            let previous: String = "%struct.map.previous." + id
+            let previous_ptr: String = "%struct.map.previous.ptr." + id
+            s = emit_line(s, "  " + field + " = extractvalue " + sty + " " + value_name + ", " + path)
+            s = emit_line(s, "  " + ptr + " = extractvalue " + llvm_map_type() + " " + field + ", 0")
+            if borrow:
+                let kept: String = "%struct.map.keep." + id
+                s = emit_rt_call(s, kept, "ptr", "__mn_map_retain", "ptr " + ptr)
+            s = emit_line(s, "  " + previous + " = load " + llvm_map_type() + ", ptr %" + slot)
+            s = emit_line(s, "  " + previous_ptr + " = extractvalue " + llvm_map_type() + " " + previous + ", 0")
+            s = emit_rt_call_void(s, "__mn_map_free_deep", "ptr " + previous_ptr)
+            s = emit_line(s, "  store " + llvm_map_type() + " " + field + ", ptr %" + slot)
+    return s
+
+// Clear the shadow slot whose current handle equals the moved value
+// (pointer comparison, robust to SSA aliasing). Mirrors emit_move_string.
+fn emit_move_map(st: EmitState, value: String) -> EmitState:
+    let mut s: EmitState = st
+    if len(s.map_owned) == 0: return s
+    let id: String = toString(s.counter)
+    s.counter = s.counter + 1
+    let value_ptr: String = "%move.map.ptr." + id
+    s = emit_line(s, "  " + value_ptr + " = extractvalue {ptr, i64} " + value + ", 0")
+    for i in 0..len(s.map_owned):
+        if s.map_owned[i].starts_with("struct_map_owner."): continue
+        let suffix: String = id + "." + toString(i)
+        let owned: String = "%move.map.owned." + suffix
+        let owned_ptr: String = "%move.map.owned.ptr." + suffix
+        let matches: String = "%move.map.matches." + suffix
+        let remaining: String = "%move.map.remaining." + suffix
+        s = emit_line(s, "  " + owned + " = load {ptr, i64}, ptr %" + s.map_owned[i])
+        s = emit_line(s, "  " + owned_ptr + " = extractvalue {ptr, i64} " + owned + ", 0")
+        s = emit_line(s, "  " + matches + " = icmp eq ptr " + value_ptr + ", " + owned_ptr)
+        s = emit_line(s, "  " + remaining + " = select i1 " + matches + ", {ptr, i64} zeroinitializer, {ptr, i64} " + owned)
+        s = emit_line(s, "  store {ptr, i64} " + remaining + ", ptr %" + s.map_owned[i])
+    return s
+
+// Clear the shadow slot whose current list handle equals the moved value.
+// Mirrors emit_move_map; list handles are {ptr, i64, i64, i64, i64} and the
+// data pointer is at index 0.
+fn emit_move_list(st: EmitState, value: String) -> EmitState:
+    let mut s: EmitState = st
+    if len(s.list_owned) == 0: return s
+    let id: String = toString(s.counter)
+    s.counter = s.counter + 1
+    let value_ptr: String = "%move.list.ptr." + id
+    s = emit_line(s, "  " + value_ptr + " = extractvalue " + llvm_list_rt() + " " + value + ", 0")
+    for i in 0..len(s.list_owned):
+        let suffix: String = id + "." + toString(i)
+        let owned: String = "%move.list.owned." + suffix
+        let owned_ptr: String = "%move.list.owned.ptr." + suffix
+        let matches: String = "%move.list.matches." + suffix
+        let remaining: String = "%move.list.remaining." + suffix
+        s = emit_line(s, "  " + owned + " = load " + llvm_list_rt() + ", ptr %" + s.list_owned[i])
+        s = emit_line(s, "  " + owned_ptr + " = extractvalue " + llvm_list_rt() + " " + owned + ", 0")
+        s = emit_line(s, "  " + matches + " = icmp eq ptr " + value_ptr + ", " + owned_ptr)
+        s = emit_line(s, "  " + remaining + " = select i1 " + matches + ", " + llvm_list_rt() + " zeroinitializer, " + llvm_list_rt() + " " + owned)
+        s = emit_line(s, "  store " + llvm_list_rt() + " " + remaining + ", ptr %" + s.list_owned[i])
+    return s
+
+// Release every owned map slot once. Mirrors emit_drop_glue_boxed.
+// emit_mir_return retains an escaping map before this runs, so no
+// return-value exemption is needed here.
+fn emit_drop_glue_maps(st: EmitState) -> EmitState:
+    let mut s: EmitState = st
+    let n: Int = len(s.map_owned)
+    let ns: Int = len(s.map_owned_source)
+    let mut i: Int = 0
+    for _ in 0..1024:
+        if i >= n: return s
+        let name: String = s.map_owned[i]
+        let mut source: String = ""
+        if i < ns: source = s.map_owned_source[i]
+        let is_moved: Bool = (len(source) > 0) && list_has_string(s.moved_locals, source)
+        if !is_moved:
+            let cnt: Int = s.counter
+            s.counter = s.counter + 1
+            let dv: String = "%drop.mv" + toString(cnt)
+            let dp: String = "%drop.mp" + toString(cnt)
+            let isn: String = "%drop.mnull" + toString(cnt)
+            let free_lbl: String = "drop.mfree." + toString(cnt)
+            let skip_lbl: String = "drop.mskip." + toString(cnt)
+            s = emit_line(s, "  " + dv + " = load {ptr, i64}, ptr %" + name)
+            s = emit_line(s, "  " + dp + " = extractvalue {ptr, i64} " + dv + ", 0")
+            s = emit_line(s, "  " + isn + " = icmp eq ptr " + dp + ", null")
+            s = emit_line(s, "  br i1 " + isn + ", label %" + skip_lbl + ", label %" + free_lbl)
+            s = emit_line(s, free_lbl + ":")
+            s = emit_line(s, "  call void @__mn_map_free_deep(ptr " + dp + ")")
+            s = emit_line(s, "  br label %" + skip_lbl)
+            s = emit_line(s, skip_lbl + ":")
+        i = i + 1
     return s
 
 fn emit_track_boxed(st: EmitState, ptr_val: String) -> EmitState:
+    return emit_track_boxed_payload(st, ptr_val, mir_void())
+
+fn emit_track_boxed_payload(st: EmitState, ptr_val: String, payload_ty: MIRType) -> EmitState:
     let mut s: EmitState = st
     let idx: Int = s.counter
     s.counter = s.counter + 1
@@ -4684,6 +5710,64 @@ fn emit_track_boxed(st: EmitState, ptr_val: String) -> EmitState:
     s.boxed_owned.push(slot_base)
     // v5.4.4 — record the boxed source SSA name for moved_locals match.
     s.boxed_owned_source.push(ret_val_base(ptr_val))
+    // v5.6.13 — record payload type so drop glue can free owned resources
+    // inside the box (String/List/Map/struct fields) before freeing the box.
+    s.boxed_payload_ty.push(payload_ty)
+    return s
+
+// v5.6.13 — caller-side ownership for Option/enum locals.
+// When an owned Option or boxed enum value is stored into a local alloca,
+// extract the heap box pointer from the aggregate and track it in a
+// deterministic shadow slot so drop glue frees it on scope exit. Consume
+// the call result once. A fresh extractvalue name cannot identify the
+// original owner of a copied option.
+fn emit_track_option_box(st: EmitState, ptr: Value, val: Value) -> EmitState:
+    if !ptr.name.ends_with(".addr"): return st
+    // v5.6.13: caller-side Option box tracking only.  Enum payloads are
+    // commonly borrowed by match pattern bindings; tracking them here
+    // collides with the enum's own box lifetime and produces double-frees.
+    // Top-level enum returns are still handled by emit_drop_glue.
+    if val.ty.kind != TK_OPTION(): return st
+    if !list_has_string(st.fresh_struct_values, val.name): return st
+    let mut s: EmitState = st
+    s.fresh_struct_values = list_remove_string(s.fresh_struct_values, val.name)
+    let agg_ty: String = resolve_type(s, val.ty)
+    let box_ptr: String = "%optbox.ptr." + toString(s.counter)
+    s.counter = s.counter + 1
+    s = emit_line(s, "  " + box_ptr + " = extractvalue " + agg_ty + " " + val.name + ", 1")
+    let mut payload_ty: MIRType = mir_void()
+    if val.ty.kind == TK_OPTION() && len(val.ty.args) > 0:
+        payload_ty = val.ty.args[0]
+    let local_base: String = ret_val_base(ptr.name)
+    let slot_base: String = "box_local." + local_base
+    let slot: String = "%" + slot_base
+    let mut existing_idx: Int = -1
+    let nbox: Int = len(s.boxed_owned)
+    let mut bi: Int = 0
+    for _ in 0..1024:
+        if bi >= nbox: break
+        if s.boxed_owned[bi] == slot_base:
+            existing_idx = bi
+            break
+        bi = bi + 1
+    if existing_idx >= 0:
+        // Free the previous payload+box before overwriting the slot.
+        let prev: String = "%prev.boxlocal." + toString(s.counter)
+        s.counter = s.counter + 1
+        s = emit_line(s, "  " + prev + " = load ptr, ptr " + slot)
+        let mut prev_payload: MIRType = mir_void()
+        if existing_idx < len(s.boxed_payload_ty):
+            prev_payload = s.boxed_payload_ty[existing_idx]
+        if prev_payload.kind != TK_VOID():
+            s = emit_free_box_payload(s, prev, prev_payload)
+        s = emit_line(s, "  call void @free(ptr " + prev + ")")
+    else:
+        s.entry_prelude_lines.push("  " + slot + " = alloca ptr, align 8")
+        s.entry_prelude_lines.push("  store ptr null, ptr " + slot)
+        s.boxed_owned.push(slot_base)
+        s.boxed_owned_source.push(local_base)
+        s.boxed_payload_ty.push(payload_ty)
+    s = emit_line(s, "  store ptr " + box_ptr + ", ptr " + slot)
     return s
 
 fn emit_track_closure(st: EmitState, val_name: String) -> EmitState:
@@ -4877,6 +5961,90 @@ fn emit_drop_glue_lists(st: EmitState, ret_list_ptrs: List<String>) -> EmitState
         i = i + 1
     return s
 
+// Free owned resources inside a boxed Option/enum payload before the box
+// itself is freed. `box_ptr` is an SSA `ptr` value pointing to the payload.
+fn emit_free_box_payload(st: EmitState, box_ptr: String, payload_ty: MIRType) -> EmitState:
+    // None and unexecuted branches leave the shadow slot null. free(null)
+    // is valid but loading a resource from the absent box is not.
+    let k: Int = payload_ty.kind
+    let composite: Bool = k == TK_ENUM() && payload_ty.name.starts_with("{ ")
+    if !composite && k != TK_STRING() && k != TK_LIST() && k != TK_MAP() && k != TK_STRUCT(): return st
+    let mut s: EmitState = st
+    let id: String = toString(s.counter)
+    s.counter = s.counter + 1
+    s = emit_line(s, "  %box.present." + id + " = icmp ne ptr " + box_ptr + ", null")
+    s = emit_line(s, "  br i1 %box.present." + id + ", label %box.release." + id + ", label %box.done." + id)
+    s = emit_line(s, "box.release." + id + ":")
+    s = emit_present_box_payload_drop(s, box_ptr, payload_ty)
+    s = emit_line(s, "  br label %box.done." + id)
+    return emit_line(s, "box.done." + id + ":")
+
+fn emit_present_box_payload_drop(st: EmitState, box_ptr: String, payload_ty: MIRType) -> EmitState:
+    let mut s: EmitState = st
+    if payload_ty.kind == TK_VOID(): return s
+    if payload_ty.kind == TK_ENUM() && payload_ty.name.starts_with("{ "):
+        for fi in 0..len(payload_ty.args):
+            let field_ptr: String = "%drop.enum.field." + toString(s.counter)
+            s.counter = s.counter + 1
+            s = emit_line(s, "  " + field_ptr + " = getelementptr inbounds " + payload_ty.name + ", ptr " + box_ptr + ", i32 0, i32 " + toString(fi))
+            s = emit_present_box_payload_drop(s, field_ptr, payload_ty.args[fi])
+        return s
+    if payload_ty.kind == TK_STRING():
+        let str_tmp: String = "%drop.box.str." + toString(s.counter)
+        s.counter = s.counter + 1
+        s = emit_line(s, "  " + str_tmp + " = load " + llvm_string() + ", ptr " + box_ptr)
+        return emit_rt_call_void(s, "__mn_str_free", llvm_string() + " " + str_tmp)
+    if payload_ty.kind == TK_LIST():
+        return emit_rt_call_void(s, "__mn_list_free", "ptr " + box_ptr)
+    if payload_ty.kind == TK_MAP():
+        let map_tmp: String = "%drop.box.map." + toString(s.counter)
+        s.counter = s.counter + 1
+        s = emit_line(s, "  " + map_tmp + " = load ptr, ptr " + box_ptr)
+        return emit_rt_call_void(s, "__mn_map_free_deep", "ptr " + map_tmp)
+    if payload_ty.kind == TK_STRUCT():
+        let sname: String = payload_ty.name
+        let llvm_ty: String = resolve_mir_type(payload_ty)
+        // Free owned String fields (including nested structs).
+        let str_paths: List<String> = owned_struct_string_paths(s, sname)
+        let mut spi: Int = 0
+        for _ in 0..100:
+            if spi >= len(str_paths): break
+            let id: String = toString(s.counter)
+            s.counter = s.counter + 1
+            let field_ptr: String = "%drop.box.field." + id
+            let field_val: String = "%drop.box.str." + id
+            s = emit_line(s, "  " + field_ptr + " = getelementptr inbounds " + llvm_ty + ", ptr " + box_ptr + ", i32 0, i32 " + str_paths[spi].replace(", ", ", i32 "))
+            s = emit_line(s, "  " + field_val + " = load " + llvm_string() + ", ptr " + field_ptr)
+            s = emit_rt_call_void(s, "__mn_str_free", llvm_string() + " " + field_val)
+            spi = spi + 1
+        // Free owned List fields.
+        let list_paths: List<String> = owned_struct_list_paths(s, sname)
+        let mut lpi: Int = 0
+        for _ in 0..100:
+            if lpi >= len(list_paths): break
+            let id: String = toString(s.counter)
+            s.counter = s.counter + 1
+            let field_ptr: String = "%drop.box.field." + id
+            s = emit_line(s, "  " + field_ptr + " = getelementptr inbounds " + llvm_ty + ", ptr " + box_ptr + ", i32 0, i32 " + list_paths[lpi].replace(", ", ", i32 "))
+            s = emit_rt_call_void(s, "__mn_list_free", "ptr " + field_ptr)
+            lpi = lpi + 1
+        // Free owned Map fields.
+        let map_paths: List<String> = owned_struct_map_paths(s, sname)
+        let mut mpi: Int = 0
+        for _ in 0..100:
+            if mpi >= len(map_paths): break
+            let id: String = toString(s.counter)
+            s.counter = s.counter + 1
+            let field_ptr: String = "%drop.box.field." + id
+            let map_val: String = "%drop.box.map." + id
+            s = emit_line(s, "  " + field_ptr + " = getelementptr inbounds " + llvm_ty + ", ptr " + box_ptr + ", i32 0, i32 " + map_paths[mpi].replace(", ", ", i32 "))
+            s = emit_line(s, "  " + map_val + " = load " + llvm_map_type() + ", ptr " + field_ptr)
+            let map_ptr: String = "%drop.box.mapptr." + id
+            s = emit_line(s, "  " + map_ptr + " = extractvalue " + llvm_map_type() + " " + map_val + ", 0")
+            s = emit_rt_call_void(s, "__mn_map_free_deep", "ptr " + map_ptr)
+            mpi = mpi + 1
+    return s
+
 fn emit_drop_glue_boxed(st: EmitState, ret_box_ptrs: List<String>) -> EmitState:
     let mut s: EmitState = st
     let n: Int = len(s.boxed_owned)
@@ -4894,15 +6062,19 @@ fn emit_drop_glue_boxed(st: EmitState, ret_box_ptrs: List<String>) -> EmitState:
             s.counter = s.counter + 1
             let tmp: String = "%drop.b" + toString(cnt)
             s = emit_line(s, "  " + tmp + " = load ptr, ptr %" + name)
+            let mut payload_ty: MIRType = mir_void()
+            if i < len(s.boxed_payload_ty): payload_ty = s.boxed_payload_ty[i]
             if nret > 0:
                 let free_lbl: String = "drop.bfree." + toString(cnt)
                 let skip_lbl: String = "drop.bskip." + toString(cnt)
                 s = emit_or_reduce_ret_match(s, tmp, ret_box_ptrs, cnt, "b", skip_lbl, free_lbl)
                 s = emit_line(s, free_lbl + ":")
+                s = emit_free_box_payload(s, tmp, payload_ty)
                 s = emit_line(s, "  call void @free(ptr " + tmp + ")")
                 s = emit_line(s, "  br label %" + skip_lbl)
                 s = emit_line(s, skip_lbl + ":")
             else:
+                s = emit_free_box_payload(s, tmp, payload_ty)
                 s = emit_line(s, "  call void @free(ptr " + tmp + ")")
         i = i + 1
     return s
@@ -5037,52 +6209,42 @@ fn emit_drop_glue_destroy(st: EmitState) -> EmitState:
         m = m + 1
     return s
 
+fn return_type_has_no_resources(st: EmitState, ty: String, depth: Int) -> Bool:
+    // Prove absence of escaping resources rather than guessing from size.
+    // Unknown metadata, pointers, containers, enums and cycles stay conservative.
+    if depth >= 64: return false
+    if ty == "i1" || ty == "i8" || ty == "i16" || ty == "i32" || ty == "i64" || ty == "double" || ty == "float":
+        return true
+    if !ty.starts_with("%struct."): return false
+    let name: String = ty.substr(8, len(ty) - 8)
+    let entry_opt: Option<StructEntry> = find_struct_entry(st, name)
+    match entry_opt:
+        Some(entry) =>:
+            // Internal name-only placeholders are not complete type metadata.
+            if !entry.llvm_type.starts_with("{"): return false
+            if len(entry.field_names) != len(entry.field_types): return false
+            for i in 0..len(entry.field_types):
+                if !return_type_has_no_resources(st, entry.field_types[i], depth + 1):
+                    return false
+            return true
+        _ => return false
+
 fn ret_ty_is_aggregate(st: EmitState, ret_ty: String) -> Bool:
-    // v5.6.6 RESCOPE — Rt.04 cannot be closed by a one-level walk.
-    // Attempt: re-lift the `%struct.*` guard with a struct-size gate
-    // (N≤4 fields, M≤10 slots) so the walk fires for small data
-    // structs like 62_list_output's `St { lines: List<String>, n: Int }`.
-    // The walk extracts `lines` as a list ret-ptr and `n` skips
-    // (not a resource); String drop glue alias-checks against the
-    // list ret-ptr — but the tracked String slots' data pointers
-    // are the INDIVIDUAL STRINGS *inside* the list, not the list
-    // itself. The single-level walk doesn't see them; drop glue
-    // frees them; caller's `__mn_str_join` reads freed memory →
-    // confirmed heap-use-after-free under ASan.
-    //
-    // This is a STRUCT-OF-LIST-OF-STRING shape (2 levels deep).
-    // The PLAN's exit criterion #1 (62_list_output CLEAN) is
-    // unreachable without a multi-level walk that the PLAN
-    // itself excluded as "v5.7.x scope or v6.0 borrow checker".
-    //
-    // Decision: keep `%struct.*` returns conservatively skipped
-    // (62_list_output stays LEAK 9 objs / 141 B, baseline-gated)
-    // until the borrow checker or multi-level walk lands. The
-    // walk infrastructure at `emit_drop_glue:4753+` remains in
-    // place for the future fix; the gate parameters (st: EmitState
-    // signature) are preserved for the same reason.
-    //
-    // What this release DOES contribute: the signature change
-    // threads `st` through `ret_ty_is_aggregate` so future re-
-    // lift attempts can size-gate without another invasive
-    // refactor. The first such attempt landed and reverted in
-    // v5.4.4; the second (v5.6.6) lands and reverts here.
-    if ret_ty.starts_with("%struct."): return true
+    // A struct containing only scalar values cannot carry any tracked heap
+    // allocation out of the function, even through nested value-only structs.
+    // Heap-bearing structs still need transitive escape analysis: a returned
+    // List<String> field may contain individually tracked strings. Comparing
+    // only the list buffer pointer would free those live elements (62_list_output).
+    if ret_ty.starts_with("%struct."):
+        return !return_type_has_no_resources(st, ret_ty, 0)
     if ret_ty.starts_with("%enum."): return true
-    if ret_ty.starts_with("{") && ret_ty != llvm_string() && ret_ty != llvm_list_rt():
+    if ret_ty.starts_with("{") && ret_ty != llvm_string() && ret_ty != llvm_list_rt() && ret_ty != llvm_map_type():
         return true
     return false
 
 fn emit_drop_glue(st: EmitState, ret_val: String, ret_ty: String) -> EmitState:
     // Fast path: no owners means nothing to drop.
-    if len(st.str_owned) == 0 && len(st.list_owned) == 0 && len(st.boxed_owned) == 0 && len(st.tensor_owned) == 0:
-        return st
-
-    // Conservative skip for enum / option / result / anonymous struct
-    // returns; for `%struct.*` the v5.6.6 size gate inside
-    // `ret_ty_is_aggregate` decides whether to walk one level of fields
-    // (small struct in small-slot fn) or skip (large struct or hot fn).
-    if ret_ty_is_aggregate(st, ret_ty):
+    if len(st.str_owned) == 0 && len(st.list_owned) == 0 && len(st.boxed_owned) == 0 && len(st.tensor_owned) == 0 && len(st.map_owned) == 0:
         return st
 
     // v5.6.9 Ve.3 — List return multi-level UAF: when the function returns
@@ -5138,60 +6300,240 @@ fn emit_drop_glue(st: EmitState, ret_val: String, ret_ty: String) -> EmitState:
     if ret_ty == "ptr" && len(ret_val) > 0:
         ret_box_ptrs.push(ret_val)
         ret_tensor_ptrs.push(ret_val)
+    // v5.6.13 — Option/enum return: the payload box pointer at index 1
+    // escapes with the return value; alias-check it so the callee's own
+    // tracked box is not freed while other local resources are dropped.
+    if (ret_ty == llvm_option_type(llvm_ptr()) || ret_ty.starts_with("%enum.")) && len(ret_val) > 0:
+        let cnt: Int = s.counter
+        s.counter = s.counter + 1
+        let p: String = "%ret.bp" + toString(cnt)
+        s = emit_line(s, "  " + p + " = extractvalue " + ret_ty + " " + ret_val + ", 1")
+        ret_box_ptrs.push(p)
 
-    // v5.4.4 — %struct.* return: walk one level of fields and extract
-    // every String / List / ptr field into the corresponding ret-ptr
-    // list. Combined with lowerer Move emission, the drop-glue per-
-    // resource helpers can skip tracked slots that alias an escaping
-    // field while freeing unescaped intermediates.
-    if ret_ty.starts_with("%struct.") && len(ret_val) > 0:
-        let sname: String = ret_ty.substr(8, len(ret_ty) - 8)
-        let sopt: Option<StructEntry> = find_struct_entry(s, sname)
-        match sopt:
-            Some(sent) =>:
-                let nf: Int = len(sent.field_types)
-                let mut fi: Int = 0
-                while fi < nf:
-                    let ft: String = sent.field_types[fi]
-                    if ft == llvm_string():
-                        let cnt: Int = s.counter
-                        s.counter = s.counter + 1
-                        let fval: String = "%ret.ssf" + toString(cnt)
-                        let fp: String = "%ret.ssp" + toString(cnt)
-                        s = emit_line(s, "  " + fval + " = extractvalue " + ret_ty + " " + ret_val + ", " + toString(fi))
-                        s = emit_line(s, "  " + fp + " = extractvalue {ptr, i64} " + fval + ", 0")
-                        ret_str_ptrs.push(fp)
-                    else if ft == llvm_list_rt():
-                        let cnt: Int = s.counter
-                        s.counter = s.counter + 1
-                        let fval: String = "%ret.slf" + toString(cnt)
-                        let fp: String = "%ret.slp" + toString(cnt)
-                        s = emit_line(s, "  " + fval + " = extractvalue " + ret_ty + " " + ret_val + ", " + toString(fi))
-                        s = emit_line(s, "  " + fp + " = extractvalue " + llvm_list_rt() + " " + fval + ", 0")
-                        ret_list_ptrs.push(fp)
-                    else if ft == "ptr":
-                        let cnt: Int = s.counter
-                        s.counter = s.counter + 1
-                        let fp: String = "%ret.sbp" + toString(cnt)
-                        s = emit_line(s, "  " + fp + " = extractvalue " + ret_ty + " " + ret_val + ", " + toString(fi))
-                        // v5.6.4 Rt.06 — ptr field could be a tensor
-                        // inside a struct return; dual-push same SSA
-                        // to both escape lists.
-                        ret_box_ptrs.push(fp)
-                        ret_tensor_ptrs.push(fp)
-                    fi = fi + 1
-            _ => {}
+    // v5.6.13 — Struct return transfer: emit_mir_return retains the
+    // escaping list/map fields, so drop glue must free every local slot
+    // (including the returned struct's own owner slots).  Do NOT add
+    // returned struct fields to ret_*_ptrs here; that would skip the
+    // slots we need to release and leak the retained transfer reference.
 
     s = emit_drop_glue_strings(s, ret_str_ptrs)
     s = emit_drop_glue_lists(s, ret_list_ptrs)
-    s = emit_drop_glue_boxed(s, ret_box_ptrs)
+    // A returned aggregate can contain an Option/enum box behind nested
+    // struct fields. Keep the box on aggregate escape until boxed payloads
+    // have a recursive ownership contract.  Top-level Option/enum returns
+    // already added their box pointer to ret_box_ptrs.
+    // v5.6.13: Result<T, E> is represented as {i1, {T, E}} and its boxed
+    // payload pointer is not extracted into ret_box_ptrs.  Without a guard,
+    // drop glue frees a local box that is still referenced from the returned
+    // Result (UAF), and branches that do not allocate a box read a null
+    // box_track slot (SEGV).  Skip boxed drops for Result/Option returns;
+    // this matches the Python backend's conservative escape rule and accepts
+    // the leak for now.
+    let ret_kind: Int = st.current_ret_kind
+    let ret_may_carry_box: Bool = ret_kind == TK_RESULT() || ret_kind == TK_OPTION() || ret_kind == TK_ENUM()
+    if !ret_ty.starts_with("%struct.") && !ret_may_carry_box:
+        s = emit_drop_glue_boxed(s, ret_box_ptrs)
     s = emit_drop_glue_tensors(s, ret_tensor_ptrs)
+    s = emit_drop_glue_maps(s)
     return s
+
+// A String call result is owned by its caller. A field/element/parameter
+// accessor can return borrowed heap storage, so make an independent copy
+// unless this function already owns that exact buffer. Literals need no copy.
+fn emit_string_return(st: EmitState, value: String) -> EmitState:
+    let mut s: EmitState = st
+    let id: String = toString(s.counter)
+    s.counter = s.counter + 1
+    let ptr_name: String = "%ret.string.ptr." + id
+    let len_name: String = "%ret.string.len." + id
+    let heap_name: String = "%ret.string.heap." + id
+    s = emit_line(s, "  " + ptr_name + " = extractvalue {ptr, i64} " + value + ", 0")
+    s = emit_line(s, "  " + len_name + " = extractvalue {ptr, i64} " + value + ", 1")
+    s = emit_line(s, "  " + heap_name + " = icmp slt i64 " + len_name + ", 0")
+    let needs_copy: String = "%ret.string.needs." + id
+    s = emit_line(s, "  " + needs_copy + " = alloca i1")
+    s = emit_line(s, "  store i1 " + heap_name + ", ptr " + needs_copy)
+    let mut i: Int = 0
+    while i < len(s.str_owned):
+        let suffix: String = id + "." + toString(i)
+        let tracked: String = "%ret.string.tracked." + suffix
+        let tracked_ptr: String = "%ret.string.tracked.ptr." + suffix
+        let different: String = "%ret.string.different." + suffix
+        let next: String = "%ret.string.copy." + suffix
+        let previous: String = "%ret.string.previous." + suffix
+        s = emit_line(s, "  " + tracked + " = load {ptr, i64}, ptr %" + s.str_owned[i])
+        s = emit_line(s, "  " + tracked_ptr + " = extractvalue {ptr, i64} " + tracked + ", 0")
+        s = emit_line(s, "  " + different + " = icmp ne ptr " + ptr_name + ", " + tracked_ptr)
+        s = emit_line(s, "  " + previous + " = load i1, ptr " + needs_copy)
+        s = emit_line(s, "  " + next + " = and i1 " + previous + ", " + different)
+        s = emit_line(s, "  store i1 " + next + ", ptr " + needs_copy)
+        i = i + 1
+    let copy_label: String = "ret.string.clone." + id
+    let keep_label: String = "ret.string.keep." + id
+    let merge_label: String = "ret.string.merge." + id
+    let copied: String = "%ret.string.cloned." + id
+    let result: String = "%ret.string.result." + id
+    let condition: String = "%ret.string.condition." + id
+    s = emit_line(s, "  " + condition + " = load i1, ptr " + needs_copy)
+    s = emit_line(s, "  br i1 " + condition + ", label %" + copy_label + ", label %" + keep_label)
+    s = emit_line(s, copy_label + ":")
+    s = emit_rt_call(s, copied, llvm_string(), "__mn_str_concat", llvm_string() + " " + value + ", " + llvm_string() + " zeroinitializer")
+    s = emit_line(s, "  br label %" + merge_label)
+    s = emit_line(s, keep_label + ":")
+    s = emit_line(s, "  br label %" + merge_label)
+    s = emit_line(s, merge_label + ":")
+    s = emit_line(s, "  " + result + " = phi {ptr, i64} [ " + copied + ", %" + copy_label + " ], [ " + value + ", %" + keep_label + " ]")
+    s = emit_drop_glue(s, result, llvm_string())
+    if use_sret_return(s, llvm_string()):
+        s = emit_line(s, "  store " + llvm_string() + " " + result + ", ptr %__sret__")
+        return emit_line(s, emit_ret_void())
+    return emit_line(s, emit_ret(llvm_string(), result))
+
+// A caller may release an Option it receives. When returning a parameter,
+// field or match binding, keep the source box alive for its original owner.
+// Locally owned boxes can transfer directly, including through a local alias.
+fn emit_option_return(st: EmitState, val: Value) -> EmitState:
+    let mut s: EmitState = st
+    let ty: String = st.current_ret_type
+    let inner: MIRType = val.ty.args[0]
+    let id: String = "ret.option." + toString(s.counter)
+    s.counter = s.counter + 1
+    let p: String = "%" + id
+    s = emit_line(s, "  " + p + ".tag = extractvalue " + ty + " " + val.name + ", 0")
+    s = emit_line(s, "  " + p + ".box = extractvalue " + ty + " " + val.name + ", 1")
+    let mut needs_copy: String = p + ".tag"
+    for bi in 0..len(st.boxed_owned):
+        let slot: String = p + ".owner." + toString(bi)
+        s = emit_line(s, "  " + slot + " = load ptr, ptr %" + st.boxed_owned[bi])
+        s = emit_line(s, "  " + slot + ".other = icmp ne ptr " + p + ".box, " + slot)
+        s = emit_line(s, "  " + slot + ".copy = and i1 " + needs_copy + ", " + slot + ".other")
+        needs_copy = slot + ".copy"
+    s = emit_line(s, "  br i1 " + needs_copy + ", label " + p + ".clone, label " + p + ".keep")
+    s = emit_line(s, id + ".keep:")
+    s = emit_line(s, "  br label " + p + ".done")
+    s = emit_line(s, id + ".clone:")
+    let inner_ty: String = resolve_type(s, inner)
+    let value: String = p + ".value"
+    s = emit_line(s, "  " + value + " = load " + inner_ty + ", ptr " + p + ".box")
+    let mut payload: String = value
+    if inner.kind == TK_STRING():
+        payload = p + ".string"
+        s = emit_rt_call(s, payload, llvm_string(), "__mn_str_copy", llvm_string() + " " + value)
+    if inner.kind == TK_LIST():
+        s = emit_rt_call_void(s, "__mn_list_retain", "ptr " + p + ".box")
+    if inner.kind == TK_MAP():
+        s = emit_line(s, "  " + p + ".map = extractvalue " + inner_ty + " " + value + ", 0")
+        s = emit_rt_call(s, p + ".held", "ptr", "__mn_map_retain", "ptr " + p + ".map")
+    // Reuse Some's recursive struct copy policy for the new payload.
+    s = emit_wrap_some(s, new_value(p + ".new", val.ty), new_value(payload, inner))
+    s = emit_line(s, "  br label " + p + ".done")
+    s = emit_line(s, id + ".done:")
+    s = emit_line(s, "  " + p + " = phi " + ty + " [ " + val.name + ", " + p + ".keep ], [ " + p + ".new, " + p + ".clone ]")
+    s = emit_drop_glue(s, p, ty)
+    if use_sret_return(st, ty):
+        s = emit_line(s, "  store " + ty + " " + p + ", ptr %__sret__")
+        return emit_line(s, emit_ret_void())
+    return emit_line(s, emit_ret(ty, p))
 
 fn emit_mir_return(st: EmitState, val_opt: Option<Value>) -> EmitState:
     match val_opt:
         Some(val) =>:
             let ty: String = st.current_ret_type
+            if st.current_ret_kind == TK_OPTION() && ty == llvm_option_type(llvm_ptr()):
+                if val.ty.kind == TK_OPTION() && len(val.ty.args) > 0:
+                    if !list_has_string(st.fresh_struct_values, val.name):
+                        return emit_option_return(st, val)
+            if st.current_ret_kind == TK_LIST() && ty == llvm_list_rt() && len(st.boxed_owned) == 0:
+                // List return transfer: retain the buffer for the
+                // caller, then release every local reference (no
+                // return-value exemption here). The boxed_owned guard
+                // preserves the v5.6.9 Ve.3 conservative boundary for
+                // lists of boxed payloads.
+                let mut sl: EmitState = st
+                let idl: String = toString(sl.counter)
+                sl.counter = sl.counter + 1
+                let lbox: String = "%ret.lb." + idl
+                sl = emit_line(sl, "  " + lbox + " = alloca " + llvm_list_rt())
+                sl = emit_line(sl, "  store " + llvm_list_rt() + " " + val.name + ", ptr " + lbox)
+                sl = emit_rt_call_void(sl, "__mn_list_retain", "ptr " + lbox)
+                sl = emit_drop_glue_strings(sl, [])
+                sl = emit_drop_glue_lists(sl, [])
+                sl = emit_drop_glue_boxed(sl, [])
+                sl = emit_drop_glue_tensors(sl, [])
+                sl = emit_drop_glue_maps(sl)
+                if use_sret_return(st, ty):
+                    sl = emit_line(sl, "  store " + ty + " " + val.name + ", ptr %__sret__")
+                    return emit_line(sl, emit_ret_void())
+                return emit_line(sl, emit_ret(ty, val.name))
+            if st.current_ret_kind == TK_MAP() && ty == llvm_map_type():
+                // Map return transfer: retain one reference for the
+                // caller, then drop glue releases every local owner
+                // (including this value's own slot). Mirrors the Python
+                // emitter's retained-map return contract.
+                let mut sm: EmitState = st
+                let idm: String = toString(sm.counter)
+                sm.counter = sm.counter + 1
+                let mp: String = "%ret.mp." + idm
+                sm = emit_line(sm, "  " + mp + " = extractvalue {ptr, i64} " + val.name + ", 0")
+                let keep: String = "%ret.mr." + idm
+                sm = emit_rt_call(sm, keep, "ptr", "__mn_map_retain", "ptr " + mp)
+                sm = emit_drop_glue(sm, val.name, ty)
+                if use_sret_return(st, ty):
+                    sm = emit_line(sm, "  store " + ty + " " + val.name + ", ptr %__sret__")
+                    return emit_line(sm, emit_ret_void())
+                return emit_line(sm, emit_ret(ty, val.name))
+            if st.current_ret_kind == TK_STRUCT() && val.ty.kind == TK_STRUCT():
+                let indices: List<String> = owned_struct_list_paths(st, val.ty.name)
+                let string_indices: List<String> = owned_struct_string_paths(st, val.ty.name)
+                let map_indices: List<String> = owned_struct_map_paths(st, val.ty.name)
+                if len(indices) > 0 || len(string_indices) > 0 || len(map_indices) > 0:
+                    let mut ss: EmitState = st
+                    for fi in 0..len(string_indices):
+                        let path: String = string_indices[fi]
+                        let id: String = toString(ss.counter)
+                        ss.counter = ss.counter + 1
+                        let source: String = if fi == 0 { val.name } else { "%ret.struct.updated." + toString(ss.counter - 2) }
+                        let old_field: String = "%ret.struct.string." + id
+                        let new_field: String = "%ret.struct.string.copy." + id
+                        let updated: String = "%ret.struct.updated." + id
+                        ss = emit_line(ss, "  " + old_field + " = extractvalue " + ty + " " + source + ", " + path)
+                        ss = emit_rt_call(ss, new_field, llvm_string(), "__mn_str_copy", llvm_string() + " " + old_field)
+                        ss = emit_line(ss, "  " + updated + " = insertvalue " + ty + " " + source + ", " + llvm_string() + " " + new_field + ", " + path)
+                    let mut ret_value: String = val.name
+                    if len(string_indices) > 0:
+                        ret_value = "%ret.struct.updated." + toString(ss.counter - 1)
+                    for fi in 0..len(indices):
+                        let path: String = indices[fi]
+                        let id: String = toString(ss.counter)
+                        ss.counter = ss.counter + 1
+                        let field: String = "%ret.struct.list." + id
+                        let held: String = "%ret.struct.keep." + id
+                        ss = emit_line(ss, "  " + field + " = extractvalue " + ty + " " + ret_value + ", " + path)
+                        ss = emit_line(ss, "  " + held + " = alloca " + llvm_list_rt())
+                        ss = emit_line(ss, "  store " + llvm_list_rt() + " " + field + ", ptr " + held)
+                        ss = emit_rt_call_void(ss, "__mn_list_retain", "ptr " + held)
+                    for fi in 0..len(map_indices):
+                        let path: String = map_indices[fi]
+                        let id: String = toString(ss.counter)
+                        ss.counter = ss.counter + 1
+                        let field: String = "%ret.struct.map." + id
+                        let map_ptr: String = "%ret.struct.map.ptr." + id
+                        let kept: String = "%ret.struct.map.keep." + id
+                        ss = emit_line(ss, "  " + field + " = extractvalue " + ty + " " + ret_value + ", " + path)
+                        ss = emit_line(ss, "  " + map_ptr + " = extractvalue " + llvm_map_type() + " " + field + ", 0")
+                        ss = emit_rt_call(ss, kept, "ptr", "__mn_map_retain", "ptr " + map_ptr)
+                    // Nested Option/enum payload boxes can be reachable from
+                    // this returned struct (Scope.parent is a live example).
+                    // Keep those boxes while releasing separately retained
+                    // String/List/Map locals.
+                    ss = emit_drop_glue_strings(ss, [])
+                    ss = emit_drop_glue_lists(ss, [])
+                    ss = emit_drop_glue_maps(ss)
+                    if use_sret_return(st, ty):
+                        ss = emit_line(ss, "  store " + ty + " " + ret_value + ", ptr %__sret__")
+                        return emit_line(ss, emit_ret_void())
+                    return emit_line(ss, emit_ret(ty, ret_value))
+            if ty == llvm_string(): return emit_string_return(st, val.name)
             // v5.5.4 Sh.4 Phase 2 — async fn ret rewrite. The
             // current_ret_type was set to "ASYNC_PTR:" + inner_ty by
             // emit_mir_function when entering an async fn. Instead of
@@ -5267,34 +6609,10 @@ fn emit_mir_return(st: EmitState, val_opt: Option<Value>) -> EmitState:
 // Switch instruction
 // ---------------------------------------------------------------------------
 
-fn emit_mir_switch(st: EmitState, tag: Value, cases: List<SwitchCase>, default_bb: String) -> EmitState:
+fn emit_mir_switch(st: EmitState, tag: Value, cases_text: String, default_bb: String) -> EmitState:
     let mut s: EmitState = emit_line(st, emit_switch_hdr(tag.name, default_bb))
-    // Resolve the enum name from the tag value's type for variant index lookup
-    let enum_name: String = tag.ty.name
-
-    let mut i: Int = 0
-    for _ in 0..500:
-        if i >= len(cases):
-            s = emit_line(s, "  ]")
-            return s
-        let c: SwitchCase = cases[i]
-        // If the case value is a variant name (not a number), resolve to integer index
-        // This mirrors the Python emitter's _vtag() method
-        let mut case_val: String = c.tag_value
-        if len(case_val) > 0:
-            let first_ch: Int = c.tag_value.byte_at(0)
-            // If not a digit (0-9) and not '-', it's a variant name → resolve to index
-            if first_ch < 48 || first_ch > 57:
-                if first_ch != 45:
-                    // Hardcoded indices for Result/Option builtins
-                    if case_val == "Ok" || case_val == "Some":
-                        case_val = "1"
-                    else if case_val == "Err" || case_val == "None":
-                        case_val = "0"
-                    else:
-                        case_val = toString(resolve_variant_index(s, enum_name, case_val))
-        s = emit_line(s, emit_switch_case(case_val, c.block_label))
-        i = i + 1
+    if len(cases_text) > 0:
+        s = emit_line(s, cases_text)
     s = emit_line(s, "  ]")
     return s
 
@@ -5483,7 +6801,94 @@ fn module_has_async(module: MIRModule) -> Bool:
         i = i + 1
     return false
 
+// Instructions such as checked list stores split a MIR block into several
+// LLVM blocks. PHI predecessors must name the final emitted block, including
+// backedges and predecessors emitted after the PHI itself.
+fn fix_emitted_phi_predecessors(body: List<String>, blocks: List<BasicBlock>) -> List<String>:
+    let mut phi_prefixes: List<String> = []
+    for bi in 0..len(blocks):
+        let block: BasicBlock = blocks[bi]
+        for ii in 0..len(block.instructions):
+            let inst: Instruction = block.instructions[ii]
+            if instr_kind(inst) == "phi":
+                phi_prefixes.push("  " + instr_dest(inst).name + " = phi ")
+    if len(phi_prefixes) == 0: return body
+    let mut exits: List<String> = []
+    for bi in 0..len(blocks): exits.push(blocks[bi].label)
+    let mut current: Int = 0
+    for li in 0..len(body):
+        let line: String = body[li]
+        if !line.starts_with(" ") && line.ends_with(":"):
+            let label: String = line.substr(0, len(line) - 1)
+            let mut original: Int = -1
+            for i in 0..len(blocks):
+                if blocks[i].label == label: original = i
+            if original >= 0: current = original
+            if current < len(exits): exits[current] = label
+    let mut result: List<String> = []
+    for li in 0..len(body):
+        let line: String = body[li]
+        let mut updated: String = line
+        let mut is_mir_phi: Bool = false
+        if line.contains(" = phi "):
+            for pi in 0..len(phi_prefixes):
+                let prefix: String = phi_prefixes[pi]
+                if line.starts_with(prefix): is_mir_phi = true
+        if is_mir_phi:
+            for i in 0..len(blocks):
+                if blocks[i].label != exits[i]:
+                    updated = updated.replace(", %" + blocks[i].label + " ]", ", %" + exits[i] + " ]")
+        result.push(updated)
+    return result
+
+fn unsupported_range_flow(f: MIRFunction) -> Bool:
+    if f.return_type.kind == TK_RANGE(): return true
+    for pi in 0..len(f.params):
+        if f.params[pi].ty.kind == TK_RANGE(): return true
+    for bi in 0..len(f.blocks):
+        let bb: BasicBlock = f.blocks[bi]
+        for ii in 0..len(bb.instructions):
+            let inst: Instruction = bb.instructions[ii]
+            let kind: String = instr_kind(inst)
+            if kind == "copy" && instr_dest(inst).ty.kind == TK_RANGE(): return true
+            if kind == "load" && instr_dest(inst).ty.kind == TK_RANGE(): return true
+            if kind == "store" && instr_store_val(inst).ty.kind == TK_RANGE(): return true
+            if kind == "return":
+                let ret: Option<Value> = instr_return_val(inst)
+                match ret:
+                    Some(v) =>:
+                        if v.ty.kind == TK_RANGE(): return true
+                    _ => {}
+            if kind == "call":
+                let callee: String = instr_call_fn(inst)
+                let safe_range_call: Bool = callee == "__mn_range_start" || callee == "__mn_range_end"
+                if !safe_range_call:
+                    let args: List<Value> = instr_call_args(inst)
+                    for ai in 0..len(args):
+                        if args[ai].ty.kind == TK_RANGE(): return true
+            if kind == "list_init":
+                let elements: List<Value> = instr_list_elements(inst)
+                for ei in 0..len(elements):
+                    if elements[ei].ty.kind == TK_RANGE(): return true
+            if kind == "map_init":
+                let pairs: List<KVPair> = instr_map_pairs(inst)
+                for mi in 0..len(pairs):
+                    if pairs[mi].key.ty.kind == TK_RANGE() || pairs[mi].val.ty.kind == TK_RANGE(): return true
+            if kind == "struct_init":
+                let fields: List<FieldPair> = instr_struct_fields(inst)
+                for fi in 0..len(fields):
+                    if fields[fi].val.ty.kind == TK_RANGE(): return true
+            if kind == "field_set" && instr_fieldset_val(inst).ty.kind == TK_RANGE(): return true
+            if kind == "index_set" && instr_indexset_val(inst).ty.kind == TK_RANGE(): return true
+            if kind == "phi" && instr_dest(inst).ty.kind == TK_RANGE(): return true
+    return false
+
 fn emit_mir_function(st: EmitState, f: MIRFunction, module: MIRModule) -> EmitState:
+    if unsupported_range_flow(f):
+        __mn_str_eprint("error: Range ownership in ")
+        __mn_str_eprint(f.name)
+        __mn_str_eprint(": copied, returned, captured, or escaping Range values are unsupported; use a direct range loop\n")
+        __mn_exit(1)
     // Resolve return type
     let mut ret_ty: String = resolve_mir_type(f.return_type)
     if ret_ty.starts_with("%struct."):
@@ -5538,7 +6943,7 @@ fn emit_mir_function(st: EmitState, f: MIRFunction, module: MIRModule) -> EmitSt
     // forward-declare entry at emit_mir_module.
     let mut reg_ret_ty: String = ret_ty
     if is_async: reg_ret_ty = "ptr"
-    let entry: FnEntry = new_fn_entry(f.name, reg_ret_ty, param_types)
+    let entry: FnEntry = new_fn_entry(f.name, reg_ret_ty, param_types, function_borrows_strings(f))
     let mut s: EmitState = st
     s.functions.push(entry)
 
@@ -5589,6 +6994,23 @@ fn emit_mir_function(st: EmitState, f: MIRFunction, module: MIRModule) -> EmitSt
     s.str_owned_source = fresh_str_src
     s.list_owned_source = fresh_list_src
     s.boxed_owned_source = fresh_boxed_src
+    // SSA names are local to a function. Reusing a call-result name in
+    // the next function must not turn a borrowed list element into an
+    // owner. Keep payload types in step with the reset box slots too.
+    let fresh_values: List<String> = []
+    let fresh_payload_types: List<MIRType> = []
+    let fresh_tensors: List<String> = []
+    let fresh_tensor_sources: List<String> = []
+    s.fresh_struct_values = fresh_values
+    s.boxed_payload_ty = fresh_payload_types
+    s.tensor_owned = fresh_tensors
+    s.tensor_owned_source = fresh_tensor_sources
+    let fresh_map_owned: List<String> = []
+    let fresh_map_owned_src: List<String> = []
+    s.map_owned = fresh_map_owned
+    s.map_owned_source = fresh_map_owned_src
+    s.current_ret_kind = f.return_type.kind
+    s = register_struct_owner_slots(s, f)
 
     // Emit function header
     let fn_name: String = strip_percent(f.name)
@@ -5605,10 +7027,8 @@ fn emit_mir_function(st: EmitState, f: MIRFunction, module: MIRModule) -> EmitSt
     if is_async:
         abi_ret = "ptr"
         coro_attr = " presplitcoroutine"
-    // v4.97.0: nounwind willreturn on all user-defined functions.
-    // Mapanare has no exceptions (nounwind) and all functions terminate (willreturn).
-    // Matches Python bootstrap at emit_llvm_text.py:2239-2244.
-    s = emit_line(s, visibility + " " + abi_ret + " @" + fn_name + "(" + params_str + ") nounwind willreturn" + coro_attr + " {")
+    // A user function can loop forever or exit via a panic.
+    s = emit_line(s, visibility + " " + abi_ret + " @" + fn_name + "(" + params_str + ") nounwind" + coro_attr + " {")
 
     // v5.5.4 Sh.4 Phase 2 — async fn coroutine prologue.
     // Emitted as a synthetic `coro.entry:` block that runs before
@@ -5676,6 +7096,11 @@ fn emit_mir_function(st: EmitState, f: MIRFunction, module: MIRModule) -> EmitSt
                     s = emit_line(s, "  %" + p_byref.name + ".addr = alloca " + pty_byref)
                     s = emit_line(s, "  %" + p_byref.name + ".bp = load " + pty_byref + ", ptr %" + p_byref.name + ".byref")
                     s = emit_line(s, "  store " + pty_byref + " %" + p_byref.name + ".bp, ptr %" + p_byref.name + ".addr")
+                    // By-reference parameters skip the usual MIR store below.
+                    // Their local copy needs the same share of each list.
+                    if p_byref.ty.kind == TK_STRUCT():
+                        let local: Value = new_value("%" + p_byref.name + ".addr", p_byref.ty)
+                        s = emit_track_struct_lists(s, local, "%" + p_byref.name + ".bp", true)
                 pi3 = pi3 + 1
         // Build set of byref param names for skip detection
         let mut byref_names: List<String> = []
@@ -5699,7 +7124,8 @@ fn emit_mir_function(st: EmitState, f: MIRFunction, module: MIRModule) -> EmitSt
                 if ik == "alloca":
                     should_skip = is_name_in_byref(byref_names, instr_dest(inst).name)
                 if ik == "store":
-                    should_skip = is_name_in_byref(byref_names, instr_store_ptr(inst).name)
+                    let target: String = instr_store_ptr(inst).name
+                    should_skip = target == instr_store_val(inst).name + ".addr" && is_name_in_byref(byref_names, target)
                 if !should_skip:
                     s = emit_mir_instruction(s, inst)
                 ii = ii + 1
@@ -5721,6 +7147,23 @@ fn emit_mir_function(st: EmitState, f: MIRFunction, module: MIRModule) -> EmitSt
     // user instructions and trailing blocks, in correct LLVM order.
     if nblks > 0:
         s.in_entry_block = false
+        s.entry_block_body = fix_emitted_phi_predecessors(s.entry_block_body, f.blocks)
+        let mut movable_count: Int = 0
+        for oi in 0..len(s.str_owned):
+            if !s.str_owned[oi].starts_with("struct_string_owner."):
+                movable_count = movable_count + 1
+        let table_ty: String = "[" + toString(movable_count + 1) + " x ptr]"
+        s.entry_prelude_lines.push("  %str.owner.table = alloca " + table_ty + ", align 8")
+        let mut table_index: Int = 0
+        for oi in 0..len(s.str_owned):
+            if !s.str_owned[oi].starts_with("struct_string_owner."):
+                let cell: String = "%str.owner.cell." + toString(table_index)
+                s.entry_prelude_lines.push("  " + cell + " = getelementptr inbounds " + table_ty + ", ptr %str.owner.table, i32 0, i32 " + toString(table_index))
+                s.entry_prelude_lines.push("  store ptr %" + s.str_owned[oi] + ", ptr " + cell)
+                table_index = table_index + 1
+        let end_cell: String = "%str.owner.cell.end"
+        s.entry_prelude_lines.push("  " + end_cell + " = getelementptr inbounds " + table_ty + ", ptr %str.owner.table, i32 0, i32 " + toString(table_index))
+        s.entry_prelude_lines.push("  store ptr null, ptr " + end_cell)
         let mut pk2: Int = 0
         let npre2: Int = len(s.entry_prelude_lines)
         // v5.4.4 — bumped prelude flush cap (emit_mir_call's drop glue
@@ -5793,6 +7236,35 @@ fn emit_format_constants(st: EmitState) -> EmitState:
 
 fn str_join(sep: String, parts: List<String>) -> String = join(sep, parts)
 
+// LLVM defines neither sdiv nor srem for zero or INT_MIN / -1. Keep the
+// diagnostics on the cold edge and use the target's normal String ABI.
+fn emit_division_guard(st: EmitState) -> EmitState:
+    let zero: String = "MN-R0003: integer division by zero"
+    let overflow: String = "integer division overflow"
+    let nzero: String = toString(len(zero))
+    let nover: String = toString(len(overflow))
+    let mut s: EmitState = st
+    s = emit_line(s, "@.mn.div.zero = private constant [" + nzero + " x i8] c\"" + zero + "\"")
+    s = emit_line(s, "@.mn.div.overflow = private constant [" + nover + " x i8] c\"" + overflow + "\"")
+    s = emit_line(s, "define private void @.mn.check.div(i64 %x, i64 %y) nounwind {")
+    s = emit_line(s, "  %zero = icmp eq i64 %y, 0")
+    s = emit_line(s, "  %min = icmp eq i64 %x, -9223372036854775808")
+    s = emit_line(s, "  %neg = icmp eq i64 %y, -1")
+    s = emit_line(s, "  %overflow = and i1 %min, %neg")
+    s = emit_line(s, "  %bad = or i1 %zero, %overflow")
+    s = emit_line(s, "  br i1 %bad, label %panic, label %ok")
+    s = emit_line(s, "panic:")
+    s = emit_line(s, "  %text = select i1 %zero, ptr @.mn.div.zero, ptr @.mn.div.overflow")
+    s = emit_line(s, "  %size = select i1 %zero, i64 " + nzero + ", i64 " + nover)
+    s = emit_line(s, "  %msg0 = insertvalue {ptr, i64} undef, ptr %text, 0")
+    s = emit_line(s, "  %msg = insertvalue {ptr, i64} %msg0, i64 %size, 1")
+    s = emit_rt_call_void(s, "__mn_panic", llvm_string() + " %msg")
+    s = emit_line(s, "  unreachable")
+    s = emit_line(s, "ok:")
+    s = emit_line(s, "  ret void")
+    s = emit_line(s, "}")
+    return emit_blank(s)
+
 pub fn emit_mir_module(module: MIRModule, module_name: String) -> String:
     let mut st: EmitState = new_emit_state(module_name)
     // v5.8.4 Wb.2 + v5.8.6 We.1: detect host before any IR is
@@ -5839,6 +7311,7 @@ pub fn emit_mir_module(module: MIRModule, module_name: String) -> String:
 
     // Runtime declarations
     st = declare_all_runtime(st)
+    st = emit_division_guard(st)
 
     // Register struct types
     let mut si_idx: Int = 0
@@ -5896,25 +7369,14 @@ pub fn emit_mir_module(module: MIRModule, module_name: String) -> String:
             let mut ret_ty: String = resolve_mir_type(f_decl.return_type)
             if fn_is_async(f_decl):
                 ret_ty = "ptr"
-            let mut fparams: String = ""
-            let mut fpi: Int = 0
             let nfwdparams: Int = len(f_decl.params)
-            for _ in 0..500:
-                if fpi < nfwdparams:
-                    let fp: MIRParam = f_decl.params[fpi]
-                    let fpty: String = resolve_mir_type(fp.ty)
-                    if fpi > 0:
-                        fparams = fparams + ", " + fpty
-                    else:
-                        fparams = fpty
-                    fpi = fpi + 1
             let mut fn_types: List<String> = []
             let mut fti: Int = 0
             for _ in 0..500:
                 if fti < nfwdparams:
                     fn_types.push(resolve_mir_type(f_decl.params[fti].ty))
                     fti = fti + 1
-            let fe: FnEntry = new_fn_entry(f_decl.name, ret_ty, fn_types)
+            let fe: FnEntry = new_fn_entry(f_decl.name, ret_ty, fn_types, function_borrows_strings(f_decl))
             st.functions.push(fe)
             dix = dix + 1
 

@@ -975,6 +975,23 @@ class CEmitter:
         self._cur_fn = fn
         self._local_types = {}
         self._declared_locals = set()
+        self._signal_locals: list[str] = []
+        self._signal_adapters: dict[str, str] = {}
+        for block in fn.blocks:
+            for inst in block.instructions:
+                if not isinstance(inst, SignalComputed):
+                    continue
+                helper = self._fn_map.get(inst.compute_fn)
+                if helper is None or helper.return_type.kind == TypeKind.VOID:
+                    continue  # Already a raw runtime callback.
+                dest = self._val(inst.dest)
+                adapter = f"__mn_apply_{self._fn_c_name(fn.name)}_{dest}"
+                self._signal_adapters[dest] = adapter
+                ct = self._c_type(helper.return_type)
+                args = ", ".join(f"((MnSignal **)ctx)[{j}]" for j in range(len(inst.deps)))
+                self._w(f"static void {adapter}(void *out, void *ctx) {{")
+                self._w(f"    *({ct} *)out = {self._fn_c_name(helper.name)}({args});")
+                self._w("}")
 
         # Pre-propagate types
         self._propagated_types = self._propagate_types(fn)
@@ -1024,6 +1041,11 @@ class CEmitter:
                 dest = getattr(inst, "dest", None)
                 if dest is not None and isinstance(dest, Value):
                     vname = self._val(dest)
+                    if isinstance(inst, (SignalInit, SignalComputed)):
+                        self._signal_locals.append(vname)
+                    if isinstance(inst, SignalComputed) and inst.deps:
+                        # The runtime retains user_data through every recomputation.
+                        self._w(f"MnSignal *__deps_{vname}[{len(inst.deps)}];")
                     if vname not in self._declared_locals:
                         ctype = self._infer_decl_type(inst, dest)
                         if ctype == "void":
@@ -1427,6 +1449,20 @@ class CEmitter:
                 l_expr = f"*(int64_t*)&{lhs}"
             if rhs_ct not in ("int64_t", "double", "MnString") and rhs_ct in self._structs:
                 r_expr = f"*(int64_t*)&{rhs}"
+            if (
+                inst.op in (BinOpKind.DIV, BinOpKind.MOD)
+                and lhs_kind == TypeKind.INT
+                and rhs_kind == TypeKind.INT
+            ):
+                self._w(
+                    f"if ({r_expr} == 0) {{ "
+                    'fputs("mapanare panic: MN-R0003: integer division by zero\\n", stderr); '
+                    "exit(1); }"
+                )
+                self._w(
+                    f"if ({l_expr} == INT64_MIN && {r_expr} == -1) "
+                    '{ fputs("mapanare panic: integer division overflow\\n", stderr); exit(1); }'
+                )
             self._w(f"{dest} = {l_expr} {op} {r_expr};")
         else:
             self._w(f"/* unknown binop {inst.op} */")
@@ -1884,6 +1920,12 @@ class CEmitter:
             self._w(f"{dest} = {fn_name}({args_str});")
             return
 
+        # MIR uses an ignored Bool sentinel for range cleanup. The runtime
+        # function returns void, so emit the release as a statement.
+        if fn_name == "__mn_range_free":
+            self._w(f"__mn_range_free({args[0]});")
+            return
+
         # Some/Ok/Err constructors
         if fn_name == "Some" and inst.args:
             ct = self._c_type(inst.dest.ty)
@@ -2031,6 +2073,15 @@ class CEmitter:
 
     def _emit_return(self, inst: Return, block_label: str) -> None:
         self._emit_phi_stores(block_label)
+        if self._cur_fn and self._cur_fn.return_type.kind in (
+            TypeKind.VOID,
+            TypeKind.INT,
+            TypeKind.FLOAT,
+            TypeKind.BOOL,
+        ):
+            # Free subscribers while their dependencies are still live.
+            for signal in reversed(self._signal_locals):
+                self._w(f"__mn_signal_free({signal});")
         if inst.val is not None:
             val_name = self._val(inst.val)
             if self._cur_fn:
@@ -2258,11 +2309,18 @@ class CEmitter:
         dest = self._val(inst.dest)
         fn_name = self._fn_c_name(inst.compute_fn)
         n_deps = len(inst.deps)
-        deps_arr = ", ".join(self._val(d) for d in inst.deps)
-        self._w(f"{{ MnSignal *__deps[] = {{{deps_arr}}};")
-        compute = f"(MnSignalComputeFn){fn_name}"
-        self._w(f"  {dest} = __mn_signal_computed({compute}, NULL,")
-        self._w(f"    __deps, {n_deps}, {inst.val_size}); }}")
+        deps = f"__deps_{dest}" if n_deps else "NULL"
+        for j, dep in enumerate(inst.deps):
+            self._w(f"{deps}[{j}] = {self._val(dep)};")
+        adapter = self._signal_adapters.get(dest)
+        compute = adapter or f"(MnSignalComputeFn){fn_name}"
+        context = deps if adapter else "NULL"
+        # A C Bool is int64_t, while LLVM stores i1 in one byte. Size the
+        # runtime slot for the exact representation written by this adapter.
+        size = str(inst.val_size)
+        if adapter:
+            size = f"sizeof({self._c_type(self._fn_map[inst.compute_fn].return_type)})"
+        self._w(f"{dest} = __mn_signal_computed({compute}, {context}, {deps}, {n_deps}, {size});")
 
     def _emit_signal_subscribe(self, inst: SignalSubscribe) -> None:
         signal = self._val(inst.signal)

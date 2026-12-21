@@ -1,0 +1,21 @@
+{
+	servers {
+		timeouts {
+			read_header 10s
+			read_body 90s
+			write 120s
+			idle 60s
+		}
+	}
+}
+
+{$FARO_HOST} {
+	request_body {
+		max_size 16MiB
+	}
+	reverse_proxy gateway:8080 {
+		header_up X-Faro-Client-IP {remote_host}
+		header_up -X-Forwarded-Ssl
+		header_up -X-Forwarded-Protocol
+	}
+}

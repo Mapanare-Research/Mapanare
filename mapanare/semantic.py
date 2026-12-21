@@ -563,6 +563,8 @@ class SemanticChecker:
             obj_type = self._infer_expr(expr.object)
             for a in expr.args:
                 self._infer_expr(a)
+            if obj_type.kind == TypeKind.SIGNAL and expr.method == "value" and not expr.args:
+                return obj_type.args[0] if obj_type.args else UNKNOWN_TYPE
             # Return known types for string methods
             if obj_type.kind == TypeKind.STRING:
                 _str_method_types: dict[str, TypeInfo] = {
@@ -596,6 +598,8 @@ class SemanticChecker:
             return UNKNOWN_TYPE
         if isinstance(expr, FieldAccessExpr):
             obj_type = self._infer_expr(expr.object)
+            if obj_type.kind == TypeKind.SIGNAL and expr.field_name == "value":
+                return obj_type.args[0] if obj_type.args else UNKNOWN_TYPE
             # Check agent inputs/outputs
             sym = None
             if isinstance(expr.object, Identifier):
@@ -775,7 +779,14 @@ class SemanticChecker:
             inner = self._infer_expr(expr.value)
             return TypeInfo(kind=TypeKind.RESULT, args=[UNKNOWN_TYPE, inner])
         if isinstance(expr, SignalExpr):
-            inner = self._infer_expr(expr.value)
+            if expr.is_computed and isinstance(expr.value, Block):
+                stmts = expr.value.stmts
+                if len(stmts) != 1 or not isinstance(stmts[0], ExprStmt):
+                    self._error("computed signals require one scalar expression", expr)
+                    return UNKNOWN_TYPE
+                inner = self._infer_expr(stmts[0].expr)
+            else:
+                inner = self._infer_expr(expr.value)
             return TypeInfo(kind=TypeKind.SIGNAL, args=[inner])
         if isinstance(expr, AssignExpr):
             return self._check_assign(expr)
@@ -1166,7 +1177,21 @@ class SemanticChecker:
                     expr,
                 )
             return VOID_TYPE
-        # For field/index targets, just infer both sides
+        if isinstance(expr.target, FieldAccessExpr) and expr.target.field_name == "value":
+            obj_type = self._infer_expr(expr.target.object)
+            if obj_type.kind == TypeKind.SIGNAL and obj_type.args:
+                payload = obj_type.args[0]
+                if (
+                    TypeKind.UNKNOWN not in (payload.kind, value_type.kind)
+                    and payload.kind != value_type.kind
+                ):
+                    self._error(
+                        f"Cannot assign {_type_display(value_type)} to signal "
+                        f"of type {_type_display(payload)}",
+                        expr,
+                    )
+            return VOID_TYPE
+        # For other field/index targets, just infer both sides
         self._infer_expr(expr.target)
         return VOID_TYPE
 

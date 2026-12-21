@@ -60,12 +60,20 @@ typedef struct {
     uint64_t    is_heap : 1;   /* 1 = heap-owned (freeable), 0 = constant */
 } MnString;
 
+/* Exact-key, best-effort native compiler object cache (1 = hit/stored). */
+MN_EXPORT int64_t __mn_build_cache_lookup(MnString key, MnString output);
+MN_EXPORT int64_t __mn_build_cache_store(MnString key, MnString object_path);
+MN_EXPORT MnString __mn_temp_path(MnString name);
+
 /* Raw-layout constants for LLVM-IR emitters that read the second
  * eightbyte directly and need to recover just the length. Kept here so
  * the C side and the IR emitters stay in sync if the bitfield layout
  * ever moves. */
 #define MN_STR_LEN_MASK   0x7FFFFFFFFFFFFFFFLL
 #define MN_STR_HEAP_BIT   ((int64_t)0x8000000000000000LL)
+
+/* Transfer a String out of local owner slots. The table ends with NULL. */
+MN_EXPORT void __mn_str_clear_matching_owners(const char *data, MnString **slots);
 
 /** Create a string from a C string (copies the data). */
 MN_EXPORT MnString __mn_str_from_cstr(const char *cstr);
@@ -230,6 +238,52 @@ MN_EXPORT MnString __mn_str_join(MnString sep, MnList *parts);
 /** Create an empty list for elements of `elem_size` bytes. */
 MN_EXPORT MnList __mn_list_new(int64_t elem_size);
 
+/** Opt-in element ownership. copy constructs an independently owned value in
+ *  uninitialized dst from borrowed src; drop destroys one owned value. Both
+ *  callbacks are required, must not fail/re-enter this container, and their code
+ *  must outlive it. The descriptor itself is copied into the backing buffer.
+ *  Callbacks/element storage must not require alignment beyond max_align_t.
+ *  Cyclic owning values are unsupported. */
+typedef struct MnOwnedField {
+    int64_t offset;
+    int64_t kind;  /* 1: String, 2: List, 3: Map */
+} MnOwnedField;
+
+typedef struct MnElementOps {
+    void (*copy)(void *dst, const void *src);
+    void (*drop)(void *value);
+    const MnOwnedField *fields;
+    int64_t field_count;
+} MnElementOps;
+
+/** Create an owned list (including an empty backing buffer to retain its policy).
+ *  The ordinary list API dispatches by the list's internal management tag:
+ *  push/set copy borrowed input; get borrows read-only storage, including nested
+ *  fields; clone shares a COW buffer; mutation
+ *  detaches with element copies; clear/free drop elements; pop transfers one
+ *  owned value into non-aliasing caller storage. Do not byte-copy owning handles:
+ *  use clone. concat requires identical element sizes and callback pairs on both
+ *  lists; mixing owned/raw lists aborts. Existing raw-byte lists are unchanged.
+ *  Treat managed and backing headers as opaque; MnList's public layout is stable. */
+MN_EXPORT MnList __mn_list_new_owned(int64_t elem_size, const MnElementOps *ops);
+/** Create a list whose struct elements own the specified resource fields.
+ *  The descriptor is copied, including across COW detach, so stack-based
+ *  descriptors are valid. Offsets are byte offsets into one element. */
+MN_EXPORT MnList __mn_list_struct_new_owned(int64_t elem_size,
+                                           const MnOwnedField *fields,
+                                           int64_t field_count);
+
+/** An owned String list. Insertion copies the String; callers keep their input.
+ *  Returned/popped owned Strings must be freed by the caller. Getter results
+ *  remain borrowed until mutation/free of the owning buffer. */
+MN_EXPORT MnList __mn_list_str_new_owned(void);
+/** Owned nested list: copy retains the inner COW buffer, drop releases it.
+ *  The inner buffer keeps its own element policy, so List<List<String>>
+ *  destruction cascades. */
+MN_EXPORT MnList __mn_list_list_new_owned(void);
+/** Retain one share of a list buffer (NULL/unmanaged-safe). */
+MN_EXPORT void __mn_list_retain(MnList *list);
+
 /** Push an element (copied from `elem_ptr`) onto the end of the list. */
 MN_EXPORT void __mn_list_push(MnList *list, const void *elem_ptr);
 
@@ -246,7 +300,7 @@ MN_EXPORT int64_t __mn_list_len(MnList *list);
  *  Returns 0 on success, -1 if empty. */
 MN_EXPORT int64_t __mn_list_pop(MnList *list, void *out_ptr);
 
-/** Deep-clone a list: allocates a new data buffer and copies elements. */
+/** Clone a list handle, sharing managed buffers through copy-on-write. */
 MN_EXPORT MnList __mn_list_clone(MnList *src);
 
 /** Deep-clone a list, also cloning nested MnList fields within each element.
@@ -257,13 +311,16 @@ MN_EXPORT MnList __mn_list_deep_clone(MnList *src, const int64_t *list_offsets, 
 /** Clear the list (set len to 0, keep capacity). */
 MN_EXPORT void __mn_list_clear(MnList *list);
 
-/** Free the list's data buffer (does NOT free contained elements). */
+/** Release a list handle. Raw lists free only the buffer; the last owner of an
+ *  owned list also drops its elements. */
 MN_EXPORT void __mn_list_free(MnList *list);
 
 /** Concatenate two lists into a new list. Both must have the same elem_size. */
 MN_EXPORT MnList __mn_list_concat(MnList *a, MnList *b);
 
-/** Free a list of strings: frees each contained string, then the buffer. */
+/** Destroy a raw String list with exclusive ownership of its elements, or
+ *  release an owned String list's COW handle. Raw clones/detaches do not establish
+ *  independent String ownership; use __mn_list_str_new_owned for that contract. */
 MN_EXPORT void __mn_list_free_strings(MnList *list);
 
 /* -----------------------------------------------------------------------
@@ -472,6 +529,38 @@ typedef struct MnMapIter MnMapIter;
 /** Create a new empty map. key_type: MN_MAP_KEY_INT/STR/FLOAT. */
 MN_EXPORT MnMap *__mn_map_new(int64_t key_size, int64_t val_size, int64_t key_type, int64_t val_type);
 
+/** Create an owned map. Policies are copied; a NULL policy means plain byte
+ *  values with no owned resources. Non-NULL policies require both copy/drop.
+ *  String keys require an explicit policy; key_size must match key_type.
+ *  String values and other owning values require an appropriate value policy.
+ *  Callbacks obey the MnElementOps contract, preserve key hash/equality, and
+ *  must not re-enter this map. Stored objects support max_align_t alignment.
+ *  Set copies borrowed inputs before mutation; replacement drops the old value,
+ *  deletion/free drops both fields, and growth transfers existing ownership.
+ *  Get/iteration borrow read-only values (including nested fields), valid only
+ *  until mutation/free. Keys returns independent copies, sized to key_size.
+ *  Retain explicitly to share the same mutable map; no independent clone or
+ *  concurrent access support. Retaining does not preserve views across mutation.
+ *  Free and free_deep are equivalent for owned maps. */
+MN_EXPORT MnMap *__mn_map_new_owned(int64_t key_size, int64_t val_size,
+                                    int64_t key_type, const MnElementOps *key_ops,
+                                    const MnElementOps *val_ops);
+
+/** Owned Map<String, String> with independent String copies on insertion. */
+MN_EXPORT MnMap *__mn_map_str_str_new_owned(void);
+
+/** Compiler copy-in maps: value_type is 1 for String, 0 for plain values.
+ *  Resource-bearing aggregates must use explicit element policies instead. */
+MN_EXPORT MnMap *__mn_map_new_copying(int64_t key_size, int64_t val_size,
+                                     int64_t key_type, int64_t value_type);
+/** Independent owned copy of a borrowed String descriptor. */
+MN_EXPORT MnString __mn_str_copy(MnString value);
+
+/** Acquire another owner of the same map, returning the same handle (NULL-safe).
+ *  Balance each successful retain and initial allocation with one free/free_deep.
+ *  A plain pointer copy does not acquire ownership. Not atomic/thread-safe. */
+MN_EXPORT MnMap *__mn_map_retain(MnMap *map);
+
 /** Insert or update a key-value pair. */
 MN_EXPORT void __mn_map_set(MnMap *map, const void *key, const void *val);
 
@@ -487,22 +576,26 @@ MN_EXPORT int64_t __mn_map_len(MnMap *map);
 /** Check if key exists. Returns 1 if present, 0 otherwise. */
 MN_EXPORT int64_t __mn_map_contains(MnMap *map, const void *key);
 
-/** Create an iterator over map entries. */
+/** Create an iterator over map entries, retaining its parent until iterator free.
+ *  Mutation still invalidates active iterators and borrowed element pointers. */
 MN_EXPORT MnMapIter *__mn_map_iter_new(MnMap *map);
 
 /** Advance iterator. Returns 1 and sets key_out/val_out, or 0 when done. */
 MN_EXPORT int64_t __mn_map_iter_next(MnMapIter *iter, void **key_out, void **val_out);
 
-/** Free the iterator (does NOT free the map). */
+/** Free the iterator and release its retained parent reference (NULL-safe). */
 MN_EXPORT void __mn_map_iter_free(MnMapIter *iter);
 
-/** Return a list of all keys (as MnString). Caller owns the list. */
+/** Return all keys. Owned maps return independent elements of key_size;
+ *  legacy maps return borrowed MnString elements. Caller owns the list. */
 MN_EXPORT MnList __mn_map_keys(MnMap *map);
 
-/** Free the map and its storage. Does NOT free contained strings. */
+/** Release one owner; the last release frees storage and drops owned-map entries.
+ *  Legacy entries remain borrowed unless any owner requested free_deep. */
 MN_EXPORT void __mn_map_free(MnMap *map);
 
-/** Free the map, its storage, AND free string keys/values. */
+/** Release one owner. Owned maps: same as free. Legacy maps: request destruction
+ *  of tagged String keys/values on the last release, even if it uses free. */
 MN_EXPORT void __mn_map_free_deep(MnMap *map);
 
 /* -----------------------------------------------------------------------
@@ -750,11 +843,17 @@ MN_EXPORT int64_t __mn_host_arch_bits(void);
 /** Create a range iterator from start (inclusive) to end (exclusive). */
 MN_EXPORT void *__mn_range(int64_t start, int64_t end);
 
+/** Create an inclusive range, including end even when it is INT64_MAX. */
+MN_EXPORT void *__mn_range_inclusive(int64_t start, int64_t end);
+
 /** Check if the iterator has more elements. Returns 1 or 0. */
 MN_EXPORT int8_t __iter_has_next(void *iter);
 
 /** Get the next element and advance. Returns value as i8* (inttoptr). */
 MN_EXPORT void *__iter_next(void *iter);
+
+/** Release a range iterator. Accepts NULL. */
+MN_EXPORT void __mn_range_free(void *iter);
 
 /* -----------------------------------------------------------------------
  * Function Type Registry — global, lives outside LowerState
