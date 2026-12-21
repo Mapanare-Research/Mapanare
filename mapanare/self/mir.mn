@@ -683,7 +683,14 @@ pub fn instr_call_args(i: Instruction) -> List<Value>:
 
 // Return
 pub fn instr_return_val(i: Instruction) -> Option<Value>:
-    match i { Return(v) => return v, _ => return none }
+    // Passes own the returned box. Keep the instruction's box alive for the
+    // next pass, including when the inliner decides to leave the call intact.
+    match i:
+        Return(v) =>:
+            match v:
+                Some(value) => return Some(value)
+                _ => return none
+        _ => return none
 
 // Jump
 pub fn instr_jump_target(i: Instruction) -> String:

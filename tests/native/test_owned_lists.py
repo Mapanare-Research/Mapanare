@@ -49,7 +49,7 @@ def owned_list_probe(tmp_path_factory: pytest.TempPathFactory) -> Path:
 
 @pytest.mark.parametrize(
     "mode",
-    range(11),
+    [*range(11), 12],
     ids=[
         "share",
         "detach",
@@ -62,6 +62,7 @@ def owned_list_probe(tmp_path_factory: pytest.TempPathFactory) -> Path:
         "deep-clone",
         "large-callbacks",
         "nested-fields",
+        "shared-prefix",
     ],
 )
 @pytest.mark.parametrize("reverse", [0, 1], ids=["source-first", "copy-first"])

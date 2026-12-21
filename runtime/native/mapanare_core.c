@@ -1099,6 +1099,9 @@ MN_EXPORT MnString __mn_str_join(MnString sep, MnList *parts) {
  * clear/pop never lose the element policy. */
 #define MN_LIST_OWNED 2
 typedef struct MnOwnedListHeader {
+    /* A string buffer may have several live, immutable prefix views.
+     * Keep magic/refs immediately before the aligned element storage. */
+    int64_t initialized;
     _Alignas(max_align_t) MnElementOps ops;
     int64_t magic;
     int64_t refs;
@@ -1163,6 +1166,7 @@ static void mn_owned_element_drop(const MnElementOps *ops, void *value) {
 static char *mn_owned_alloc(int64_t cap, int64_t elem_size, MnElementOps ops) {
     int64_t bytes = mn_checked_add(sizeof(MnOwnedListHeader), mn_checked_mul(cap, elem_size));
     MnOwnedListHeader *header = __mn_alloc(bytes);
+    header->initialized = 0;
     header->ops = ops;
     if (ops.fields) {
         int64_t field_bytes = mn_checked_mul(ops.field_count, (int64_t)sizeof(MnOwnedField));
@@ -1182,7 +1186,8 @@ static char *mn_owned_alloc(int64_t cap, int64_t elem_size, MnElementOps ops) {
 static void mn_owned_release(MnList *list) {
     MnOwnedListHeader *header = mn_owned_header(list);
     if (__atomic_fetch_sub(&header->refs, 1, __ATOMIC_ACQ_REL) == 1) {
-        for (int64_t i = 0; i < list->len; ++i)
+        /* The last handle need not be the longest view. */
+        for (int64_t i = 0; i < header->initialized; ++i)
             mn_owned_element_drop(&header->ops, list->data + i * list->elem_size);
         if (header->ops.fields) __mn_free((void *)header->ops.fields);
         __mn_free(header);
@@ -1191,16 +1196,25 @@ static void mn_owned_release(MnList *list) {
 
 static void mn_owned_detach(MnList *list) {
     MnOwnedListHeader *header = mn_owned_header(list);
-    if (__atomic_load_n(&header->refs, __ATOMIC_ACQUIRE) == 1) return;
+    if (__atomic_load_n(&header->refs, __ATOMIC_ACQUIRE) == 1) {
+        /* A longer view may already have been released. */
+        for (int64_t i = list->len; i < header->initialized; ++i)
+            mn_owned_element_drop(&header->ops, list->data + i * list->elem_size);
+        header->initialized = list->len;
+        return;
+    }
     MnList copy = *list;
     copy.data = mn_owned_alloc(list->cap, list->elem_size, header->ops);
     for (int64_t i = 0; i < list->len; ++i)
         mn_owned_element_copy(&header->ops, copy.data + i * list->elem_size,
                               list->data + i * list->elem_size, list->elem_size);
+    mn_owned_header(&copy)->initialized = copy.len;
     /* Keep the original reference alive until every source element is copied. */
     mn_owned_release(list);
     *list = copy;
 }
+
+static void mn_owned_string_copy(void *dest, const void *source);
 
 static void mn_owned_write(MnList *list, int64_t index, const void *value, int append) {
     MnElementOps ops = mn_owned_header(list)->ops;
@@ -1208,6 +1222,22 @@ static void mn_owned_write(MnList *list, int64_t index, const void *value, int a
     _Alignas(max_align_t) char local[256];
     void *copy = list->elem_size <= (int64_t)sizeof(local) ? local : __mn_alloc(list->elem_size);
     mn_owned_element_copy(&ops, copy, value, list->elem_size);
+    /* Returning a growing List<String> by value (e.g. the compiler's
+     * output lines) must not copy the entire prefix on every append.
+     * Reserve only the first unused slot. Published prefixes never change.
+     * A competing append to the same prefix detaches, as do replacements,
+     * growth, and operations on the initial small buffer. No user-defined
+     * copy/drop policy is allowed to defer drops this way. */
+    int64_t expected = list->len;
+    if (append && ops.copy == mn_owned_string_copy &&
+        list->len >= MN_LIST_INITIAL_CAP && list->len < list->cap &&
+        __atomic_compare_exchange_n(&mn_owned_header(list)->initialized, &expected,
+                                    list->len + 1, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        memcpy(list->data + index * list->elem_size, copy, (size_t)list->elem_size);
+        ++list->len;
+        if (copy != local) __mn_free(copy);
+        return;
+    }
     mn_owned_detach(list);
     ops = mn_owned_header(list)->ops;
     if (append && list->len == list->cap) {
@@ -1221,7 +1251,7 @@ static void mn_owned_write(MnList *list, int64_t index, const void *value, int a
     if (!append) mn_owned_element_drop(&ops, dest);
     memcpy(dest, copy, (size_t)list->elem_size); /* transfer the temporary */
     if (copy != local) __mn_free(copy);
-    if (append) ++list->len;
+    if (append) mn_owned_header(list)->initialized = ++list->len;
 }
 
 MN_EXPORT MnList __mn_list_new_owned(int64_t elem_size, const MnElementOps *ops) {
@@ -1554,7 +1584,7 @@ MN_EXPORT int64_t __mn_list_pop(MnList *list, void *out_ptr) {
     if (list->len <= 0) return -1;
     if (list->managed == MN_LIST_OWNED) {
         mn_owned_detach(list);
-        --list->len;
+        mn_owned_header(list)->initialized = --list->len;
         char *last = list->data + list->len * list->elem_size;
         memcpy(out_ptr, last, (size_t)list->elem_size);
         memset(last, 0, (size_t)list->elem_size);
@@ -1573,6 +1603,7 @@ MN_EXPORT void __mn_list_clear(MnList *list) {
         MnElementOps ops = mn_owned_header(list)->ops;
         for (int64_t i = 0; i < list->len; ++i)
             mn_owned_element_drop(&ops, list->data + i * list->elem_size);
+        mn_owned_header(list)->initialized = 0;
         list->len = 0;
         return;
     }

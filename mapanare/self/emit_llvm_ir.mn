@@ -98,9 +98,15 @@ fn emit_sub(name: String, ty: String, left: String, right: String) -> String = "
 
 fn emit_mul(name: String, ty: String, left: String, right: String) -> String = "  " + name + " = mul nsw " + ty + " " + left + ", " + right
 
-fn emit_sdiv(name: String, ty: String, left: String, right: String) -> String = "  " + name + " = sdiv " + ty + " " + left + ", " + right
+// Guard both the normal BinOp and the __op_ fallback at their common
+// instruction builder. The check lives in a function to preserve phi edges.
+fn emit_sdiv(name: String, ty: String, left: String, right: String) -> String:
+    let args: String = ty + " " + left + ", " + ty + " " + right
+    return "  call void @.mn.check.div(" + args + ")\n  " + name + " = sdiv " + ty + " " + left + ", " + right
 
-fn emit_srem(name: String, ty: String, left: String, right: String) -> String = "  " + name + " = srem " + ty + " " + left + ", " + right
+fn emit_srem(name: String, ty: String, left: String, right: String) -> String:
+    let args: String = ty + " " + left + ", " + ty + " " + right
+    return "  call void @.mn.check.div(" + args + ")\n  " + name + " = srem " + ty + " " + left + ", " + right
 
 fn emit_fadd(name: String, left: String, right: String) -> String = "  " + name + " = fadd double " + left + ", " + right
 

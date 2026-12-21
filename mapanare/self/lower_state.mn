@@ -243,15 +243,6 @@ fn get_struct_field_names(st: LowerState, name: String) -> List<String>:
     let empty: List<String> = []
     return empty
 
-fn find_enum_variants(st: LowerState, name: String) -> Option<List<String>>:
-    let mut i: Int = 0
-    for _ in 0..2000:
-        if i >= len(st.enum_variants): return none
-        let ev: EnumVariantNames = st.enum_variants[i]
-        if ev.enum_name == name: return Some(ev.variant_names)
-        i = i + 1
-    return none
-
 fn is_variant_of_enum(st: LowerState, enum_name: String, variant: String) -> Bool:
     let mut i: Int = 0
     let nev0: Int = len(st.enum_variants)

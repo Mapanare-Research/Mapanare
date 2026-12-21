@@ -783,7 +783,10 @@ fn lower_let(st_in: LowerState, name: String, mutable: Bool, type_ann: Option<Ty
         let last_e: LambdaEntry = s.lambda_vars[num_lv - 1]
         if last_e.var_name == "":
             let updated: LambdaEntry = new_lambda_entry(name, last_e.fn_name)
-            s.lambda_vars[num_lv - 1] = updated
+            // Indexed assignment can detach the list from its shared buffer.
+            let mut bindings: List<LambdaEntry> = s.lambda_vars
+            bindings[num_lv - 1] = updated
+            s.lambda_vars = bindings
 
     // Prefer the declared type annotation over the expression's inferred type.
     // This is critical: function calls return mir_unknown(), but the declared
@@ -2514,6 +2517,10 @@ fn lower_call_by_name(st: LowerState, fn_name: String, args: List<Value>) -> Low
         // released by drop glue, so do not clear them here.
         return new_lower_result(dr_ctor.value, s_ctor)
 
+    // A captured lambda has extra parameters after its explicit arguments.
+    // Resolve that binding before the generic function-pointer call, which
+    // only passes the explicit arguments. Function parameters remain indirect.
+    let resolved: String = unwrap_or_default(find_lambda(st, fn_name), fn_name)
     // v5.7.0 Sh.7: indirect call through a fn-typed local variable.
     // Mirrors mapanare/lower.py::_lower_call (v4.103.0 docket #5). When
     // an identifier resolves to a parameter/binding annotated
@@ -2524,16 +2531,13 @@ fn lower_call_by_name(st: LowerState, fn_name: String, args: List<Value>) -> Low
     let var_lookup: Option<Value> = lookup_var(st, fn_name)
     match var_lookup:
         Some(addr_v) =>:
-            if addr_v.ty.kind == TK_FN():
+            if addr_v.ty.kind == TK_FN() && (resolved.find(":") < 0 || addr_v.name == "%" + fn_name + ".addr"):
                 let load_r: LowerResult = make_value(st, addr_v.ty, fn_name + "_val")
                 let load_s: LowerState = emit_instr(load_r.state, Instruction::Load(load_r.value, addr_v))
                 let dr_ind: LowerResult = make_value(load_s, mir_unknown(), "t")
                 let s_ind: LowerState = emit_instr(dr_ind.state, Instruction::Call(dr_ind.value, load_r.value.name, args))
                 return new_lower_result(dr_ind.value, s_ind)
         _ => {}
-
-    // Resolve lambda variable names to actual function names
-    let resolved: String = unwrap_or_default(find_lambda(st, fn_name), fn_name)
 
     // For non-lambda calls, emit directly (no state copy needed).
     // Look up function return type from lambda_vars registry (__ret__fn_name).
@@ -2796,7 +2800,12 @@ fn emit_move_vals(st: LowerState, vals: List<Value>) -> LowerState:
     let mut i: Int = 0
     for _ in 0..500:
         if i >= n: return s
-        s = emit_instr(s, Instruction::Move(vals[i]))
+        // EnumInit copies strings and retains list and map handles. A Move
+        // would clear the source slot even though it remains usable, e.g.
+        // the argument list read again immediately after lowering EnumInit.
+        let kind: Int = vals[i].ty.kind
+        if kind != TK_STRING() && kind != TK_LIST() && kind != TK_MAP():
+            s = emit_instr(s, Instruction::Move(vals[i]))
         i = i + 1
     return s
 
@@ -4305,7 +4314,12 @@ fn lower_assign(st: LowerState, target: Expr, op: String, value: Expr) -> LowerR
             s = emit_instr(void_dest_t.state, Instruction::Call(void_dest_t.value, fn_name_t, all_args_t))
             return new_lower_result(val_r.value, s)
         let idx_r: LowerResult = lower_expr(obj_r_idx.state, expr_index_idx(target))
-        s = emit_instr(idx_r.state, Instruction::IndexSet(obj_r_idx.value, idx_r.value, val_r.value))
+        // A list mutation can detach shared storage. Pass the binding's
+        // address so the emitter writes the new handle back to the caller.
+        let mut set_target: Value = obj_r_idx.value
+        if set_target.ty.kind == TK_LIST():
+            set_target = find_expr_alloca(idx_r.state, expr_index_obj(target), obj_r_idx)
+        s = emit_instr(idx_r.state, Instruction::IndexSet(set_target, idx_r.value, val_r.value))
         // Copy-in maps and owned lists keep caller ownership of inputs;
         // raw containers retain the v5.4.4 transfer markers.
         let mut copying_idx: Bool = false
@@ -4692,16 +4706,14 @@ fn resolve_case_tag_value(st: LowerState, enum_name: String, tag: String) -> Str
         let first: Int = tag.byte_at(0)
         if first >= 48 && first <= 57: return tag
         if first == 45 && len(tag) > 1: return tag
-    // Custom enum variant index within the subject enum.
-    let vnames_opt = find_enum_variants(st, enum_name)
-    match vnames_opt:
-        Some(vnames) =>:
-            let mut vi: Int = 0
-            for _ in 0..500:
-                if vi >= len(vnames): return "0"
-                if vnames[vi] == tag: return toString(vi)
-                vi = vi + 1
-        _ => return "0"
+    // Inspect the subject's variants in place. Older bootstrap compilers
+    // lose the list payload type when unpacking Option<List<String>> here.
+    for i in 0..len(st.enum_variants):
+        let ev: EnumVariantNames = st.enum_variants[i]
+        if ev.enum_name == enum_name:
+            for vi in 0..len(ev.variant_names):
+                if ev.variant_names[vi] == tag: return toString(vi)
+            return "0"
     return "0"
 
 // Format a list of SwitchCase values as an LLVM switch body string.
@@ -5318,18 +5330,11 @@ fn verify_function(f: MIRFunction) -> List<VerifyError>:
         errors.push(e)
         return errors
 
-    let mut i: Int = 0
-    for _ in 0..2000:
-        if i >= len(f.blocks): return errors
+    for i in 0..len(f.blocks):
         let bb: BasicBlock = f.blocks[i]
         let bb_errors: List<VerifyError> = verify_block(f.name, bb, f)
-        let mut j: Int = 0
-        let nbe: Int = len(bb_errors)
-        for _ in 0..2000:
-            if j < nbe:
-                errors.push(bb_errors[j])
-                j = j + 1
-        i = i + 1
+        for j in 0..len(bb_errors):
+            errors.push(bb_errors[j])
     return errors
 
 fn verify_block(fn_name: String, bb: BasicBlock, f: MIRFunction) -> List<VerifyError>:
@@ -5346,31 +5351,20 @@ fn verify_block(fn_name: String, bb: BasicBlock, f: MIRFunction) -> List<VerifyE
         let e_noterm: VerifyError = new_verify_error(fn_name, bb.label, "block does not end with a terminator")
         errors.push(e_noterm)
 
-    // Check no terminators in the middle
-    let mut i: Int = 0
-    let nbi_m1: Int = len(bb.instructions) - 1
-    for _ in 0..2000:
-        if i < nbi_m1:
-            let inst_mid: Instruction = bb.instructions[i]
-            if is_terminator(inst_mid):
-                let e_midterm: VerifyError = new_verify_error(fn_name, bb.label, "terminator at position " + toString(i) + " (not last)")
-                errors.push(e_midterm)
-            i = i + 1
-
-    // Check phi nodes are at the start
+    // Check the complete block, including instructions beyond index 1999.
     let mut seen_non_phi: Bool = false
-    let mut phi_i: Int = 0
-    let nbi_phi: Int = len(bb.instructions)
-    for _ in 0..2000:
-        if phi_i < nbi_phi:
-            let inst_phi: Instruction = bb.instructions[phi_i]
-            if instr_kind(inst_phi) == "phi":
-                if seen_non_phi:
-                    let e_phi: VerifyError = new_verify_error(fn_name, bb.label, "phi node after non-phi instruction")
-                    errors.push(e_phi)
-            else:
-                seen_non_phi = true
-            phi_i = phi_i + 1
+    let last_index: Int = len(bb.instructions) - 1
+    for i in 0..len(bb.instructions):
+        let inst: Instruction = bb.instructions[i]
+        if i < last_index && is_terminator(inst):
+            let e_midterm: VerifyError = new_verify_error(fn_name, bb.label, "terminator at position " + toString(i) + " (not last)")
+            errors.push(e_midterm)
+        if instr_kind(inst) == "phi":
+            if seen_non_phi:
+                let e_phi: VerifyError = new_verify_error(fn_name, bb.label, "phi node after non-phi instruction")
+                errors.push(e_phi)
+        else:
+            seen_non_phi = true
 
     return errors
 

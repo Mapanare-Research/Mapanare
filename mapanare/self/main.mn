@@ -462,11 +462,12 @@ fn compile(source: String, filename: String) -> CompileResult:
     let verify_errs: List<VerifyError> = verify_module(opt_module)
     if len(verify_errs) > 0:
         __mn_str_eprint("error: MIR verifier detected malformed IR before emission:\n")
-        let mut vi: Int = 0
-        for _ in 0..1000:
-            if vi >= len(verify_errs):
-                let empty: List<SemanticError> = []
-                return new_compile_result(false, "", empty)
+        // Limit diagnostic volume only. Even when the cap is reached we
+        // must reject malformed MIR instead of proceeding to LLVM emission.
+        for vi in 0..len(verify_errs):
+            if vi >= 1000:
+                __mn_str_eprint("  additional verifier diagnostics omitted\n")
+                break
             let ve: VerifyError = verify_errs[vi]
             __mn_str_eprint("  ")
             __mn_str_eprint(ve.fn_name)
@@ -475,7 +476,8 @@ fn compile(source: String, filename: String) -> CompileResult:
             __mn_str_eprint(": ")
             __mn_str_eprint(ve.message)
             __mn_str_eprint("\n")
-            vi = vi + 1
+        let empty: List<SemanticError> = []
+        return new_compile_result(false, "", empty)
 
     // Stage 6: emit LLVM IR from MIR
     // v4.128.0: strip path + extension to match Python CLI's
@@ -764,6 +766,20 @@ fn run_test(filename: String):
 // build — compile, link, produce executable
 // ---------------------------------------------------------------------------
 
+// The seed runtime has no same-file primitive. A byte-identical copy is
+// also protected so that a hardlink cannot overwrite the source.
+fn guard_output_path(filename: String, source: String, output: String):
+    let mut conflict: Bool = filename == output
+    if !conflict:
+        if __mn_file_exists(output) != 0:
+            let existing: String = __mn_file_read_or_empty(output)
+            conflict = source == existing
+    if conflict:
+        __mn_str_eprint("error: refusing to overwrite input ")
+        __mn_str_eprint(filename)
+        __mn_str_eprint("\n")
+        __mn_exit(1)
+
 fn run_build(filename: String):
     // v5.9.0 DX.3: probe clang up front for the single-file path. The
     // directory path delegates to mnc-build.sh which has its own
@@ -825,6 +841,7 @@ fn run_build(filename: String):
         __mn_str_eprint(filename)
         __mn_str_eprint("'\n")
         __mn_exit(1)
+    guard_output_path(filename, source, out_name)
     let cr: CompileResult = compile(source, filename)
     if !cr.success:
         print_compile_errors(cr)
@@ -985,6 +1002,7 @@ fn run_emit_llvm(filename: String):
         if flag == "-o":
             out_path = __mn_argv(4)
     if len(out_path) > 0:
+        guard_output_path(filename, source, out_path)
         __mn_file_write(out_path, cr.ir_text)
     else:
         print(cr.ir_text)
@@ -1021,6 +1039,7 @@ fn run_compile(filename: String):
             let flag: String = __mn_argv(3)
             if flag == "-o" && __mn_argc() >= 5:
                 out_name = __mn_argv(4)
+        guard_output_path(filename, source, out_name)
         let compile_ll: String = __mn_temp_path("mnc_compile.ll")
         let compile_o: String = __mn_temp_path("mnc_compile.o")
         __mn_file_write(compile_ll, rename_main(cr.ir_text))
@@ -1076,6 +1095,7 @@ fn run_compile(filename: String):
         if flag2 == "-o" && __mn_argc() >= 5:
             out_name2 = __mn_argv(4)
 
+    guard_output_path(filename, source, out_name2)
     let compile_ll2: String = __mn_temp_path("mnc_compile.ll")
     let compile_o2: String = __mn_temp_path("mnc_compile.o")
     __mn_file_write(compile_ll2, rename_main(cr2.ir_text))
