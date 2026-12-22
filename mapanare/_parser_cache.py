@@ -17,6 +17,52 @@ from lark.grammar import Rule
 from lark.lexer import TerminalDef
 
 
+def _pack_rules(memo: dict[int, Any]) -> list[dict[str, Any]]:
+    """Intern repeated symbols and options across all productions."""
+    pool: list[dict[str, Any]] = []
+    indices: dict[str, int] = {}
+
+    def index(item: dict[str, Any]) -> int:
+        # Include *all* fields. Two occurrences of the same terminal can
+        # differ in filter_out even though Lark compares them by name.
+        key = json.dumps(item, separators=(",", ":"))
+        if key not in indices:
+            indices[key] = len(pool)
+            pool.append(item)
+        return indices[key]
+
+    for key, rule in memo.items():
+        if rule["__type__"] == "Rule":
+            if rule.keys() != {"__type__", "origin", "expansion", "order", "alias", "options"}:
+                raise ValueError("Unsupported Lark rule format")
+            memo[key] = [
+                index(rule["origin"]),
+                [index(symbol) for symbol in rule["expansion"]],
+                rule["order"],
+                rule["alias"],
+                index(rule["options"]),
+            ]
+    return pool
+
+
+def _unpack_rules(memo: dict[int, Any], pool: list[dict[str, Any]]) -> None:
+    """Rebuild only grammar data. Lark still binds each parser's callbacks."""
+    from lark.grammar import NonTerminal, RuleOptions, Terminal
+
+    types: dict[str, Any] = {
+        "Terminal": Terminal,
+        "NonTerminal": NonTerminal,
+        "RuleOptions": RuleOptions,
+    }
+    objects = [types[item["__type__"]].deserialize(item, {}) for item in pool]
+    for key, rule in memo.items():
+        if isinstance(rule, list):
+            origin, expansion, order, alias, options = rule
+            memo[key] = Rule(
+                objects[origin], [objects[i] for i in expansion], order, alias, objects[options]
+            )
+
+
 def _compact_states(table: dict[str, Any]) -> None:
     """Represent shifts by destination, reductions by complemented rule ID."""
     # Lark's integer parser numbers both states and symbols densely from zero.
@@ -93,9 +139,10 @@ def _read_table(path: Path, key: bytes, transformer: Transformer[Any, Any]) -> L
         checksum, _, payload = path.read_bytes().partition(b"\n")
         if checksum != hashlib.sha256(key + payload).hexdigest().encode("ascii"):
             return None
-        data, memo = json.loads(payload)
+        data, memo, pool = json.loads(payload)
         # JSON stringifies the integer keys in Lark's rule and terminal memo.
         memo = {int(k): v for k, v in memo.items()}
+        _unpack_rules(memo, pool)
         load = getattr(Lark, "_load_from_dict")
         return cast(
             Lark,
@@ -112,10 +159,11 @@ def _save_table(path: Path, key: bytes, parser: Lark) -> None:
         # Lark's native disk cache uses pickle. Use the JSON representation
         # from lark.tools.serialize and bind fresh compiler callbacks on load.
         data, memo = parser.memo_serialize([TerminalDef, Rule])
+        pool = _pack_rules(memo)
         _compact_states(data["parser"]["parser"])
         # Lark can expose the live options dict here. Keep it intact.
         data["options"] = {k: v for k, v in data["options"].items() if k != "transformer"}
-        payload = json.dumps([data, memo], separators=(",", ":")).encode("utf-8")
+        payload = json.dumps([data, memo, pool], separators=(",", ":")).encode("utf-8")
         checksum = hashlib.sha256(key + payload).hexdigest().encode("ascii")
         with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as stream:
             tmp = Path(stream.name)
@@ -136,7 +184,7 @@ def build_parser(grammar: str, transformer: Transformer[Any, Any]) -> Lark:
     # Imported grammars would also depend on files outside the source string.
     if path is None or "%import" in grammar:
         return Lark(grammar, parser="lalr", transformer=transformer)
-    version = f"lalr-compact-v1:{lark.__version__}:{sys.version_info[:2]}:"
+    version = f"lalr-compact-v2:{lark.__version__}:{sys.version_info[:2]}:"
     key = hashlib.sha256((version + grammar).encode("utf-8")).digest()
     parser = _read_table(path, key, transformer)
     if parser is not None:

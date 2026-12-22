@@ -8657,6 +8657,125 @@ fn lower_for_map(st: LowerState, var_name: String, map_val: Value, body: Block) 
     s = set_block(s, exit_idx)
     return s
 
+// Unannotated bindings infer Int from the checked list, count, or literal.
+fn vector_search_int_binding(st: LowerState, local: Stmt) -> Bool:
+    if stmt_kind(local) != "let": return false
+    let annotation: Option<TypeExpr> = stmt_let_type(local)
+    match annotation:
+        Some(te) =>:
+            let ty: MIRType = lower_resolve_type_checked(st, te)
+            return ty.kind == TK_INT()
+        _ => return true
+
+// The two branches must only narrow the search interval. In particular a
+// second statement, a non-strict comparison or a different midpoint is not
+// interchangeable, even when the input happens to be sorted.
+fn vector_search_step(loop_body: Block, low: String, high: String, target: String) -> String:
+    if len(loop_body.stmts) != 2: return ""
+    let pivot: String = stmt_let_name(loop_body.stmts[0])
+    if len(pivot) == 0 || pivot == low || pivot == high || pivot == target: return ""
+    let mid: Expr = stmt_let_value(loop_body.stmts[0])
+    if expr_binary_op(mid) != "+" || expr_ident_name(expr_binary_left(mid)) != low: return ""
+    let half: Expr = expr_binary_right(mid)
+    if expr_binary_op(half) != "/": return ""
+    let two: Expr = expr_binary_right(half)
+    if expr_kind(two) != "int_lit" || expr_int_val(two) != 2: return ""
+    let span: Expr = expr_binary_left(half)
+    if expr_binary_op(span) != "-": return ""
+    if expr_ident_name(expr_binary_left(span)) != high || expr_ident_name(expr_binary_right(span)) != low: return ""
+
+    let branch: Expr = stmt_expr(loop_body.stmts[1])
+    let test: Expr = expr_if_cond(branch)
+    if expr_binary_op(test) != "<" || expr_ident_name(expr_binary_right(test)) != target: return ""
+    let read: Expr = expr_binary_left(test)
+    if expr_ident_name(expr_index_idx(read)) != pivot: return ""
+    let keys: String = expr_ident_name(expr_index_obj(read))
+    if keys == pivot: return ""
+    let yes: Block = expr_if_then(branch)
+    if len(yes.stmts) != 1: return ""
+    let advance: Expr = stmt_expr(yes.stmts[0])
+    if expr_assign_op(advance) != "=" || expr_ident_name(expr_assign_target(advance)) != low: return ""
+    let next: Expr = expr_assign_value(advance)
+    if expr_binary_op(next) != "+" || expr_ident_name(expr_binary_left(next)) != pivot: return ""
+    if !vector_is_one(expr_binary_right(next)): return ""
+    let alternative: Option<ElseClause> = expr_if_else(branch)
+    match alternative:
+        Some(clause) =>:
+            match clause:
+                ElseBlock(no) =>:
+                    if len(no.stmts) != 1: return ""
+                    let retreat: Expr = stmt_expr(no.stmts[0])
+                    if expr_assign_op(retreat) != "=" || expr_ident_name(expr_assign_target(retreat)) != high: return ""
+                    if expr_ident_name(expr_assign_value(retreat)) != pivot: return ""
+                    return keys
+                _ => return ""
+        _ => return ""
+
+// Batch independent lower-bound searches over ordinary List<Int> values.
+// Only a zero-based exclusive range is eligible. The returned counter is
+// zero if any runtime guard fails. A scalar tail always runs.
+fn vector_search_prefix(st: LowerState, index: String, iterable: Expr, body: Block, first: Value, stop: Value) -> LowerResult:
+    let fallback: LowerResult = new_lower_result(first, st)
+    if len(body.stmts) != 5 || expr_kind(iterable) != "range": return fallback
+    if expr_range_inclusive(iterable): return fallback
+    let start: Expr = expr_range_start(iterable)
+    if expr_kind(start) != "int_lit" || expr_int_val(start) != 0: return fallback
+    let target: String = stmt_let_name(body.stmts[0])
+    let low: String = stmt_let_name(body.stmts[1])
+    let high: String = stmt_let_name(body.stmts[2])
+    if len(target) == 0 || len(low) == 0 || len(high) == 0: return fallback
+    if target == low || target == high || low == high: return fallback
+    let init: Expr = stmt_let_value(body.stmts[1])
+    if expr_kind(init) != "int_lit" || expr_int_val(init) != 0: return fallback
+    let size: String = expr_ident_name(stmt_let_value(body.stmts[2]))
+    if len(size) == 0: return fallback
+    let cond: Expr = stmt_while_cond(body.stmts[3])
+    if expr_binary_op(cond) != "<": return fallback
+    if expr_ident_name(expr_binary_left(cond)) != low || expr_ident_name(expr_binary_right(cond)) != high: return fallback
+    let steps: Block = stmt_while_body(body.stmts[3])
+    let keys: String = vector_search_step(steps, low, high, target)
+    if len(keys) == 0: return fallback
+    if !vector_search_int_binding(st, steps.stmts[0]): return fallback
+    for b in 0..3:
+        if !vector_search_int_binding(st, body.stmts[b]): return fallback
+    let query: Expr = stmt_let_value(body.stmts[0])
+    let queries: String = expr_ident_name(expr_index_obj(query))
+    let at: Expr = expr_index_idx(query)
+    let offset: Bool = expr_binary_op(at) == "+"
+    if offset:
+        if expr_ident_name(expr_binary_left(at)) != size || expr_ident_name(expr_binary_right(at)) != index: return fallback
+    else if expr_ident_name(at) != index: return fallback
+    let write: Expr = stmt_expr(body.stmts[4])
+    if expr_assign_op(write) != "=" || expr_ident_name(expr_assign_value(write)) != low: return fallback
+    let dest: Expr = expr_assign_target(write)
+    if expr_ident_name(expr_index_idx(dest)) != index: return fallback
+    let output: String = expr_ident_name(expr_index_obj(dest))
+    if output == keys || output == queries: return fallback
+    let names: List<String> = [keys, queries, output, size, index]
+    let mut args: List<Value> = []
+    for k in 0..5:
+        let name: String = names[k]
+        if len(name) == 0 || name == low || name == high || name == target: return fallback
+        if k < 4 && name == index: return fallback
+        if k < 3:
+            let binding: Option<Value> = lookup_var(st, name)
+            match binding:
+                Some(slot) =>:
+                    if !vector_int_list(slot.ty): return fallback
+                    args.push(slot)
+                _ => return fallback
+    let n: LowerResult = lower_identifier(st, size)
+    if n.value.ty.kind != TK_INT(): return fallback
+    args.push(n.value)
+    if offset:
+        args.push(n.value)
+    else:
+        args.push(first)
+    args.push(stop)
+    let next: LowerResult = make_value(n.state, mir_int(), "vec_search")
+    let s: LowerState = emit_instr(next.state, Instruction::Call(next.value, ".mn.vec.search.i64", args))
+    return new_lower_result(next.value, s)
+
 fn lower_for(st: LowerState, var_name: String, iterable: Expr, body: Block) -> LowerState:
     // Lower the iterable (Range expression: start..end, or collection)
     let iter_r: LowerResult = lower_expr(st, iterable)
@@ -8684,8 +8803,9 @@ fn lower_for(st: LowerState, var_name: String, iterable: Expr, body: Block) -> L
     end_args.push(iter_r.value)
     s = emit_instr(s, Instruction::Call(end_r.value, "__mn_range_end", end_args))
 
-    // Store start value to counter
-    s = emit_instr(s, Instruction::Store(counter_addr, start_r.value))
+    // Store the first scalar iteration, after any guarded search prefix.
+    let prefix: LowerResult = vector_search_prefix(s, var_name, iterable, body, start_r.value, end_r.value)
+    s = emit_instr(prefix.state, Instruction::Store(counter_addr, prefix.value))
 
     // Save current (entry) block index
     let entry_idx: Int = s.current_block_idx
@@ -16736,6 +16856,7 @@ fn declare_all_runtime(st: EmitState) -> EmitState:
     s = declare_runtime_fn(s, "__mn_vec_sum_u8", "i64", "ptr, i64, i64, ptr")
     s = declare_runtime_fn(s, "__mn_vec_sum_i64", "i64", "ptr, i64, i64, ptr")
     s = declare_runtime_fn(s, "__mn_vec_hist_u8", "i64", "ptr, i64, i64, ptr")
+    s = declare_runtime_fn(s, "__mn_vec_lower_bounds_i64", "i64", "ptr, ptr, ptr, i64, i64, i64")
 
     // String runtime
     s = declare_runtime_fn(s, "__mn_sb_new", "ptr", "i64")
@@ -19936,6 +20057,10 @@ fn emit_mir_call(st: EmitState, dest: Value, fn_name: String, args: List<Value>)
     let dn: String = dest.name
 
     if fn_name.starts_with(".mn.vec."):
+        if fn_name == ".mn.vec.search.i64":
+            let lists: String = "ptr " + args[0].name + ", ptr " + args[1].name + ", ptr " + args[2].name
+            let limits: String = ", i64 " + args[3].name + ", i64 " + args[4].name + ", i64 " + args[5].name
+            return emit_line(st, emit_call_ir(dn, "i64", "__mn_vec_lower_bounds_i64", lists + limits))
         let mut runtime: String = "__mn_vec_sum_u8"
         if fn_name == ".mn.vec.sum.i64": runtime = "__mn_vec_sum_i64"
         if fn_name == ".mn.vec.hist.u8": runtime = "__mn_vec_hist_u8"
@@ -22513,49 +22638,46 @@ fn emit_mir_phi(st: EmitState, dest: Value, incoming: List<PhiEntry>) -> EmitSta
     // Step 1: check MIR types of incoming values.
     if ty == "i64" && len(incoming) > 0:
         let mut ci: Int = 0
-        for _ in 0..100:
-            if ci < len(incoming):
-                let inc_ty: String = resolve_type(st, incoming[ci].val.ty)
-                if inc_ty != "i64" && inc_ty != "void":
-                    ty = inc_ty
-                ci = ci + 1
+        while ci < len(incoming):
+            let inc_ty: String = resolve_type(st, incoming[ci].val.ty)
+            if inc_ty != "i64" && inc_ty != "void":
+                ty = inc_ty
+            ci = ci + 1
     // Step 2: if still i64, scan backwards through CURRENT FUNCTION's emitted
     // lines (stop at "define" or "entry:") for the incoming value's phi definition.
     if ty == "i64" && len(incoming) > 0:
         let mut ci2: Int = 0
-        for _ in 0..20:
-            if ci2 < len(incoming) && ty == "i64":
-                let vname: String = incoming[ci2].val.name
-                if vname != "zeroinitializer" && len(vname) > 1:
-                    let search: String = vname + " = phi "
-                    let mut li: Int = len(s.lines) - 1
-                    for _ in 0..5000:
-                        if li >= 0 && ty == "i64":
-                            let line: String = s.lines[li]
-                            // Stop at function boundary
-                            if line.starts_with("define "): li = -1
-                            if line.starts_with("}"): li = -1
-                            if li >= 0 && line.contains(search):
-                                let ppos: Int = line.find(search) + len(search)
-                                let rest: String = line.substr(ppos, len(line) - ppos)
-                                let bpos: Int = rest.find(" [")
-                                if bpos > 0:
-                                    let fty: String = rest.substr(0, bpos)
-                                    if fty != "i64" && fty != "void": ty = fty
-                            li = li - 1
-                ci2 = ci2 + 1
+        while ci2 < len(incoming) && ty == "i64":
+            let vname: String = incoming[ci2].val.name
+            if vname != "zeroinitializer" && len(vname) > 1:
+                let search: String = vname + " = phi "
+                let mut li: Int = len(s.lines) - 1
+                for _ in 0..5000:
+                    if li < 0 || ty != "i64": break
+                    let line: String = s.lines[li]
+                    // Stop at function boundary
+                    if line.starts_with("define "): li = -1
+                    if line.starts_with("}"): li = -1
+                    if li >= 0 && line.contains(search):
+                        let ppos: Int = line.find(search) + len(search)
+                        let rest: String = line.substr(ppos, len(line) - ppos)
+                        let bpos: Int = rest.find(" [")
+                        if bpos > 0:
+                            let fty: String = rest.substr(0, bpos)
+                            if fty != "i64" && fty != "void": ty = fty
+                    li = li - 1
+            ci2 = ci2 + 1
 
     if !skip:
         let mut phi_str: String = "  " + dn + " = phi " + ty + " "
         let mut i: Int = 0
         let nincoming: Int = len(incoming)
-        for _ in 0..500:
-            if i < nincoming:
-                let e: PhiEntry = incoming[i]
-                if i > 0:
-                    phi_str = phi_str + ", "
-                phi_str = phi_str + "[ " + e.val.name + ", %" + e.block_label + " ]"
-                i = i + 1
+        while i < nincoming:
+            let e: PhiEntry = incoming[i]
+            if i > 0:
+                phi_str = phi_str + ", "
+            phi_str = phi_str + "[ " + e.val.name + ", %" + e.block_label + " ]"
+            i = i + 1
         s = emit_line(s, phi_str)
     return s
 
@@ -22575,10 +22697,7 @@ fn emit_mir_basic_block(st: EmitState, bb: BasicBlock) -> EmitState:
         s.loop_depth = s.loop_depth + 1
         bumped = true
     let mut i: Int = 0
-    for _ in 0..2000:
-        if i >= len(bb.instructions):
-            if bumped: s.loop_depth = s.loop_depth - 1
-            return s
+    while i < len(bb.instructions):
         let inst: Instruction = bb.instructions[i]
         s = emit_mir_instruction(s, inst)
         i = i + 1
@@ -22756,20 +22875,19 @@ fn emit_mir_function(st: EmitState, f: MIRFunction, module: MIRModule) -> EmitSt
         params_str = "ptr noalias sret(" + ret_ty + ") %__sret__"
     let mut pi: Int = 0
     let nfparams: Int = len(f.params)
-    for _ in 0..500:
-        if pi < nfparams:
-            let p_sig: MIRParam = f.params[pi]
-            let pty_sig: String = resolve_mir_type(p_sig.ty)
-            param_types.push(pty_sig)
-            let need_sep: Bool = pi > 0 || use_sret
-            let mut sep: String = ""
-            if need_sep: sep = ", "
-            if is_byref_type_st(st, pty_sig):
-                // Large param: pass by pointer
-                params_str = params_str + sep + "ptr %" + p_sig.name + ".byref"
-            else:
-                params_str = params_str + sep + pty_sig + " %" + p_sig.name
-            pi = pi + 1
+    while pi < nfparams:
+        let p_sig: MIRParam = f.params[pi]
+        let pty_sig: String = resolve_mir_type(p_sig.ty)
+        param_types.push(pty_sig)
+        let need_sep: Bool = pi > 0 || use_sret
+        let mut sep: String = ""
+        if need_sep: sep = ", "
+        if is_byref_type_st(st, pty_sig):
+            // Large param: pass by pointer
+            params_str = params_str + sep + "ptr %" + p_sig.name + ".byref"
+        else:
+            params_str = params_str + sep + pty_sig + " %" + p_sig.name
+        pi = pi + 1
 
     // Register function (with original types for caller resolution).
     // v5.5.4 Sh.4 Phase 2: async fns register with ret_type="ptr" so
@@ -22937,58 +23055,54 @@ fn emit_mir_function(st: EmitState, f: MIRFunction, module: MIRModule) -> EmitSt
         // Emit byref loads: for each byref param, alloca + load from ptr + store
         let mut pi3: Int = 0
         let nfparams3: Int = len(f.params)
-        for _ in 0..100:
-            if pi3 < nfparams3:
-                let p_byref: MIRParam = f.params[pi3]
-                let pty_byref: String = resolve_mir_type(p_byref.ty)
-                if is_byref_type_st(s, pty_byref):
-                    s = emit_line(s, "  %" + p_byref.name + ".addr = alloca " + pty_byref)
-                    s = emit_line(s, "  %" + p_byref.name + ".bp = load " + pty_byref + ", ptr %" + p_byref.name + ".byref")
-                    s = emit_line(s, "  store " + pty_byref + " %" + p_byref.name + ".bp, ptr %" + p_byref.name + ".addr")
-                    // By-reference parameters skip the usual MIR store below.
-                    // Their local copy needs the same share of each list.
-                    if p_byref.ty.kind == TK_STRUCT():
-                        let local: Value = new_value("%" + p_byref.name + ".addr", p_byref.ty)
-                        s = emit_track_struct_lists(s, local, "%" + p_byref.name + ".bp", true)
-                pi3 = pi3 + 1
+        while pi3 < nfparams3:
+            let p_byref: MIRParam = f.params[pi3]
+            let pty_byref: String = resolve_mir_type(p_byref.ty)
+            if is_byref_type_st(s, pty_byref):
+                s = emit_line(s, "  %" + p_byref.name + ".addr = alloca " + pty_byref)
+                s = emit_line(s, "  %" + p_byref.name + ".bp = load " + pty_byref + ", ptr %" + p_byref.name + ".byref")
+                s = emit_line(s, "  store " + pty_byref + " %" + p_byref.name + ".bp, ptr %" + p_byref.name + ".addr")
+                // By-reference parameters skip the usual MIR store below.
+                // Their local copy needs the same share of each list.
+                if p_byref.ty.kind == TK_STRUCT():
+                    let local: Value = new_value("%" + p_byref.name + ".addr", p_byref.ty)
+                    s = emit_track_struct_lists(s, local, "%" + p_byref.name + ".bp", true)
+            pi3 = pi3 + 1
         // Build set of byref param names for skip detection
         let mut byref_names: List<String> = []
         let mut pn: Int = 0
         let nfparamsn: Int = len(f.params)
-        for _ in 0..100:
-            if pn < nfparamsn:
-                let pp: MIRParam = f.params[pn]
-                let ppty: String = resolve_mir_type(pp.ty)
-                if is_byref_type_st(s, ppty):
-                    byref_names.push(pp.name)
-                pn = pn + 1
+        while pn < nfparamsn:
+            let pp: MIRParam = f.params[pn]
+            let ppty: String = resolve_mir_type(pp.ty)
+            if is_byref_type_st(s, ppty):
+                byref_names.push(pp.name)
+            pn = pn + 1
         // Emit block instructions, skipping Alloca+Store ONLY for byref params
         let mut ii: Int = 0
         let ninsts: Int = len(bb0.instructions)
-        for _ in 0..2000:
-            if ii < ninsts:
-                let inst: Instruction = bb0.instructions[ii]
-                let mut should_skip: Bool = false
-                let ik: String = instr_kind(inst)
-                if ik == "alloca":
-                    should_skip = is_name_in_byref(byref_names, instr_dest(inst).name)
-                if ik == "store":
-                    let target: String = instr_store_ptr(inst).name
-                    should_skip = target == instr_store_val(inst).name + ".addr" && is_name_in_byref(byref_names, target)
-                if !should_skip:
-                    s = emit_mir_instruction(s, inst)
-                ii = ii + 1
+        while ii < ninsts:
+            let inst: Instruction = bb0.instructions[ii]
+            let mut should_skip: Bool = false
+            let ik: String = instr_kind(inst)
+            if ik == "alloca":
+                should_skip = is_name_in_byref(byref_names, instr_dest(inst).name)
+            if ik == "store":
+                let target: String = instr_store_ptr(inst).name
+                should_skip = target == instr_store_val(inst).name + ".addr" && is_name_in_byref(byref_names, target)
+            if !should_skip:
+                s = emit_mir_instruction(s, inst)
+            ii = ii + 1
 
     // Remaining blocks (index 1..nblks-1) — still inside the function-
     // body buffer, so any emit_track_* calls from these blocks land
     // their alloca lines in entry_prelude_lines for the entry-block
     // splice below.
     let mut bi: Int = 1
-    for _ in 0..2000:
-        if bi < nblks:
-            let bb: BasicBlock = f.blocks[bi]
-            s = emit_mir_basic_block(s, bb)
-            bi = bi + 1
+    while bi < nblks:
+        let bb: BasicBlock = f.blocks[bi]
+        s = emit_mir_basic_block(s, bb)
+        bi = bi + 1
 
     // v5.4.1 — close function-body buffering. Drain prelude (entry-
     // block allocas) into st.lines, then the body. The result IR has
@@ -23015,20 +23129,12 @@ fn emit_mir_function(st: EmitState, f: MIRFunction, module: MIRModule) -> EmitSt
         s.entry_prelude_lines.push("  store ptr null, ptr " + end_cell)
         let mut pk2: Int = 0
         let npre2: Int = len(s.entry_prelude_lines)
-        // v5.4.4 — bumped prelude flush cap (emit_mir_call's drop glue
-        // adds ~50 alloca lines on top of tracking-slot allocas).
-        for _ in 0..65536:
-            if pk2 >= npre2: break
+        while pk2 < npre2:
             s.lines.push(s.entry_prelude_lines[pk2])
             pk2 = pk2 + 1
         let mut bk: Int = 0
         let nbody: Int = len(s.entry_block_body)
-        // v5.4.4 — bumped body flush cap from 65536 to 1M to cover
-        // functions whose drop glue (structs with multi-ret-ptr
-        // extraction) produces >65k body lines — observed at
-        // emit_mir_call in stage2.ll with ~66k lines.
-        for _ in 0..1000000:
-            if bk >= nbody: break
+        while bk < nbody:
             s.lines.push(s.entry_block_body[bk])
             bk = bk + 1
 
@@ -23187,18 +23293,16 @@ pub fn emit_mir_module(module: MIRModule, module_name: String) -> String:
     // Register struct types
     let mut si_idx: Int = 0
     let nmodstructs: Int = len(module.structs)
-    for _ in 0..500:
-        if si_idx < nmodstructs:
-            st = register_mir_struct(st, module.structs[si_idx])
-            si_idx = si_idx + 1
+    while si_idx < nmodstructs:
+        st = register_mir_struct(st, module.structs[si_idx])
+        si_idx = si_idx + 1
 
     // Register enum types
     let mut ei: Int = 0
     let nmodenums: Int = len(module.enums)
-    for _ in 0..500:
-        if ei < nmodenums:
-            st = register_mir_enum(st, module.enums[ei])
-            ei = ei + 1
+    while ei < nmodenums:
+        st = register_mir_enum(st, module.enums[ei])
+        ei = ei + 1
 
     if len(module.structs) > 0: st = emit_blank(st)
     if len(module.enums) > 0: st = emit_blank(st)
@@ -23206,50 +23310,46 @@ pub fn emit_mir_module(module: MIRModule, module_name: String) -> String:
     // Module-level constants
     let mut ci: Int = 0
     let nconsts: Int = len(module.consts)
-    for _ in 0..500:
-        if ci < nconsts:
-            let mc: ModuleConst = module.consts[ci]
-            if mc.is_string:
-                let slen: Int = len(mc.str_value)
-                let arr_ty: String = "[" + toString(slen) + " x i8]"
-                st = emit_line(st, "@" + mc.name + " = private constant " + arr_ty + " c\"" + mc.str_value + "\"")
-            else:
-                st = emit_line(st, "@" + mc.name + " = private constant i64 " + toString(mc.int_value))
-            ci = ci + 1
+    while ci < nconsts:
+        let mc: ModuleConst = module.consts[ci]
+        if mc.is_string:
+            let slen: Int = len(mc.str_value)
+            let arr_ty: String = "[" + toString(slen) + " x i8]"
+            st = emit_line(st, "@" + mc.name + " = private constant " + arr_ty + " c\"" + mc.str_value + "\"")
+        else:
+            st = emit_line(st, "@" + mc.name + " = private constant i64 " + toString(mc.int_value))
+        ci = ci + 1
     if nconsts > 0: st = emit_blank(st)
 
     // Declare extern functions
     let mut xi: Int = 0
     let nmodexterns: Int = len(module.extern_fns)
-    for _ in 0..500:
-        if xi < nmodexterns:
-            st = declare_mir_extern(st, module.extern_fns[xi])
-            xi = xi + 1
+    while xi < nmodexterns:
+        st = declare_mir_extern(st, module.extern_fns[xi])
+        xi = xi + 1
     if len(module.extern_fns) > 0: st = emit_blank(st)
 
     // Forward-declare all functions (for mutual recursion)
     let mut dix: Int = 0
     let nmodfns: Int = len(module.functions)
-    for _ in 0..5000:
-        if dix < nmodfns:
-            let f_decl: MIRFunction = module.functions[dix]
-            // v5.5.4 Sh.4 Phase 2 — async fns have ABI return type
-            // ptr (Future<T> handle) regardless of declared T. The
-            // caller's BlockOn/AwaitSuspend handlers consume the ptr
-            // and extract the inner T via GEP + load.
-            let mut ret_ty: String = resolve_mir_type(f_decl.return_type)
-            if fn_is_async(f_decl):
-                ret_ty = "ptr"
-            let nfwdparams: Int = len(f_decl.params)
-            let mut fn_types: List<String> = []
-            let mut fti: Int = 0
-            for _ in 0..500:
-                if fti < nfwdparams:
-                    fn_types.push(resolve_mir_type(f_decl.params[fti].ty))
-                    fti = fti + 1
-            let fe: FnEntry = new_fn_entry(f_decl.name, ret_ty, fn_types, function_borrows_strings(f_decl))
-            st.functions.push(fe)
-            dix = dix + 1
+    while dix < nmodfns:
+        let f_decl: MIRFunction = module.functions[dix]
+        // v5.5.4 Sh.4 Phase 2 — async fns have ABI return type
+        // ptr (Future<T> handle) regardless of declared T. The
+        // caller's BlockOn/AwaitSuspend handlers consume the ptr
+        // and extract the inner T via GEP + load.
+        let mut ret_ty: String = resolve_mir_type(f_decl.return_type)
+        if fn_is_async(f_decl):
+            ret_ty = "ptr"
+        let nfwdparams: Int = len(f_decl.params)
+        let mut fn_types: List<String> = []
+        let mut fti: Int = 0
+        while fti < nfwdparams:
+            fn_types.push(resolve_mir_type(f_decl.params[fti].ty))
+            fti = fti + 1
+        let fe: FnEntry = new_fn_entry(f_decl.name, ret_ty, fn_types, function_borrows_strings(f_decl))
+        st.functions.push(fe)
+        dix = dix + 1
 
     for ai in 0..len(module.agents):
         st = emit_agent_worker(st, module.agents[ai])
@@ -23263,10 +23363,9 @@ pub fn emit_mir_module(module: MIRModule, module_name: String) -> String:
     // Append string globals
     let mut gi: Int = 0
     let nstrglobals: Int = len(st.str_globals)
-    for _ in 0..1000000:
-        if gi < nstrglobals:
-            st = emit_line(st, st.str_globals[gi])
-            gi = gi + 1
+    while gi < nstrglobals:
+        st = emit_line(st, st.str_globals[gi])
+        gi = gi + 1
     // v4.127.0: removed the TBAA tree (nodes !1–!9). It was declared but
     // never attached to any load/store via `!tbaa !N`, confirmed 100% dead
     // code by v4.109.0 forensics on the Python bootstrap. The Python

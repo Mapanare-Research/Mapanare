@@ -12,11 +12,12 @@ import run
 
 
 def library_comparison(args):
-    run.CASES = ["blur", "lookup16K", "lookup64M"]
+    run.CASES = ["blur"] if args.reserve else ["blur", "lookup16K", "lookup64M"]
     fixtures = run.prepare(args)
     os.sched_setaffinity(0, {args.cpu})
     # Change only the Mapanare application for this separate experiment.
-    shutil.copyfile(run.HERE / "packed_app.mn", "tasks.mn")
+    app = "reserved_blur.mn" if args.reserve else "packed_app.mn"
+    shutil.copyfile(run.HERE / app, "tasks.mn")
     shutil.copyfile(args.packed, "packed.mn")
     binaries = {name: run.build(args, name, 3, 0)[0] for name in run.PROGRAMS}
     for name, flags in [
@@ -88,6 +89,9 @@ if __name__ == "__main__":
         parser.add_argument("--" + arg, required=True, type=lambda s: Path(s).resolve())
     parser.add_argument("--cpu", type=int, default=min(os.sched_getaffinity(0)))
     parser.add_argument("--pilot", action="store_true")
+    parser.add_argument(
+        "--reserve", action="store_true", help="Measure blur with output storage prepared up front"
+    )
     options = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="mapanare-packed-") as work:
         os.chdir(work)

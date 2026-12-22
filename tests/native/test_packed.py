@@ -58,8 +58,34 @@ def test_packed_numeric_kernels(tmp_path: Path, scalar: bool) -> None:
     _run(["./kernels"], tmp_path)
 
 
+def test_blur_reservation(tmp_path: Path) -> None:
+    _run(
+        [
+            "clang",
+            "-O2",
+            "-fsanitize=address,undefined",
+            "-fno-sanitize-recover=all",
+            "-no-pie",
+            "-ffunction-sections",
+            "-Wl,--gc-sections",
+            "-fno-builtin-realloc",
+            "-Wl,--wrap=realloc",
+            "-pthread",
+            "-I",
+            str(NATIVE),
+            str(NATIVE / "mapanare_core.c"),
+            str(ROOT / "tests/native/fixtures/blur_reservation.c"),
+            "-lm",
+            "-o",
+            "reserve",
+        ],
+        tmp_path,
+    )
+    _run(["./reserve"], tmp_path)
+
+
 PROGRAM = """\
-import packed {u32_fill, u32_at, u32_sum, u32_add, u32_with, blur3_u8}
+import packed {u32_fill, u32_at, u32_sum, u32_add, u32_with, blur3_reserve, blur3_u8}
 fn main():
     let a: String = u32_fill(7, 4294967295)
     let b: String = u32_fill(7, 1)
@@ -83,7 +109,10 @@ fn main():
     print(gray.byte_at(4))
     print(len(blur3_u8("abc", 10, 5)))
     let pixels: String = read_file("pixels.bin")
+    print(blur3_reserve(-1, 13))
+    print(blur3_reserve(99, 13))
     let blurred: String = blur3_u8(pixels, 99, 13)
+    print(blur3_reserve(0, 0))
     for i in 0..len(blurred):
         print(pixels.byte_at(i))
         print(blurred.byte_at(i))
@@ -144,6 +173,9 @@ def test_packed_import(tmp_path: Path, compiler: str, opt: str) -> None:
         0,
         49,
         0,
+        0,
+        1,
+        1,
     ]
     image = values[-2 * len(pixels) :]
     assert bytes(image[::2]) == pixels

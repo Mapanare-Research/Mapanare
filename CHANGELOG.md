@@ -7,6 +7,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [5.61.0] - 2026-12-22
+
+### Added
+
+- Both LLVM compilers recognize independent lower-bound searches in
+  ordinary `List<Int>` loops. The runtime checks bounds and ownership
+  before batching up to 32 searches, then runs the remaining iterations
+  through the original loop. See the [supported loop](docs/guides/reductions.md).
+- [`packed.blur3_reserve`](docs/guides/packed.md) prepares one optional
+  output buffer before a grayscale filter call. The reservation is
+  process-wide, single-use and limited to 64 MiB.
+- The [benchmark suite](benchmarks/cross_language/matched) measures
+  preallocated and allocating filters separately and compares fresh
+  development builds of two releases under the same environment.
+
+### Changed
+
+- The self-hosted LLVM emitter visits actual module entries, instructions
+  and parameters. The bootstrap grammar cache shares repeated symbols
+  and rule options and rebuilds older tables on first use.
+
+### Fixed
+
+- Large modules no longer lose external declarations beyond the first
+  500 during self-hosted LLVM emission.
+- Linux sanitizer jobs install the Clang 18 runtime libraries used at link time.
+
 ## [5.60.0] - 2026-12-22
 
 ### Changed

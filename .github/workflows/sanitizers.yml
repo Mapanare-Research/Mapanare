@@ -81,7 +81,7 @@ jobs:
       - name: Install dependencies
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends clang-18 llvm-18
+          sudo apt-get install -y --no-install-recommends clang-18 llvm-18 libclang-rt-18-dev
           echo "/usr/lib/llvm-18/bin" >> "$GITHUB_PATH"
           pip install -e ".[dev]"
 
@@ -127,7 +127,7 @@ jobs:
       - name: Install dependencies
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends clang-18 llvm-18
+          sudo apt-get install -y --no-install-recommends clang-18 llvm-18 libclang-rt-18-dev
           echo "/usr/lib/llvm-18/bin" >> "$GITHUB_PATH"
           pip install -e ".[dev]"
 
@@ -342,7 +342,7 @@ jobs:
       - name: Install dependencies
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends clang-18 llvm-18
+          sudo apt-get install -y --no-install-recommends clang-18 llvm-18 libclang-rt-18-dev
           echo "/usr/lib/llvm-18/bin" >> "$GITHUB_PATH"
           pip install -e ".[dev]"
 

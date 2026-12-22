@@ -85,7 +85,7 @@ from mapanare.mir import (
 )
 from mapanare.range_ownership import private_range_results
 from mapanare.types import TypeInfo, TypeKind
-from mapanare.vectorize import Reduction, reduction_prefixes
+from mapanare.vectorize import Reduction, reduction_prefixes, search_plan
 
 # ── LLVM type string constants ──────────────────────────────────────
 I1 = "i1"
@@ -4405,6 +4405,30 @@ ok:
         else:
             self._put(i.dest, ov, ot)
 
+    def _emit_search_prefix(self, call: Call, bounds: list[tuple[str, str]]) -> None:
+        if self._fn is None:
+            return
+        plan = search_plan(self._fn, call)
+        if plan is None:
+            return
+        keys, queries, output, size, offset = plan
+        operands = []
+        for value in (keys, queries, output):
+            slot = self._get_ptr(value)
+            if not slot or slot[1] != LIST:
+                return
+            operands.append((slot[0], PTR))
+        count = self._get(size)
+        if count[1] != I64:
+            return
+        first = self._rt(
+            "__mn_vec_lower_bounds_i64",
+            I64,
+            [PTR, PTR, PTR, I64, I64, I64],
+            [*operands, count, count if offset else bounds[0], bounds[1]],
+        )
+        bounds[0] = (first, I64)
+
     # --- Call (builtin dispatch + user) ---
     def _do_call(self, i: Call) -> None:  # noqa: C901
         fn = i.fn_name
@@ -4474,6 +4498,8 @@ ok:
             self, "_range_owners", {}
         ):
             bounds = [(self._coerce(v, t, I64) if t != I64 else v, I64) for v, t in args]
+            if fn == "__mn_range":
+                self._emit_search_prefix(i, bounds)
             iterator = self._rt(fn, PTR, [I64, I64], bounds)
             slot = self._range_owners[i.dest.name]
             previous = self._f("range.previous")

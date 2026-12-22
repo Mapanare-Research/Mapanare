@@ -91,6 +91,9 @@ MN_EXPORT MnString __mn_packed_u32_add(MnString a, MnString b);
 /* One little-endian insertion index per query. Keys must be sorted. */
 MN_EXPORT MnString __mn_packed_u32_lower_bounds(MnString keys, MnString queries);
 MN_EXPORT int64_t __mn_packed_u32_sum(MnString bytes);
+/* Optional single-use output storage for the next valid blur, up to 64 MiB.
+ * Pass (0, 0) to release. Returns 1 on success, 0 on failure. */
+MN_EXPORT int64_t __mn_packed_blur3_reserve(int64_t width, int64_t height);
 MN_EXPORT MnString __mn_packed_blur3(MnString pixels, int64_t width, int64_t height);
 
 /** Concatenate two strings. Returns a new heap-allocated string. */
@@ -242,6 +245,8 @@ typedef struct MnList {
 MN_EXPORT int64_t __mn_vec_sum_u8(const MnString *s, int64_t i, int64_t end, int64_t *acc);
 MN_EXPORT int64_t __mn_vec_sum_i64(const MnList *xs, int64_t i, int64_t end, int64_t *acc);
 MN_EXPORT int64_t __mn_vec_hist_u8(const MnString *s, int64_t i, int64_t end, MnList *bins);
+MN_EXPORT int64_t __mn_vec_lower_bounds_i64(const MnList *keys, const MnList *queries, MnList *out,
+                                            int64_t n, int64_t offset, int64_t end);
 
 /** Split `s` by `delim`. Returns a List<String>. */
 MN_EXPORT MnList __mn_str_split(MnString s, MnString delim);

@@ -1,7 +1,7 @@
 # Packed numbers and grayscale images
 
 Both LLVM compilers can use [packed.mn](../../stdlib/packed.mn) with the
-5.59.0 native runtime. Rebuild the runtime with `make build-rt` after
+5.61.0 native runtime. Rebuild the runtime with `make build-rt` after
 updating a source checkout. Copy `stdlib/packed.mn` beside the program
 so that both compilers resolve the same module.
 
@@ -31,6 +31,7 @@ layout. Indexes count elements starting at zero.
 | `u32_sum(data)` | Sum as a signed 64-bit `Int` | -1 for a partial element or overflow |
 | `u32_lower_bounds(keys, queries)` | One packed insertion index per query | Empty buffer for partial elements or more than 4,294,967,295 keys |
 | `blur3_u8(pixels, width, height)` | Grayscale bytes in row order | Empty buffer for nonpositive dimensions or a byte length different from width × height |
+| `blur3_reserve(width, height)` | 1 if output storage was prepared or released | 0 on allocation failure, an invalid shape or more than 64 MiB of pixels |
 
 ## Search sorted keys
 
@@ -62,5 +63,16 @@ down and preserving the outer border. Images smaller than three pixels
 in either direction are copied unchanged. On supported x86 builds, the
 runtime checks for AVX2 before using the four-row filter for widths of at
 least 34 pixels. Other targets use the SSE2 or scalar implementation.
-See the [measurements](../../benchmarks/cross_language/matched/README.md)
-for timings that include output allocation.
+
+For a latency-sensitive frame, call `blur3_reserve(width, height)` ahead of
+time. It allocates the output and touches each page. The next valid
+`blur3_u8` takes that storage if the byte count matches. Otherwise it
+discards the reservation and allocates normally. The returned string owns
+the result in either case. Each reservation is good for one call.
+
+The process shares one slot across threads. A successful reservation
+replaces the previous one. Any thread can consume it, so concurrent callers
+can still incur allocation time. Pass `(0, 0)` to release unused storage.
+Larger images can use `blur3_u8` directly. See the
+[measurements](../../benchmarks/cross_language/matched/README.md) for
+timings and details of where allocation is counted.

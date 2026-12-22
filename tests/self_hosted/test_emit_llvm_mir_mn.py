@@ -10,6 +10,8 @@ Validates that emit_llvm.mn:
 
 from __future__ import annotations
 
+import os
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -17,6 +19,20 @@ import pytest
 SELF_DIR = Path(__file__).resolve().parent.parent.parent / "mapanare" / "self"
 EMIT_LLVM_MN = SELF_DIR / "emit_llvm.mn"
 EMIT_LLVM_IR_MN = SELF_DIR / "emit_llvm_ir.mn"
+
+
+def test_emitter_visits_each_module_item(tmp_path: Path) -> None:
+    """The 501st extern used to disappear even when called from main."""
+    name = "mnc-stage1.exe" if os.name == "nt" else "mnc-stage1"
+    compiler = Path(os.environ.get("MAPANARE_TEST_COMPILER", SELF_DIR / name))
+    if not compiler.is_file():
+        pytest.skip("build mnc-stage1 to exercise the self-hosted emitter")
+    source = tmp_path / "many.mn"
+    declarations = "".join(f'extern "C" fn ext{i}() -> Int\n' for i in range(503))
+    source.write_text(declarations + "fn main():\n    print(ext502())\n", encoding="utf-8")
+    ir = subprocess.check_output([compiler, "emit-llvm", source, "-O0"], text=True, timeout=30)
+    assert ir.count("declare i64 @ext") == 503
+    assert "call i64 @ext502()" in ir
 
 
 @pytest.fixture

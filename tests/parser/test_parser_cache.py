@@ -80,6 +80,25 @@ def test_incompatible_loader_rebuilds_from_grammar(
         parser.parse("other")
 
 
+def test_compact_rules(table: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # The same literal is kept in one production and dropped in another.
+    # The optional suffix adds an expansion with a missing child.
+    grammar = """
+        start: kept skipped ["?"] -> both
+        !kept: "x"
+        skipped: "x"
+    """
+    cold = cache.build_parser(grammar, Transformer())
+    assert table.is_file()
+    with monkeypatch.context() as patch:
+        patch.setattr(Lark, "__init__", lambda *a, **kw: pytest.fail("cache miss"))
+        cached = cache.build_parser(grammar, Transformer())
+    for source in ["xx", "xx?"]:
+        assert cached.parse(source) == cold.parse(source)
+    assert len(cached.parse("xx").children[0].children) == 1
+    assert not cached.parse("xx").children[1].children
+
+
 def test_rejects_stale_and_damaged_tables(table: Path) -> None:
     cache.build_parser(GRAMMAR, Transformer()).parse("ok")
     old = table.read_bytes()

@@ -1,6 +1,6 @@
-"""Identify independent, unit-stride reductions before LLVM emission.
+"""Identify independent, unit-stride loops before LLVM emission.
 
-Only match a complete straight-line loop body with a single back edge.
+Only match a complete loop body with a single back edge.
 Emit a guarded prefix on the entry edge and leave the scalar loop intact.
 """
 
@@ -18,9 +18,11 @@ from mapanare.mir import (
     Copy,
     IndexGet,
     IndexSet,
+    Instruction,
     Jump,
     MIRFunction,
     Move,
+    Phi,
     Value,
 )
 from mapanare.types import TypeKind
@@ -187,3 +189,191 @@ def reduction_prefixes(fn: MIRFunction) -> dict[str, Reduction]:
         if match is not None:
             matches[bb.label] = match
     return matches
+
+
+def search_plan(fn: MIRFunction, iterator: Call) -> tuple[Value, Value, Value, Value, bool] | None:
+    """Match an entire for-range containing a lower-bound search per query.
+
+    Return keys, queries, output, key count and whether queries start at
+    that count. The iterator must be private and freshly created. Require
+    the exact comparison and updates even on unsorted inputs.
+    """
+    if fn.is_async or iterator.fn_name != "__mn_range" or len(iterator.args) != 2:
+        return None
+    blocks = fn.block_map()
+    pre = next(
+        (b for b in fn.blocks if len(b.instructions) >= 3 and b.instructions[-2] is iterator),
+        None,
+    )
+    if pre is None:
+        return None
+    start, end = iterator.args
+    match pre.instructions[-3:]:
+        case [Const(dest=zero, value=0), _, Jump(target=header)] if zero == start:
+            pass
+        case _:
+            return None
+
+    def ops(label: str) -> list[Instruction]:
+        block = blocks.get(label)
+        if block is None:
+            return []
+        return [inst for inst in block.instructions if not isinstance(inst, Move)]
+
+    match ops(header):
+        case [
+            Call(dest=test, fn_name="__iter_has_next", args=[it]),
+            Branch(cond=cond, true_block=body, false_block=exit_label),
+        ] if (
+            it == iterator.dest and test == cond
+        ):
+            pass
+        case _:
+            return None
+    setup = ops(body)
+    match setup:
+        case [
+            Call(dest=index, fn_name="__iter_next", args=[it]),
+            *offset,
+            IndexGet(obj=queries, index=query_at, dest=read),
+            Copy(dest=target, src=query),
+            Const(dest=init, value=0),
+            Copy(dest=low, src=initial),
+            Copy(dest=high, src=size),
+            Jump(target=check),
+        ] if (
+            it == iterator.dest and query == read and initial == init
+        ):
+            pass
+        case _:
+            return None
+    if offset:
+        match offset:
+            case [BinOp(op=BinOpKind.ADD, lhs=base, rhs=idx, dest=pos)] if (
+                base == size and idx == index and pos == query_at
+            ):
+                pass
+            case _:
+                return None
+    elif query_at != index:
+        return None
+    match ops(check):
+        case [
+            BinOp(op=BinOpKind.LT, lhs=lo, rhs=hi, dest=more),
+            Branch(cond=active, true_block=step, false_block=save),
+        ] if (
+            lo == low and hi == high and more == active
+        ):
+            pass
+        case _:
+            return None
+    match ops(step):
+        case [
+            BinOp(op=BinOpKind.SUB, lhs=upper, rhs=lower, dest=span),
+            Const(dest=two, value=2),
+            BinOp(op=BinOpKind.DIV, lhs=width, rhs=divisor, dest=half),
+            BinOp(op=BinOpKind.ADD, lhs=origin, rhs=delta, dest=middle),
+            Copy(dest=pivot, src=mid),
+            IndexGet(obj=keys, index=at, dest=key),
+            BinOp(op=BinOpKind.LT, lhs=item, rhs=needle, dest=less),
+            Branch(cond=take_right, true_block=yes, false_block=no),
+        ] if (upper, lower, width, divisor, origin, delta) == (
+            high,
+            low,
+            span,
+            two,
+            low,
+            half,
+        ) and (
+            mid,
+            at,
+            item,
+            needle,
+            take_right,
+        ) == (
+            middle,
+            pivot,
+            key,
+            target,
+            less,
+        ):
+            pass
+        case _:
+            return None
+    match ops(yes), ops(no):
+        case [
+            Const(dest=one, value=1),
+            BinOp(op=BinOpKind.ADD, lhs=base, rhs=inc, dest=after),
+            Copy(dest=left, src=next_pos),
+            Jump(target=join),
+        ], [Copy(dest=right, src=stop), Jump(target=other)] if (
+            base,
+            inc,
+            left,
+            next_pos,
+            right,
+            stop,
+            other,
+        ) == (
+            pivot,
+            one,
+            low,
+            after,
+            high,
+            pivot,
+            join,
+        ):
+            pass
+        case _:
+            return None
+    match ops(join):
+        case [Jump(target=back)] | [Phi(), Jump(target=back)] if back == check:
+            pass
+        case _:
+            return None
+    match ops(save):
+        case [IndexSet(obj=out, index=slot, val=answer), Jump(target=top)] if (
+            slot == index and answer == low and top == header
+        ):
+            pass
+        case _:
+            return None
+
+    # Reject aliases through shared variable names, including shadowing and
+    # assignments to the loop invariants. The runtime also checks buffers.
+    labels = {header, body, check, step, save, yes, no, join}
+    if len(labels) != 8 or exit_label in labels or pre.label in labels:
+        return None
+    if not all(_int_list(v) for v in (keys, queries, out)) or out in (keys, queries):
+        return None
+    integers = (
+        start,
+        end,
+        index,
+        size,
+        low,
+        high,
+        target,
+        pivot,
+        query_at,
+        read,
+        init,
+        zero,
+        span,
+        two,
+        half,
+        middle,
+        key,
+        one,
+        after,
+        left,
+        right,
+    )
+    if any(v.ty.kind != TypeKind.INT for v in integers):
+        return None
+    if len({index, low, high, pivot, target}) != 5:
+        return None
+    fixed = {keys, queries, out, size, iterator.dest}
+    if any(getattr(inst, "dest", None) in fixed for label in labels for inst in ops(label)):
+        return None
+    return keys, queries, out, size, bool(offset)

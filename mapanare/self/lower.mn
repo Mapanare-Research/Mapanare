@@ -972,6 +972,125 @@ fn lower_for_map(st: LowerState, var_name: String, map_val: Value, body: Block) 
     s = set_block(s, exit_idx)
     return s
 
+// Unannotated bindings infer Int from the checked list, count, or literal.
+fn vector_search_int_binding(st: LowerState, local: Stmt) -> Bool:
+    if stmt_kind(local) != "let": return false
+    let annotation: Option<TypeExpr> = stmt_let_type(local)
+    match annotation:
+        Some(te) =>:
+            let ty: MIRType = lower_resolve_type_checked(st, te)
+            return ty.kind == TK_INT()
+        _ => return true
+
+// The two branches must only narrow the search interval. In particular a
+// second statement, a non-strict comparison or a different midpoint is not
+// interchangeable, even when the input happens to be sorted.
+fn vector_search_step(loop_body: Block, low: String, high: String, target: String) -> String:
+    if len(loop_body.stmts) != 2: return ""
+    let pivot: String = stmt_let_name(loop_body.stmts[0])
+    if len(pivot) == 0 || pivot == low || pivot == high || pivot == target: return ""
+    let mid: Expr = stmt_let_value(loop_body.stmts[0])
+    if expr_binary_op(mid) != "+" || expr_ident_name(expr_binary_left(mid)) != low: return ""
+    let half: Expr = expr_binary_right(mid)
+    if expr_binary_op(half) != "/": return ""
+    let two: Expr = expr_binary_right(half)
+    if expr_kind(two) != "int_lit" || expr_int_val(two) != 2: return ""
+    let span: Expr = expr_binary_left(half)
+    if expr_binary_op(span) != "-": return ""
+    if expr_ident_name(expr_binary_left(span)) != high || expr_ident_name(expr_binary_right(span)) != low: return ""
+
+    let branch: Expr = stmt_expr(loop_body.stmts[1])
+    let test: Expr = expr_if_cond(branch)
+    if expr_binary_op(test) != "<" || expr_ident_name(expr_binary_right(test)) != target: return ""
+    let read: Expr = expr_binary_left(test)
+    if expr_ident_name(expr_index_idx(read)) != pivot: return ""
+    let keys: String = expr_ident_name(expr_index_obj(read))
+    if keys == pivot: return ""
+    let yes: Block = expr_if_then(branch)
+    if len(yes.stmts) != 1: return ""
+    let advance: Expr = stmt_expr(yes.stmts[0])
+    if expr_assign_op(advance) != "=" || expr_ident_name(expr_assign_target(advance)) != low: return ""
+    let next: Expr = expr_assign_value(advance)
+    if expr_binary_op(next) != "+" || expr_ident_name(expr_binary_left(next)) != pivot: return ""
+    if !vector_is_one(expr_binary_right(next)): return ""
+    let alternative: Option<ElseClause> = expr_if_else(branch)
+    match alternative:
+        Some(clause) =>:
+            match clause:
+                ElseBlock(no) =>:
+                    if len(no.stmts) != 1: return ""
+                    let retreat: Expr = stmt_expr(no.stmts[0])
+                    if expr_assign_op(retreat) != "=" || expr_ident_name(expr_assign_target(retreat)) != high: return ""
+                    if expr_ident_name(expr_assign_value(retreat)) != pivot: return ""
+                    return keys
+                _ => return ""
+        _ => return ""
+
+// Batch independent lower-bound searches over ordinary List<Int> values.
+// Only a zero-based exclusive range is eligible. The returned counter is
+// zero if any runtime guard fails. A scalar tail always runs.
+fn vector_search_prefix(st: LowerState, index: String, iterable: Expr, body: Block, first: Value, stop: Value) -> LowerResult:
+    let fallback: LowerResult = new_lower_result(first, st)
+    if len(body.stmts) != 5 || expr_kind(iterable) != "range": return fallback
+    if expr_range_inclusive(iterable): return fallback
+    let start: Expr = expr_range_start(iterable)
+    if expr_kind(start) != "int_lit" || expr_int_val(start) != 0: return fallback
+    let target: String = stmt_let_name(body.stmts[0])
+    let low: String = stmt_let_name(body.stmts[1])
+    let high: String = stmt_let_name(body.stmts[2])
+    if len(target) == 0 || len(low) == 0 || len(high) == 0: return fallback
+    if target == low || target == high || low == high: return fallback
+    let init: Expr = stmt_let_value(body.stmts[1])
+    if expr_kind(init) != "int_lit" || expr_int_val(init) != 0: return fallback
+    let size: String = expr_ident_name(stmt_let_value(body.stmts[2]))
+    if len(size) == 0: return fallback
+    let cond: Expr = stmt_while_cond(body.stmts[3])
+    if expr_binary_op(cond) != "<": return fallback
+    if expr_ident_name(expr_binary_left(cond)) != low || expr_ident_name(expr_binary_right(cond)) != high: return fallback
+    let steps: Block = stmt_while_body(body.stmts[3])
+    let keys: String = vector_search_step(steps, low, high, target)
+    if len(keys) == 0: return fallback
+    if !vector_search_int_binding(st, steps.stmts[0]): return fallback
+    for b in 0..3:
+        if !vector_search_int_binding(st, body.stmts[b]): return fallback
+    let query: Expr = stmt_let_value(body.stmts[0])
+    let queries: String = expr_ident_name(expr_index_obj(query))
+    let at: Expr = expr_index_idx(query)
+    let offset: Bool = expr_binary_op(at) == "+"
+    if offset:
+        if expr_ident_name(expr_binary_left(at)) != size || expr_ident_name(expr_binary_right(at)) != index: return fallback
+    else if expr_ident_name(at) != index: return fallback
+    let write: Expr = stmt_expr(body.stmts[4])
+    if expr_assign_op(write) != "=" || expr_ident_name(expr_assign_value(write)) != low: return fallback
+    let dest: Expr = expr_assign_target(write)
+    if expr_ident_name(expr_index_idx(dest)) != index: return fallback
+    let output: String = expr_ident_name(expr_index_obj(dest))
+    if output == keys || output == queries: return fallback
+    let names: List<String> = [keys, queries, output, size, index]
+    let mut args: List<Value> = []
+    for k in 0..5:
+        let name: String = names[k]
+        if len(name) == 0 || name == low || name == high || name == target: return fallback
+        if k < 4 && name == index: return fallback
+        if k < 3:
+            let binding: Option<Value> = lookup_var(st, name)
+            match binding:
+                Some(slot) =>:
+                    if !vector_int_list(slot.ty): return fallback
+                    args.push(slot)
+                _ => return fallback
+    let n: LowerResult = lower_identifier(st, size)
+    if n.value.ty.kind != TK_INT(): return fallback
+    args.push(n.value)
+    if offset:
+        args.push(n.value)
+    else:
+        args.push(first)
+    args.push(stop)
+    let next: LowerResult = make_value(n.state, mir_int(), "vec_search")
+    let s: LowerState = emit_instr(next.state, Instruction::Call(next.value, ".mn.vec.search.i64", args))
+    return new_lower_result(next.value, s)
+
 fn lower_for(st: LowerState, var_name: String, iterable: Expr, body: Block) -> LowerState:
     // Lower the iterable (Range expression: start..end, or collection)
     let iter_r: LowerResult = lower_expr(st, iterable)
@@ -999,8 +1118,9 @@ fn lower_for(st: LowerState, var_name: String, iterable: Expr, body: Block) -> L
     end_args.push(iter_r.value)
     s = emit_instr(s, Instruction::Call(end_r.value, "__mn_range_end", end_args))
 
-    // Store start value to counter
-    s = emit_instr(s, Instruction::Store(counter_addr, start_r.value))
+    // Store the first scalar iteration, after any guarded search prefix.
+    let prefix: LowerResult = vector_search_prefix(s, var_name, iterable, body, start_r.value, end_r.value)
+    s = emit_instr(prefix.state, Instruction::Store(counter_addr, prefix.value))
 
     // Save current (entry) block index
     let entry_idx: Int = s.current_block_idx

@@ -718,23 +718,85 @@ static void mn_blur_avx2(const uint8_t *src, uint8_t *dst, size_t w, size_t h) {
 #define MN_BLUR_AVX2 0
 #endif
 
+/* One optional output reservation per process. Exchange transfers exclusive
+ * ownership of both the descriptor and its data. A race can cost a caller
+ * its reservation but can never expose a writable alias to a String. */
+static _Atomic(MnString *) mn_blur_reserved = NULL;
+
+static void mn_blur_discard(MnString *slot) {
+    if (!slot) return;
+    __mn_free_sized((void *)slot->data, (int64_t)slot->len + 1);
+    free(slot);
+}
+
+static void mn_blur_release(void) {
+    mn_blur_discard(atomic_exchange(&mn_blur_reserved, NULL));
+}
+
+MN_EXPORT int64_t __mn_packed_blur3_reserve(int64_t width, int64_t height) {
+    if (width == 0 && height == 0) {
+        mn_blur_release();
+        return 1;
+    }
+    /* The optional slot holds at most 64 MiB of grayscale pixels. Larger
+     * images can still use the ordinary allocating filter. */
+    if (width < 1 || height < 1 || width > (64 * 1024 * 1024) / height ||
+        !mn_packed_size_ok((uint64_t)(width * height))) return 0;
+
+    static atomic_flag registered = ATOMIC_FLAG_INIT;
+    if (!atomic_flag_test_and_set(&registered) && atexit(mn_blur_release) != 0) {
+        atomic_flag_clear(&registered);
+        return 0;
+    }
+    size_t size = (size_t)(width * height);
+    MnString *slot = malloc(sizeof *slot);
+    if (!slot) return 0;
+    char *data = malloc(size + 1);
+    if (!data) {
+        free(slot);
+        return 0;
+    }
+    MN_PROFILE_ALLOC(size + 1);
+    /* Fault in writable storage before a latency-sensitive call. Include the
+     * last page even when the buffer does not start on a page boundary. */
+    for (size_t i = 0; i < size; i += 4096)
+        ((volatile char *)data)[i] = 0;
+    data[size] = 0;
+    *slot = (MnString){data, size, 1};
+    mn_blur_discard(atomic_exchange(&mn_blur_reserved, slot));
+    return 1;
+}
+
+static MnString mn_blur_output(size_t size) {
+    MnString *slot = atomic_exchange(&mn_blur_reserved, NULL);
+    if (slot && slot->len == size) {
+        MnString result = *slot;
+        free(slot);
+        return result;
+    }
+    mn_blur_discard(slot);
+    /* All pixels are written by the filter. Skip zero initialization. */
+    int64_t bytes = (int64_t)size + 1;
+    MN_PROFILE_ALLOC(bytes);
+    char *data = __mn_realloc(NULL, bytes);
+    data[size] = 0;
+    return (MnString){data, size, 1};
+}
+
 /* A 3x3 grayscale box filter. Preserve border pixels and round down, as in
  * a direct nine-sample average. SIMD loads stay within each row. */
 MN_EXPORT MnString __mn_packed_blur3(MnString pixels, int64_t width, int64_t height) {
     if (!pixels.data || width < 1 || height < 1 || width > INT64_MAX / height ||
         (uint64_t)(width * height) != pixels.len || !mn_packed_size_ok(pixels.len))
         return __mn_str_empty();
-    if (width < 3 || height < 3)
-        return __mn_str_from_parts(pixels.data, (int64_t)pixels.len);
     const uint8_t *src = (const uint8_t *)pixels.data;
     const size_t w = (size_t)width, h = (size_t)height;
-    /* Every pixel is written, including the borders. Avoid clearing an
-     * entire image first when the allocator reuses an existing buffer. */
-    int64_t bytes = (int64_t)pixels.len + 1;
-    MN_PROFILE_ALLOC(bytes);
-    MnString result = {(const char *)__mn_realloc(NULL, bytes), pixels.len, 1};
+    MnString result = mn_blur_output((size_t)pixels.len);
     uint8_t *dst = (uint8_t *)result.data;
-    dst[pixels.len] = 0;
+    if (w < 3 || h < 3) {
+        memcpy(dst, src, (size_t)pixels.len);
+        return result;
+    }
     memcpy(dst, src, w);
     memcpy(dst + (h - 1) * w, src + (h - 1) * w, w);
 #if MN_BLUR_AVX2
@@ -2093,6 +2155,66 @@ MN_EXPORT int64_t __mn_vec_hist_u8(const MnString *s, int64_t i, int64_t end, Mn
     }
 #endif
     return end;
+}
+
+/* Reject overlapping storage, including a borrowed subspan of the output.
+ * Subtract addresses in increasing order rather than forming an end pointer
+ * for a malformed length. */
+static int mn_search_input(const MnList *xs, int64_t count, const MnList *out, int64_t end) {
+    if (!xs || !xs->data || xs->elem_size != 8 || count > xs->len ||
+        (uint64_t)count > SIZE_MAX / 8) return 0;
+    uintptr_t src = (uintptr_t)xs->data, dst = (uintptr_t)out->data;
+    return src < dst ? dst - src >= (size_t)count * 8 : src - dst >= (size_t)end * 8;
+}
+
+/* Run independent signed searches at the same depth together. Reproduce
+ * every source midpoint, including for unsorted keys. Unlike the packed
+ * library this loop has no sorted-input precondition. Leave a scalar tail
+ * so that any observable final index and loop temporaries are preserved. */
+MN_EXPORT int64_t __mn_vec_lower_bounds_i64(const MnList *keys, const MnList *queries, MnList *out,
+                                            int64_t n, int64_t offset, int64_t end) {
+    enum { LANES = 32 };
+    if (end <= LANES || n <= 0 || offset < 0 || offset > INT64_MAX - end ||
+        (uint64_t)end > SIZE_MAX / 8 || !out || !out->data || out->len < end ||
+        out->elem_size != 8 || out->managed != 1 ||
+        !mn_search_input(keys, n, out, end) ||
+        !mn_search_input(queries, offset + end, out, end)) return 0;
+    int64_t *rc = mn_list_rc(out);
+    if (!rc || __atomic_load_n(rc, __ATOMIC_ACQUIRE) != 1) return 0;
+
+    int64_t i = 0;
+    for (; end - i > LANES; i += LANES) {
+        size_t lo[LANES] = {0}, width[LANES];
+        int64_t target[LANES];
+        memcpy(target, queries->data + (size_t)(offset + i) * 8, sizeof(target));
+        for (size_t j = 0; j < LANES; ++j) width[j] = (size_t)n;
+        /* The shortest remaining span is floor((span-1)/2). Once
+         * it hits zero, the longest remaining span is at most one. */
+        for (size_t span = (size_t)n; span; span = (span - 1) / 2) {
+            for (size_t j = 0; j < LANES; ++j) {
+                size_t half = width[j] / 2;
+                int64_t key;
+                memcpy(&key, keys->data + (lo[j] + half) * 8, 8);
+                size_t right = (size_t)(key < target[j]);
+                lo[j] += (half + 1) & ((size_t)0 - right);
+                width[j] = (width[j] - right) / 2;
+#if defined(__GNUC__) || defined(__clang__)
+                if (n >= 32768 && span >= 32)
+                    __builtin_prefetch(keys->data + (lo[j] + width[j] / 2) * 8, 0, 1);
+#endif
+            }
+        }
+        for (size_t j = 0; j < LANES; ++j) {
+            int64_t result = (int64_t)lo[j];
+            if (width[j]) {
+                int64_t key;
+                memcpy(&key, keys->data + lo[j] * 8, 8);
+                result += key < target[j];
+            }
+            memcpy(out->data + ((size_t)i + j) * 8, &result, 8);
+        }
+    }
+    return i;
 }
 
 MN_EXPORT int64_t __mn_list_len(MnList *list) {

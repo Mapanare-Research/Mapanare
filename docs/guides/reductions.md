@@ -1,7 +1,7 @@
-# Summing, counting and sorting integers
+# Summing, counting, searching and sorting integers
 
-Mapanare 5.58.0 recognizes three counted loops in the bootstrap and
-self-hosted LLVM compilers. The optimization is automatic. Rebuild the
+Both LLVM compilers recognize sums, byte histograms and batches of
+binary searches. The optimization is automatic. Rebuild the
 runtime with `make build-rt` when using a source checkout.
 
 ## Sums and byte histograms
@@ -35,8 +35,7 @@ An initial total, existing bin counts and a nonzero starting index are allowed.
 Both compilers look for a unit step and a fixed upper bound, either an
 independent integer variable or the built-in length of the input. Keep the
 histogram key local. Other indexing expressions, extra work or a changing
-limit can prevent a match. These patterns do not cover general nested
-loops, image filters or binary search.
+limit can prevent a match.
 
 The runtime checks the span before reading the buffer. It handles sums
 of at least 32 elements and histograms of at least 1,024 bytes. A histogram
@@ -50,6 +49,43 @@ counters. It combines adjacent bins using SSE2 where available. Remaining
 elements are handled individually. A portable scalar implementation covers
 other targets. Define `MN_PACKED_SCALAR=1` when compiling the core to
 disable the explicit SSE2 paths. The C compiler can still auto-vectorize.
+
+## Independent binary searches
+
+Starting in 5.61.0, both compilers can batch searches over ordinary
+`List<Int>` values. For sorted keys the following function finds the
+first index whose value is at least the query, or the key count if
+every value is smaller.
+
+```mapanare
+fn positions(keys: List<Int>, queries: List<Int>) -> List<Int>:
+    let n: Int = len(keys)
+    let count: Int = len(queries)
+    let mut result: List<Int> = []
+    for i in 0..count:
+        result.push(0)
+    for q in 0..count:
+        let needle: Int = queries[q]
+        let mut lo: Int = 0
+        let mut hi: Int = n
+        while lo < hi:
+            let mid: Int = lo + (hi - lo) / 2
+            if keys[mid] < needle:
+                lo = mid + 1
+            else:
+                hi = mid
+        result[q] = lo
+    return result
+```
+
+Use a zero-based exclusive range and a preallocated result list. Queries
+can also follow the keys in one list, with `keys[n + q]` as the needle.
+The runtime interleaves 32 searches at a time while preserving each
+query's signed comparisons and exact midpoint sequence. The original
+loop handles the final 1 to 32 queries. An empty key set, invalid span,
+shared result buffer or overlapping input and output keeps the original
+loop for the entire range. Extra writes, a different comparison or a
+different midpoint expression can prevent the match.
 
 ## Stable sort
 
