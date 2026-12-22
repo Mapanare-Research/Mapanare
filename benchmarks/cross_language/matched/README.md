@@ -51,6 +51,13 @@ measurements. The processes can still share memory bandwidth and power
 limits. Compare trials within each run and treat small differences with
 care.
 
+In a [second run](results/5.59.0/optimized.md) with the self-hosted
+compiler itself built at `-O2`, the compiler emitted identical LLVM for
+the benchmark. Rattle led CSV by 0.81 ms in that session, reversing the
+first result. Treat CSV as close. The skewed histogram remained faster
+in Mapanare. The [extra measurements](results/5.59.0/optimized.csv) are
+separate from the medians above.
+
 ### Original algorithms, both compilers
 
 | Median ms | Mapanare | Bootstrap | Rust | Rattle | GCC | Clang |
