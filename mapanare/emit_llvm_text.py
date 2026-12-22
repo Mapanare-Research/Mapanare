@@ -18,7 +18,7 @@ from mapanare.agent_ownership import (
 )
 from mapanare.borrow import function_borrows_arguments, runtime_wrapper_borrowers
 from mapanare.container_policy import list_copies_inputs, list_owned_constructor, map_copies_inputs
-from mapanare.list_ownership import owned_list_factories
+from mapanare.list_ownership import integer_sort_wrappers, owned_list_factories
 from mapanare.map_liveness import _alias_closure, _uses, recyclable_map_results
 from mapanare.map_ownership import owned_map_factories
 from mapanare.map_shared import shared_map_aliases
@@ -85,6 +85,7 @@ from mapanare.mir import (
 )
 from mapanare.range_ownership import private_range_results
 from mapanare.types import TypeInfo, TypeKind
+from mapanare.vectorize import Reduction, reduction_prefixes
 
 # ── LLVM type string constants ──────────────────────────────────────
 I1 = "i1"
@@ -1068,8 +1069,13 @@ class LLVMTextEmitter:
             if prev == cur:
                 break
         # 2) declare externs
+        sort_functions = integer_sort_wrappers(mir)
+        self._has_integer_sort = "__mn_sort_ints" in sort_functions
         for abi, mod, fn, pts, rt in mir.extern_fns:
             full = f"{mod}__{fn}" if mod else fn
+            if full == "__mn_sort_ints" and self._has_integer_sort:
+                self._decl_fn(full, LIST, ["ptr"])
+                continue
             self._decl_fn(full, self._rty(rt), [self._rty(p) for p in pts])
         # 2b) emit module-level constants
         for cname, ctype, cval in mir.consts:
@@ -1118,9 +1124,11 @@ class LLVMTextEmitter:
         # rule. Purity alone is insufficient: returned/captured inputs escape.
         self._borrowing_fns = {f.name for f in mir.functions if function_borrows_arguments(f)}
         self._borrowing_fns.update(runtime_wrapper_borrowers(mir))
+        self._borrowing_fns.update(sort_functions)
         self._option_readers = _option_readers(mir.functions)
         self._owned_map_factories = owned_map_factories(mir.functions)
         self._owned_list_factories = owned_list_factories(mir.functions)
+        self._owned_list_factories.update(sort_functions)
         # Resolve worker signatures before emitting any function that spawns one.
         self._agents = mir.agents
         self._worker_callbacks: dict[str, str] = {}
@@ -2905,6 +2913,38 @@ class LLVMTextEmitter:
         return pure
 
     # ── function emission ───────────────────────────────────────────
+    def _emit_reduction_prefix(self, plan: Reduction) -> None:
+        source = self._get_ptr(plan.source)
+        result = self._get_ptr(plan.result)
+        index = self._get_ptr(plan.index)
+        input_ty = LIST if plan.runtime == "__mn_vec_sum_i64" else STR
+        output_ty = LIST if plan.runtime == "__mn_vec_hist_u8" else I64
+        if not source or not result or not index:
+            return
+        if (source[1], result[1], index[1]) != (input_ty, output_ty, I64):
+            return
+        if input_ty == STR and "byte_at" in self._sigs:
+            return
+        if plan.limit is None:
+            if "len" in self._sigs:
+                return
+            value, _ = self._get(plan.source)
+            last = self._f("vec.len")
+            self._L(f"{last} = extractvalue {input_ty} {value}, 1")
+            if input_ty == STR:
+                length = self._f("vec.bytes")
+                self._L(f"{length} = and i64 {last}, 9223372036854775807")
+                last = length
+        else:
+            last, _ = self._get(plan.limit)
+        next_index = self._rt(
+            plan.runtime,
+            I64,
+            [PTR, I64, I64, PTR],
+            [(source[0], PTR), self._get(plan.index), (last, I64), (result[0], PTR)],
+        )
+        self._put(plan.index, next_index, I64)
+
     def _emit_fn(self, fn: MIRFunction) -> str:
         self._c = 0
         self._alloc = {}
@@ -3302,6 +3342,7 @@ class LLVMTextEmitter:
 
         # emit blocks
         block_tails: dict[str, str] = {}
+        prefixes = reduction_prefixes(fn)
         for bb in fn.blocks:
             self._cb = bb.label
             self._blk[bb.label] = []
@@ -3318,6 +3359,8 @@ class LLVMTextEmitter:
                 if isinstance(inst, Phi):
                     continue
                 self._current_span = getattr(inst, "span", None)
+                if isinstance(inst, Jump) and bb.label in prefixes:
+                    self._emit_reduction_prefix(prefixes[bb.label])
                 h = self._disp.get(type(inst))
                 if h:
                     h(inst)
@@ -5328,6 +5371,16 @@ ok:
                     self._put(i.dest, r, ety)
             else:
                 self._put(i.dest, "0", I64)
+            return
+
+        if fn == "__mn_sort_ints" and self._has_integer_sort:
+            # The C function borrows a pointer to a list descriptor. The
+            # returned descriptor owns independent, writable storage.
+            slot = self._alloca(LIST, "sort.input")
+            self._L(f"store {LIST} {args[0][0]}, ptr {slot}")
+            result = self._rt(fn, LIST, ["ptr"], [(slot, "ptr")])
+            self._track_container(i.dest.name, "list")
+            self._put(i.dest, result, LIST)
             return
 
         # Move semantics: when a resource (list, string, boxed) is passed as

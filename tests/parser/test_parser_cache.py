@@ -53,9 +53,31 @@ def test_reuses_tables_and_binds_fresh_transformer(
     second = MapanareTransformer()
     warm = cache.build_parser(grammar, second)
     assert warm.options.transformer is second
+    # Compare every transition, including symbols absent from the example.
+    original = cold.parser.parser._parse_table
+    restored = warm.parser.parser._parse_table
+    assert restored.start_states == original.start_states
+    assert restored.end_states == original.end_states
+    assert restored.states == original.states
     assert warm.parse(source) == expected
     with pytest.raises(UnexpectedInput):
         warm.parse("fn broken(")
+
+
+def test_incompatible_loader_rebuilds_from_grammar(
+    table: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cache.build_parser(GRAMMAR, Transformer())
+    assert table.is_file()
+
+    def unsupported(*args, **kwargs):
+        raise TypeError("incompatible Lark API")
+
+    monkeypatch.setattr(cache._CompactLALR, "deserialize", unsupported)
+    parser = cache.build_parser(GRAMMAR, Transformer())
+    parser.parse("ok")
+    with pytest.raises(UnexpectedInput):
+        parser.parse("other")
 
 
 def test_rejects_stale_and_damaged_tables(table: Path) -> None:

@@ -233,17 +233,16 @@ fn lexer_peek_at(source: String, pos: Int, offset: Int) -> String:
 // ---------------------------------------------------------------------------
 
 fn scan_ident(source: String, pos: Int, line: Int, col: Int) -> Token:
+    // Identifiers use the same ASCII alphabet as is_alnum. Scan by byte
+    // and allocate the token once, even for very long names.
     let mut p: Int = pos
-    let mut value: String = ""
-    for _ in 0..10000:
-        if p >= len(source): return new_token(keyword_token_type(value), value, line, col, line, col + len(value))
-        let ch: String = source.char_at(p)
-        if is_alnum(ch):
-            value = value + ch
-            p = p + 1
-        else:
-            return new_token(keyword_token_type(value), value, line, col, line, col + len(value))
-    return new_token(keyword_token_type(value), value, line, col, line, col + len(value))
+    while p < len(source):
+        let ch: Int = source.byte_at(p)
+        let alpha: Bool = (ch >= 65 && ch <= 90) || (ch >= 97 && ch <= 122)
+        if !alpha && ch != 95 && (ch < 48 || ch > 57): break
+        p = p + 1
+    let value: String = source.substr(pos, p - pos)
+    return new_token(keyword_token_type(value), value, line, col, line, col + p - pos)
 
 // ---------------------------------------------------------------------------
 // Scan number literal

@@ -1,7 +1,7 @@
 # Mapanare Language Specification
 
-**Version:** 5.57.0
-**Status:** Live. Both LLVM compilers check declared C signatures, including functions with zero parameters.
+**Version:** 5.58.0
+**Status:** Live. Both LLVM compilers support guarded loop reductions and native integer sorting.
 
 > **v5.53.0 — Te.3.F — nested single-line stmt-block recursive
 > migration. Sf.\* split to v5.53.1.** Phase 0 audit produced two
@@ -3702,6 +3702,7 @@ modules, see the `stdlib/` directory.
 | Domain | Path prefix | Representative modules |
 |---|---|---|
 | Packed binary data | [`packed.mn`](guides/packed.md) | Little-endian unsigned 32-bit values in immutable buffers and 8-bit grayscale filtering |
+| Integer sorting | [`sort.mn`](guides/reductions.md) | `sort_ints(values: List<Int>) -> List<Int>` returns a fresh list in stable ascending signed order |
 | Encoding | `encoding/` | `json`, `csv`, `toml`, `yaml` |
 | Networking | `net/` | `http` (client), `http/server`, `websocket`, `http/session`, `http/sse` |
 | Crypto | `crypto.mn` | SHA-1, SHA-256, HMAC, Base64, random, JWT |

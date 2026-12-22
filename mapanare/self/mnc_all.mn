@@ -1114,17 +1114,16 @@ fn lexer_peek_at(source: String, pos: Int, offset: Int) -> String:
 // ---------------------------------------------------------------------------
 
 fn scan_ident(source: String, pos: Int, line: Int, col: Int) -> Token:
+    // Identifiers use the same ASCII alphabet as is_alnum. Scan by byte
+    // and allocate the token once, even for very long names.
     let mut p: Int = pos
-    let mut value: String = ""
-    for _ in 0..10000:
-        if p >= len(source): return new_token(keyword_token_type(value), value, line, col, line, col + len(value))
-        let ch: String = source.char_at(p)
-        if is_alnum(ch):
-            value = value + ch
-            p = p + 1
-        else:
-            return new_token(keyword_token_type(value), value, line, col, line, col + len(value))
-    return new_token(keyword_token_type(value), value, line, col, line, col + len(value))
+    while p < len(source):
+        let ch: Int = source.byte_at(p)
+        let alpha: Bool = (ch >= 65 && ch <= 90) || (ch >= 97 && ch <= 122)
+        if !alpha && ch != 95 && (ch < 48 || ch > 57): break
+        p = p + 1
+    let value: String = source.substr(pos, p - pos)
+    return new_token(keyword_token_type(value), value, line, col, line, col + p - pos)
 
 // ---------------------------------------------------------------------------
 // Scan number literal
@@ -7371,13 +7370,10 @@ fn lower_pop_scope(st: LowerState) -> LowerState:
         // Truncate vars back to the saved length
         // (removes variables defined in the inner scope)
         let mut restored: List<VarInfo> = []
-        let mut i: Int = 0
         let nv: Int = len(st.vars)
-        for _ in 0..2000:
-            if i < saved_len:
-                if i < nv:
-                    restored.push(st.vars[i])
-                    i = i + 1
+        for i in 0..saved_len:
+            if i >= nv: break
+            restored.push(st.vars[i])
         new_st.vars = restored
     new_st
 
@@ -7434,78 +7430,40 @@ fn is_struct_name(st: LowerState, name: String) -> Bool:
     return false
 
 fn get_struct_field_names(st: LowerState, name: String) -> List<String>:
-    let mut i: Int = 0
-    let nsf: Int = len(st.struct_fields)
-    for _ in 0..2000:
-        if i < nsf:
-            let sf: StructFieldInfo = st.struct_fields[i]
-            if sf.name == name: return sf.field_names
-            i = i + 1
+    for i in 0..len(st.struct_fields):
+        let sf: StructFieldInfo = st.struct_fields[i]
+        if sf.name == name: return sf.field_names
     let empty: List<String> = []
     return empty
 
 fn is_variant_of_enum(st: LowerState, enum_name: String, variant: String) -> Bool:
-    let mut i: Int = 0
-    let nev0: Int = len(st.enum_variants)
-    for _ in 0..2000:
-        if i < nev0:
-            let ev: EnumVariantNames = st.enum_variants[i]
-            if ev.enum_name == enum_name:
-                let mut j: Int = 0
-                let nvn0: Int = len(ev.variant_names)
-                for _ in 0..2000:
-                    if j < nvn0:
-                        if ev.variant_names[j] == variant: return true
-                        j = j + 1
-                return false
-            i = i + 1
+    for i in 0..len(st.enum_variants):
+        let ev: EnumVariantNames = st.enum_variants[i]
+        if ev.enum_name == enum_name:
+            for j in 0..len(ev.variant_names):
+                if ev.variant_names[j] == variant: return true
+            return false
     return false
 
 fn is_enum_variant(st: LowerState, name: String) -> Bool:
-    let mut i: Int = 0
-    let nev: Int = len(st.enum_variants)
-    for _ in 0..2000:
-        if i < nev:
-            let ev: EnumVariantNames = st.enum_variants[i]
-            let mut j: Int = 0
-            let nvn: Int = len(ev.variant_names)
-            for _ in 0..2000:
-                if j < nvn:
-                    let vn: String = ev.variant_names[j]
-                    if vn == name: return true
-                    j = j + 1
-            i = i + 1
+    for i in 0..len(st.enum_variants):
+        let ev: EnumVariantNames = st.enum_variants[i]
+        for j in 0..len(ev.variant_names):
+            if ev.variant_names[j] == name: return true
     return false
 
 fn variant_index(st: LowerState, variant: String) -> Int:
-    let mut i: Int = 0
-    let nev2: Int = len(st.enum_variants)
-    for _ in 0..2000:
-        if i < nev2:
-            let ev: EnumVariantNames = st.enum_variants[i]
-            let mut j: Int = 0
-            let nvn2: Int = len(ev.variant_names)
-            for _ in 0..2000:
-                if j < nvn2:
-                    if ev.variant_names[j] == variant: return j
-                    j = j + 1
-            i = i + 1
+    for i in 0..len(st.enum_variants):
+        let ev: EnumVariantNames = st.enum_variants[i]
+        for j in 0..len(ev.variant_names):
+            if ev.variant_names[j] == variant: return j
     return 0
 
 fn enum_name_for_variant(st: LowerState, variant: String) -> String:
-    let mut i: Int = 0
-    let nev3: Int = len(st.enum_variants)
-    for _ in 0..2000:
-        if i < nev3:
-            let ev: EnumVariantNames = st.enum_variants[i]
-            let mut j: Int = 0
-            let nvn3: Int = len(ev.variant_names)
-            for _ in 0..2000:
-                if j < nvn3:
-                    let vn: String = ev.variant_names[j]
-                    if vn == variant: return ev.enum_name
-                    j = j + 1
-            i = i + 1
+    for i in 0..len(st.enum_variants):
+        let ev: EnumVariantNames = st.enum_variants[i]
+        for j in 0..len(ev.variant_names):
+            if ev.variant_names[j] == variant: return ev.enum_name
     return ""
 
 // v5.47.0 Cl.1 (Lf.4) — does the named enum have a variant with the
@@ -7514,19 +7472,11 @@ fn enum_name_for_variant(st: LowerState, variant: String) -> String:
 // first-match result; we still want to verify the hinted enum
 // actually has the variant before using it.
 fn enum_has_variant(st: LowerState, enum_name: String, variant: String) -> Bool:
-    let mut i: Int = 0
-    let nev_h: Int = len(st.enum_variants)
-    for _ in 0..2000:
-        if i < nev_h:
-            let ev: EnumVariantNames = st.enum_variants[i]
-            if ev.enum_name == enum_name:
-                let mut j: Int = 0
-                let nvn_h: Int = len(ev.variant_names)
-                for _ in 0..2000:
-                    if j < nvn_h:
-                        if ev.variant_names[j] == variant: return true
-                        j = j + 1
-            i = i + 1
+    for i in 0..len(st.enum_variants):
+        let ev: EnumVariantNames = st.enum_variants[i]
+        if ev.enum_name == enum_name:
+            for j in 0..len(ev.variant_names):
+                if ev.variant_names[j] == variant: return true
     return false
 
 fn find_impl_method(st: LowerState, type_name: String, method: String) -> Option<String>:
@@ -8820,8 +8770,129 @@ fn lower_for(st: LowerState, var_name: String, iterable: Expr, body: Block) -> L
 // While loop
 // ---------------------------------------------------------------------------
 
+// Recognize only a counted, unit-stride loop with no other effects.
+// The runtime can process a whole span or leave the index untouched.
+// In either case the original loop still performs its normal condition.
+fn vector_int_list(ty: MIRType) -> Bool:
+    if ty.kind != TK_LIST() || len(ty.args) != 1: return false
+    return ty.args[0].kind == TK_INT()
+
+fn vector_addend(update: Expr, target: String) -> Expr:
+    if expr_assign_op(update) == "+=": return expr_assign_value(update)
+    if expr_assign_op(update) != "=": return Expr::NoneLit
+    let add: Expr = expr_assign_value(update)
+    if expr_binary_op(add) != "+": return Expr::NoneLit
+    if expr_ident_name(expr_binary_left(add)) != target: return Expr::NoneLit
+    return expr_binary_right(add)
+
+fn vector_is_one(value: Expr) -> Bool:
+    if expr_kind(value) != "int_lit": return false
+    return expr_int_val(value) == 1
+
+fn vector_byte_source(read: Expr, counter: String) -> String:
+    if expr_method_name(read) != "byte_at": return ""
+    let args: List<Expr> = expr_method_args(read)
+    if len(args) != 1: return ""
+    if expr_ident_name(args[0]) != counter: return ""
+    return expr_ident_name(expr_method_obj(read))
+
+fn vector_loop_prefix(st: LowerState, cond: Expr, body: Block) -> LowerState:
+    let count: Int = len(body.stmts)
+    if count != 2 && count != 3: return st
+    if expr_binary_op(cond) != "<": return st
+    let counter: String = expr_ident_name(expr_binary_left(cond))
+    if len(counter) == 0: return st
+    let step: Expr = stmt_expr(body.stmts[count - 1])
+    if expr_ident_name(expr_assign_target(step)) != counter: return st
+    if !vector_is_one(vector_addend(step, counter)): return st
+
+    let update: Expr = stmt_expr(body.stmts[count - 2])
+    let target: Expr = expr_assign_target(update)
+    let mut operation: String = ".mn.vec.sum.u8"
+    let mut source: String = ""
+    let mut sink_name: String = ""
+    if count == 2:
+        sink_name = expr_ident_name(target)
+        if len(sink_name) == 0: return st
+        let term: Expr = vector_addend(update, sink_name)
+        if expr_kind(term) == "index":
+            if expr_ident_name(expr_index_idx(term)) != counter: return st
+            source = expr_ident_name(expr_index_obj(term))
+            operation = ".mn.vec.sum.i64"
+        else:
+            source = vector_byte_source(term, counter)
+    else:
+        let local: Stmt = body.stmts[0]
+        if stmt_kind(local) != "let": return st
+        let key: String = stmt_let_name(local)
+        source = vector_byte_source(stmt_let_value(local), counter)
+        sink_name = expr_ident_name(expr_index_obj(target))
+        if key == counter || key == source || key == sink_name: return st
+        if expr_assign_op(update) != "=": return st
+        if expr_ident_name(expr_index_idx(target)) != key: return st
+        let rhs: Expr = expr_assign_value(update)
+        if expr_binary_op(rhs) != "+": return st
+        if !vector_is_one(expr_binary_right(rhs)): return st
+        let read: Expr = expr_binary_left(rhs)
+        if expr_ident_name(expr_index_obj(read)) != sink_name: return st
+        if expr_ident_name(expr_index_idx(read)) != key: return st
+        operation = ".mn.vec.hist.u8"
+    if len(source) == 0 || len(sink_name) == 0: return st
+    if sink_name == counter || sink_name == source: return st
+
+    let stop: Expr = expr_binary_right(cond)
+    let limit_name: String = expr_ident_name(stop)
+    if len(limit_name) == 0:
+        if expr_ident_name(expr_call_callee(stop)) != "len": return st
+        // A generic len takes precedence over the builtin and may have
+        // side effects. Never move or skip those calls.
+        if len(st.generic_fns) > 0:
+            match find_generic_fn(st, "len"):
+                Some(_) => return st
+                _ => {}
+        let params: List<Expr> = expr_call_args(stop)
+        if len(params) != 1: return st
+        if expr_ident_name(params[0]) != source: return st
+    else:
+        if limit_name == sink_name || limit_name == counter: return st
+        if count == 3:
+            if stmt_let_name(body.stmts[0]) == limit_name: return st
+
+    // The two pointer arguments must refer to original local slots.
+    // This call is internal and cannot be spelled as a user function.
+    let source_slot: Option<Value> = lookup_var(st, source)
+    let out_slot: Option<Value> = lookup_var(st, sink_name)
+    let counter_slot: Option<Value> = lookup_var(st, counter)
+    let mut operands: List<Value> = []
+    match source_slot:
+        Some(src) =>:
+            if operation == ".mn.vec.sum.i64":
+                if !vector_int_list(src.ty): return st
+            else if src.ty.kind != TK_STRING(): return st
+            operands.push(src)
+        _ => return st
+    match out_slot:
+        Some(dst) =>:
+            if operation == ".mn.vec.hist.u8":
+                if !vector_int_list(dst.ty): return st
+            else if dst.ty.kind != TK_INT(): return st
+            operands.push(dst)
+        _ => return st
+    match counter_slot:
+        Some(idx) =>:
+            if idx.ty.kind != TK_INT(): return st
+            let first: LowerResult = lower_identifier(st, counter)
+            let last: LowerResult = lower_expr(first.state, stop)
+            if last.value.ty.kind != TK_INT(): return st
+            operands.push(first.value)
+            operands.push(last.value)
+            let next: LowerResult = make_value(last.state, mir_int(), "vec_next")
+            let s: LowerState = emit_instr(next.state, Instruction::Call(next.value, operation, operands))
+            return emit_instr(s, Instruction::Store(idx, next.value))
+        _ => return st
+
 fn lower_while(st: LowerState, cond: Expr, body: Block) -> LowerState:
-    let mut s: LowerState = st
+    let mut s: LowerState = vector_loop_prefix(st, cond, body)
     let entry_idx: Int = s.current_block_idx
 
     // Create blocks
@@ -15508,6 +15579,7 @@ fn borrow_instruction_safe(inst: Instruction, local_slots: List<String>) -> Bool
         // Range construction/extraction only manipulates two integers.
         let name: String = instr_call_fn(inst)
         let args: List<Value> = instr_call_args(inst)
+        if name == ".mn.vec.sum.u8" || name == ".mn.vec.sum.i64" || name == ".mn.vec.hist.u8": return true
         if name == "byte_at":
             if len(args) != 2: return false
             return args[0].ty.kind == TK_STRING() && args[1].ty.kind == TK_INT() && instr_dest(inst).ty.kind == TK_INT()
@@ -16661,6 +16733,10 @@ fn get_fn_attrs(name: String) -> String:
 fn declare_all_runtime(st: EmitState) -> EmitState:
     let mut s: EmitState = st
 
+    s = declare_runtime_fn(s, "__mn_vec_sum_u8", "i64", "ptr, i64, i64, ptr")
+    s = declare_runtime_fn(s, "__mn_vec_sum_i64", "i64", "ptr, i64, i64, ptr")
+    s = declare_runtime_fn(s, "__mn_vec_hist_u8", "i64", "ptr, i64, i64, ptr")
+
     // String runtime
     s = declare_runtime_fn(s, "__mn_sb_new", "ptr", "i64")
     s = declare_runtime_fn(s, "__mn_sb_append", "void", "ptr, " + llvm_string())
@@ -17237,9 +17313,16 @@ fn is_already_declared(st: EmitState, name: String) -> Bool:
         i = i + 1
     return false
 
+fn is_sort_int_list(ty: MIRType) -> Bool:
+    if ty.kind != TK_LIST() || len(ty.args) != 1: return false
+    return ty.args[0].kind == TK_INT()
+
 fn declare_mir_extern(st: EmitState, info: ExternFnInfo) -> EmitState:
     // Skip if already declared (avoids duplicate declarations)
     if is_already_declared(st, info.fn_name): return st
+    if info.fn_name == "__mn_sort_ints" && info.abi == "C" && len(info.param_types) == 1:
+        if is_sort_int_list(info.param_types[0]) && is_sort_int_list(info.return_type):
+            return declare_runtime_fn(st, info.fn_name, llvm_list_rt(), "ptr")
     let ret_ty: String = resolve_mir_type(info.return_type)
     // Retain every type through the join. Borrowing the first loop-local
     // string across iterations could corrupt multi-parameter declarations.
@@ -17280,6 +17363,9 @@ fn emit_mir_instruction(st: EmitState, inst: Instruction) -> EmitState:
     return emitted
 
 fn emit_mir_by_kind(st: EmitState, inst: Instruction, kind: String) -> EmitState:
+    // Keep the common scalar and memory operations in a small dispatcher.
+    // At -O0 each function sets up and drops all its ownership slots, even
+    // when returning early. Coroutine state belongs on the rare path.
     if kind == "const": return emit_const(st, instr_dest(inst), instr_const_type(inst), instr_const_val(inst))
     if kind == "copy": return emit_copy(st, instr_dest(inst), instr_copy_src(inst))
     if kind == "cast": return emit_cast(st, instr_dest(inst), instr_cast_src(inst), instr_cast_type(inst))
@@ -17295,6 +17381,11 @@ fn emit_mir_by_kind(st: EmitState, inst: Instruction, kind: String) -> EmitState
     if kind == "alloca": return emit_alloca(st, instr_dest(inst), instr_alloca_type(inst))
     if kind == "load": return emit_load(st, instr_dest(inst), instr_load_ptr(inst))
     if kind == "store": return emit_store(st, instr_store_ptr(inst), instr_store_val(inst))
+    if kind == "jump": return emit_line(st, emit_br(instr_jump_target(inst)))
+    if kind == "branch": return emit_mir_branch(st, inst)
+    return emit_remaining_instruction(st, inst, kind)
+
+fn emit_remaining_instruction(st: EmitState, inst: Instruction, kind: String) -> EmitState:
     if kind == "map_init": return emit_map_init(st, instr_dest(inst), instr_map_key_type(inst), instr_map_val_type(inst), instr_map_pairs(inst))
     if kind == "enum_init": return emit_enum_init(st, instr_dest(inst), instr_enum_type(inst), instr_enum_variant(inst), instr_enum_payload(inst))
     if kind == "enum_tag": return emit_enum_tag(st, instr_dest(inst), instr_enumtag_val(inst))
@@ -17328,8 +17419,6 @@ fn emit_mir_by_kind(st: EmitState, inst: Instruction, kind: String) -> EmitState
             s_call = emit_track_string(s_call, call_dest.name)
         return s_call
     if kind == "return": return emit_mir_return(emit_agent_cleanup(st), instr_return_val(inst))
-    if kind == "jump": return emit_line(st, emit_br(instr_jump_target(inst)))
-    if kind == "branch": return emit_mir_branch(st, inst)
     if kind == "switch": return emit_mir_switch(st, instr_switch_tag(inst), instr_switch_cases(inst), instr_switch_default(inst))
     if kind == "agent_spawn": return emit_agent_spawn(st, instr_dest(inst), instr_agent_type(inst), instr_agent_args(inst))
     if kind == "agent_send": return emit_agent_send(st, instr_agentsend_agent(inst), instr_agentsend_channel(inst), instr_agentsend_val(inst))
@@ -17361,6 +17450,9 @@ fn emit_mir_by_kind(st: EmitState, inst: Instruction, kind: String) -> EmitState
         let mut s: EmitState = st
         s.moved_locals.push(stripped)
         return s
+    return emit_coroutine_instruction(st, inst, kind)
+
+fn emit_coroutine_instruction(st: EmitState, inst: Instruction, kind: String) -> EmitState:
     // v5.5.4 Sh.4 Phase 2 — real coroutine drive.
     // Async fns now return `ptr %future` from their initial suspend
     // (see emit_mir_function).  BlockOn and AwaitSuspend must drive
@@ -19807,6 +19899,25 @@ fn is_packed_primitive(name: String) -> Bool:
 
 fn emit_mir_call(st: EmitState, dest: Value, fn_name: String, args: List<Value>) -> EmitState:
     let dn: String = dest.name
+
+    if fn_name.starts_with(".mn.vec."):
+        let mut runtime: String = "__mn_vec_sum_u8"
+        if fn_name == ".mn.vec.sum.i64": runtime = "__mn_vec_sum_i64"
+        if fn_name == ".mn.vec.hist.u8": runtime = "__mn_vec_hist_u8"
+        let span_args: String = "ptr " + args[0].name + ", i64 " + args[2].name + ", i64 " + args[3].name + ", ptr " + args[1].name
+        return emit_line(st, emit_call_ir(dn, "i64", runtime, span_args))
+
+    // The lowered call may have lost its generic element type. Only use the
+    // C ABI for the checked declaration, never a user-defined function.
+    if fn_name == "__mn_sort_ints" && len(args) == 1:
+        for line_index in 0..len(st.lines):
+            let line: String = st.lines[line_index]
+            if line.starts_with("declare void @__mn_sort_ints(ptr sret("):
+                let slot: String = dn + ".sort.input"
+                let mut sorting: EmitState = emit_line(st, "  " + slot + " = alloca " + llvm_list_rt())
+                sorting = emit_line(sorting, "  store " + llvm_list_rt() + " " + args[0].name + ", ptr " + slot)
+                sorting = emit_rt_call(sorting, dn, llvm_list_rt(), fn_name, "ptr " + slot)
+                return emit_track_list(sorting, dn)
 
     if is_packed_primitive(fn_name):
         let mut packed_args: List<String> = []
@@ -22450,9 +22561,12 @@ fn unsupported_range_flow(f: MIRFunction) -> Bool:
         for ii in 0..len(bb.instructions):
             let inst: Instruction = bb.instructions[ii]
             let kind: String = instr_kind(inst)
-            if kind == "copy" && instr_dest(inst).ty.kind == TK_RANGE(): return true
-            if kind == "load" && instr_dest(inst).ty.kind == TK_RANGE(): return true
-            if kind == "store" && instr_store_val(inst).ty.kind == TK_RANGE(): return true
+            // Logical operators eagerly evaluate both operands. Decode a
+            // value only for instruction kinds that actually carry it.
+            if kind == "copy" || kind == "load" || kind == "phi":
+                if instr_dest(inst).ty.kind == TK_RANGE(): return true
+            if kind == "store":
+                if instr_store_val(inst).ty.kind == TK_RANGE(): return true
             if kind == "return":
                 let ret: Option<Value> = instr_return_val(inst)
                 match ret:
@@ -22478,9 +22592,10 @@ fn unsupported_range_flow(f: MIRFunction) -> Bool:
                 let fields: List<FieldPair> = instr_struct_fields(inst)
                 for fi in 0..len(fields):
                     if fields[fi].val.ty.kind == TK_RANGE(): return true
-            if kind == "field_set" && instr_fieldset_val(inst).ty.kind == TK_RANGE(): return true
-            if kind == "index_set" && instr_indexset_val(inst).ty.kind == TK_RANGE(): return true
-            if kind == "phi" && instr_dest(inst).ty.kind == TK_RANGE(): return true
+            if kind == "field_set":
+                if instr_fieldset_val(inst).ty.kind == TK_RANGE(): return true
+            if kind == "index_set":
+                if instr_indexset_val(inst).ty.kind == TK_RANGE(): return true
     return false
 
 fn has_signal_handle(values: List<Value>) -> Bool:

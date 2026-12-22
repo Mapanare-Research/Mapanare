@@ -14,7 +14,8 @@ Compiles to native binaries via LLVM and WebAssembly.
 **Historical bootstrap benchmarks: ~168x faster than Python.**
 See [current native compiler measurements](docs/guides/performance.md) for workload-specific results.
 Compare [Mapanare, Rust, Rattle and C](benchmarks/cross_language/matched/README.md)
-or try the [packed numeric and image operations](docs/guides/packed.md).
+or try [automatic reductions and native sorting](docs/guides/reductions.md)
+and [packed numeric and image operations](docs/guides/packed.md).
 
 English | [Español](docs/README.es.md) | [中文版](docs/README.zh-CN.md) | [Português](docs/README.pt.md)
 
@@ -27,7 +28,7 @@ English | [Español](docs/README.es.md) | [中文版](docs/README.zh-CN.md) | [P
 [![Discord](https://img.shields.io/discord/1480688663674359810?style=for-the-badge&logo=discord&logoColor=white&label=Discord&color=5865F2)](https://discord.gg/5hpGBm3WXf)
 
 [![License](https://img.shields.io/badge/license-MIT-green.svg?style=flat-square)](LICENSE)
-[![Version](https://img.shields.io/badge/version-5.57.0-blue.svg?style=flat-square)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-5.58.0-blue.svg?style=flat-square)](CHANGELOG.md)
 [![Goldens](https://img.shields.io/badge/goldens-104_fixtures-blue.svg?style=flat-square)](tests/golden)
 [![CI](https://github.com/Mapanare-Research/Mapanare/actions/workflows/ci.yml/badge.svg?branch=dev)](https://github.com/Mapanare-Research/Mapanare/actions/workflows/ci.yml?query=branch%3Adev)
 [![GitHub Stars](https://img.shields.io/github/stars/Mapanare-Research/Mapanare?style=flat-square&color=f5c542)](https://github.com/Mapanare-Research/Mapanare/stargazers)

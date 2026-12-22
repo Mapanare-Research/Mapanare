@@ -1085,8 +1085,129 @@ fn lower_for(st: LowerState, var_name: String, iterable: Expr, body: Block) -> L
 // While loop
 // ---------------------------------------------------------------------------
 
+// Recognize only a counted, unit-stride loop with no other effects.
+// The runtime can process a whole span or leave the index untouched.
+// In either case the original loop still performs its normal condition.
+fn vector_int_list(ty: MIRType) -> Bool:
+    if ty.kind != TK_LIST() || len(ty.args) != 1: return false
+    return ty.args[0].kind == TK_INT()
+
+fn vector_addend(update: Expr, target: String) -> Expr:
+    if expr_assign_op(update) == "+=": return expr_assign_value(update)
+    if expr_assign_op(update) != "=": return Expr::NoneLit
+    let add: Expr = expr_assign_value(update)
+    if expr_binary_op(add) != "+": return Expr::NoneLit
+    if expr_ident_name(expr_binary_left(add)) != target: return Expr::NoneLit
+    return expr_binary_right(add)
+
+fn vector_is_one(value: Expr) -> Bool:
+    if expr_kind(value) != "int_lit": return false
+    return expr_int_val(value) == 1
+
+fn vector_byte_source(read: Expr, counter: String) -> String:
+    if expr_method_name(read) != "byte_at": return ""
+    let args: List<Expr> = expr_method_args(read)
+    if len(args) != 1: return ""
+    if expr_ident_name(args[0]) != counter: return ""
+    return expr_ident_name(expr_method_obj(read))
+
+fn vector_loop_prefix(st: LowerState, cond: Expr, body: Block) -> LowerState:
+    let count: Int = len(body.stmts)
+    if count != 2 && count != 3: return st
+    if expr_binary_op(cond) != "<": return st
+    let counter: String = expr_ident_name(expr_binary_left(cond))
+    if len(counter) == 0: return st
+    let step: Expr = stmt_expr(body.stmts[count - 1])
+    if expr_ident_name(expr_assign_target(step)) != counter: return st
+    if !vector_is_one(vector_addend(step, counter)): return st
+
+    let update: Expr = stmt_expr(body.stmts[count - 2])
+    let target: Expr = expr_assign_target(update)
+    let mut operation: String = ".mn.vec.sum.u8"
+    let mut source: String = ""
+    let mut sink_name: String = ""
+    if count == 2:
+        sink_name = expr_ident_name(target)
+        if len(sink_name) == 0: return st
+        let term: Expr = vector_addend(update, sink_name)
+        if expr_kind(term) == "index":
+            if expr_ident_name(expr_index_idx(term)) != counter: return st
+            source = expr_ident_name(expr_index_obj(term))
+            operation = ".mn.vec.sum.i64"
+        else:
+            source = vector_byte_source(term, counter)
+    else:
+        let local: Stmt = body.stmts[0]
+        if stmt_kind(local) != "let": return st
+        let key: String = stmt_let_name(local)
+        source = vector_byte_source(stmt_let_value(local), counter)
+        sink_name = expr_ident_name(expr_index_obj(target))
+        if key == counter || key == source || key == sink_name: return st
+        if expr_assign_op(update) != "=": return st
+        if expr_ident_name(expr_index_idx(target)) != key: return st
+        let rhs: Expr = expr_assign_value(update)
+        if expr_binary_op(rhs) != "+": return st
+        if !vector_is_one(expr_binary_right(rhs)): return st
+        let read: Expr = expr_binary_left(rhs)
+        if expr_ident_name(expr_index_obj(read)) != sink_name: return st
+        if expr_ident_name(expr_index_idx(read)) != key: return st
+        operation = ".mn.vec.hist.u8"
+    if len(source) == 0 || len(sink_name) == 0: return st
+    if sink_name == counter || sink_name == source: return st
+
+    let stop: Expr = expr_binary_right(cond)
+    let limit_name: String = expr_ident_name(stop)
+    if len(limit_name) == 0:
+        if expr_ident_name(expr_call_callee(stop)) != "len": return st
+        // A generic len takes precedence over the builtin and may have
+        // side effects. Never move or skip those calls.
+        if len(st.generic_fns) > 0:
+            match find_generic_fn(st, "len"):
+                Some(_) => return st
+                _ => {}
+        let params: List<Expr> = expr_call_args(stop)
+        if len(params) != 1: return st
+        if expr_ident_name(params[0]) != source: return st
+    else:
+        if limit_name == sink_name || limit_name == counter: return st
+        if count == 3:
+            if stmt_let_name(body.stmts[0]) == limit_name: return st
+
+    // The two pointer arguments must refer to original local slots.
+    // This call is internal and cannot be spelled as a user function.
+    let source_slot: Option<Value> = lookup_var(st, source)
+    let out_slot: Option<Value> = lookup_var(st, sink_name)
+    let counter_slot: Option<Value> = lookup_var(st, counter)
+    let mut operands: List<Value> = []
+    match source_slot:
+        Some(src) =>:
+            if operation == ".mn.vec.sum.i64":
+                if !vector_int_list(src.ty): return st
+            else if src.ty.kind != TK_STRING(): return st
+            operands.push(src)
+        _ => return st
+    match out_slot:
+        Some(dst) =>:
+            if operation == ".mn.vec.hist.u8":
+                if !vector_int_list(dst.ty): return st
+            else if dst.ty.kind != TK_INT(): return st
+            operands.push(dst)
+        _ => return st
+    match counter_slot:
+        Some(idx) =>:
+            if idx.ty.kind != TK_INT(): return st
+            let first: LowerResult = lower_identifier(st, counter)
+            let last: LowerResult = lower_expr(first.state, stop)
+            if last.value.ty.kind != TK_INT(): return st
+            operands.push(first.value)
+            operands.push(last.value)
+            let next: LowerResult = make_value(last.state, mir_int(), "vec_next")
+            let s: LowerState = emit_instr(next.state, Instruction::Call(next.value, operation, operands))
+            return emit_instr(s, Instruction::Store(idx, next.value))
+        _ => return st
+
 fn lower_while(st: LowerState, cond: Expr, body: Block) -> LowerState:
-    let mut s: LowerState = st
+    let mut s: LowerState = vector_loop_prefix(st, cond, body)
     let entry_idx: Int = s.current_block_idx
 
     // Create blocks

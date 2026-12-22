@@ -16,6 +16,7 @@ The root (entry) module's symbols are NOT mangled.
 from __future__ import annotations
 
 import copy
+import hashlib
 import os
 from dataclasses import dataclass, field
 from typing import Any
@@ -706,7 +707,13 @@ def compile_multi_module_mir(
         with open(filepath, encoding="utf-8") as f:
             dep_source = f.read()
 
-        dep_ast = parse(dep_source, filename=filepath)
+        # The resolver parsed and checked this dependency, including
+        # annotations such as trait dispatch. A caller may reuse its resolver
+        # across edits, so never reuse an AST for different file contents.
+        if resolved.source_hash == hashlib.sha256(dep_source.encode("utf-8")).hexdigest():
+            dep_ast = resolved.program
+        else:
+            dep_ast = parse(dep_source, filename=filepath)
         dep_module_name = os.path.splitext(os.path.basename(filepath))[0]
         dep_mir = build_mir(
             dep_ast,

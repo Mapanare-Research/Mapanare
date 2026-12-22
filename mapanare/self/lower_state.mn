@@ -170,13 +170,10 @@ fn lower_pop_scope(st: LowerState) -> LowerState:
         // Truncate vars back to the saved length
         // (removes variables defined in the inner scope)
         let mut restored: List<VarInfo> = []
-        let mut i: Int = 0
         let nv: Int = len(st.vars)
-        for _ in 0..2000:
-            if i < saved_len:
-                if i < nv:
-                    restored.push(st.vars[i])
-                    i = i + 1
+        for i in 0..saved_len:
+            if i >= nv: break
+            restored.push(st.vars[i])
         new_st.vars = restored
     new_st
 
@@ -233,78 +230,40 @@ fn is_struct_name(st: LowerState, name: String) -> Bool:
     return false
 
 fn get_struct_field_names(st: LowerState, name: String) -> List<String>:
-    let mut i: Int = 0
-    let nsf: Int = len(st.struct_fields)
-    for _ in 0..2000:
-        if i < nsf:
-            let sf: StructFieldInfo = st.struct_fields[i]
-            if sf.name == name: return sf.field_names
-            i = i + 1
+    for i in 0..len(st.struct_fields):
+        let sf: StructFieldInfo = st.struct_fields[i]
+        if sf.name == name: return sf.field_names
     let empty: List<String> = []
     return empty
 
 fn is_variant_of_enum(st: LowerState, enum_name: String, variant: String) -> Bool:
-    let mut i: Int = 0
-    let nev0: Int = len(st.enum_variants)
-    for _ in 0..2000:
-        if i < nev0:
-            let ev: EnumVariantNames = st.enum_variants[i]
-            if ev.enum_name == enum_name:
-                let mut j: Int = 0
-                let nvn0: Int = len(ev.variant_names)
-                for _ in 0..2000:
-                    if j < nvn0:
-                        if ev.variant_names[j] == variant: return true
-                        j = j + 1
-                return false
-            i = i + 1
+    for i in 0..len(st.enum_variants):
+        let ev: EnumVariantNames = st.enum_variants[i]
+        if ev.enum_name == enum_name:
+            for j in 0..len(ev.variant_names):
+                if ev.variant_names[j] == variant: return true
+            return false
     return false
 
 fn is_enum_variant(st: LowerState, name: String) -> Bool:
-    let mut i: Int = 0
-    let nev: Int = len(st.enum_variants)
-    for _ in 0..2000:
-        if i < nev:
-            let ev: EnumVariantNames = st.enum_variants[i]
-            let mut j: Int = 0
-            let nvn: Int = len(ev.variant_names)
-            for _ in 0..2000:
-                if j < nvn:
-                    let vn: String = ev.variant_names[j]
-                    if vn == name: return true
-                    j = j + 1
-            i = i + 1
+    for i in 0..len(st.enum_variants):
+        let ev: EnumVariantNames = st.enum_variants[i]
+        for j in 0..len(ev.variant_names):
+            if ev.variant_names[j] == name: return true
     return false
 
 fn variant_index(st: LowerState, variant: String) -> Int:
-    let mut i: Int = 0
-    let nev2: Int = len(st.enum_variants)
-    for _ in 0..2000:
-        if i < nev2:
-            let ev: EnumVariantNames = st.enum_variants[i]
-            let mut j: Int = 0
-            let nvn2: Int = len(ev.variant_names)
-            for _ in 0..2000:
-                if j < nvn2:
-                    if ev.variant_names[j] == variant: return j
-                    j = j + 1
-            i = i + 1
+    for i in 0..len(st.enum_variants):
+        let ev: EnumVariantNames = st.enum_variants[i]
+        for j in 0..len(ev.variant_names):
+            if ev.variant_names[j] == variant: return j
     return 0
 
 fn enum_name_for_variant(st: LowerState, variant: String) -> String:
-    let mut i: Int = 0
-    let nev3: Int = len(st.enum_variants)
-    for _ in 0..2000:
-        if i < nev3:
-            let ev: EnumVariantNames = st.enum_variants[i]
-            let mut j: Int = 0
-            let nvn3: Int = len(ev.variant_names)
-            for _ in 0..2000:
-                if j < nvn3:
-                    let vn: String = ev.variant_names[j]
-                    if vn == variant: return ev.enum_name
-                    j = j + 1
-            i = i + 1
+    for i in 0..len(st.enum_variants):
+        let ev: EnumVariantNames = st.enum_variants[i]
+        for j in 0..len(ev.variant_names):
+            if ev.variant_names[j] == variant: return ev.enum_name
     return ""
 
 // v5.47.0 Cl.1 (Lf.4) — does the named enum have a variant with the
@@ -313,19 +272,11 @@ fn enum_name_for_variant(st: LowerState, variant: String) -> String:
 // first-match result; we still want to verify the hinted enum
 // actually has the variant before using it.
 fn enum_has_variant(st: LowerState, enum_name: String, variant: String) -> Bool:
-    let mut i: Int = 0
-    let nev_h: Int = len(st.enum_variants)
-    for _ in 0..2000:
-        if i < nev_h:
-            let ev: EnumVariantNames = st.enum_variants[i]
-            if ev.enum_name == enum_name:
-                let mut j: Int = 0
-                let nvn_h: Int = len(ev.variant_names)
-                for _ in 0..2000:
-                    if j < nvn_h:
-                        if ev.variant_names[j] == variant: return true
-                        j = j + 1
-            i = i + 1
+    for i in 0..len(st.enum_variants):
+        let ev: EnumVariantNames = st.enum_variants[i]
+        if ev.enum_name == enum_name:
+            for j in 0..len(ev.variant_names):
+                if ev.variant_names[j] == variant: return true
     return false
 
 fn find_impl_method(st: LowerState, type_name: String, method: String) -> Option<String>:

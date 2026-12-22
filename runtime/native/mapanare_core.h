@@ -236,6 +236,11 @@ typedef struct MnList {
     int64_t managed;      /* 1 if data was allocated via mn_list_alloc_buf (COW header present) */
 } MnList;
 
+/* Guarded loop reductions return the next scalar index. */
+MN_EXPORT int64_t __mn_vec_sum_u8(const MnString *s, int64_t i, int64_t end, int64_t *acc);
+MN_EXPORT int64_t __mn_vec_sum_i64(const MnList *xs, int64_t i, int64_t end, int64_t *acc);
+MN_EXPORT int64_t __mn_vec_hist_u8(const MnString *s, int64_t i, int64_t end, MnList *bins);
+
 /** Split `s` by `delim`. Returns a List<String>. */
 MN_EXPORT MnList __mn_str_split(MnString s, MnString delim);
 
@@ -244,6 +249,10 @@ MN_EXPORT MnString __mn_str_join(MnString sep, MnList *parts);
 
 /** Create an empty list for elements of `elem_size` bytes. */
 MN_EXPORT MnList __mn_list_new(int64_t elem_size);
+
+/** Sort signed 64-bit integers in ascending order. Borrow the source and
+ * return a fresh managed list, including when the input is already sorted. */
+MN_EXPORT MnList __mn_sort_ints(const MnList *values);
 
 /** Opt-in element ownership. copy constructs an independently owned value in
  *  uninitialized dst from borrowed src; drop destroys one owned value. Both

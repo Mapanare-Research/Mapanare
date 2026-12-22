@@ -10,7 +10,6 @@ import sys
 import tempfile
 from collections.abc import Callable
 from functools import lru_cache
-from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 from typing import Any
 
@@ -40,12 +39,15 @@ from mapanare.semantic import SemanticErrors, check_or_raise
 from mapanare.targets import get_target, host_target_name, list_targets
 
 _VERSION_FILE = Path(__file__).resolve().parent.parent / "VERSION"
-try:
-    __version__ = (
-        _VERSION_FILE.read_text().strip() if _VERSION_FILE.exists() else version("mapanare")
-    )
-except PackageNotFoundError:
-    __version__ = "unknown"
+if _VERSION_FILE.exists():
+    __version__ = _VERSION_FILE.read_text().strip()
+else:
+    from importlib.metadata import PackageNotFoundError, version
+
+    try:
+        __version__ = version("mapanare")
+    except PackageNotFoundError:
+        __version__ = "unknown"
 
 
 # v5.31.0 Bn.1: subcommands that don't compile or execute Mapanare code never
@@ -428,7 +430,9 @@ def _compile_to_llvm_ir(
         return compile_multi_module_mir(
             root_source=source,
             root_file=filename,
-            root_program=ast if ffi_mode else None,
+            # Reuse the parsed root for normal builds as well as FFI builds.
+            # Imported modules still go through the current resolver.
+            root_program=ast,
             opt_level=opt_level.value,
             target_name=target_name,
             debug=debug,

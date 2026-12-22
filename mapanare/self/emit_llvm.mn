@@ -113,6 +113,7 @@ fn borrow_instruction_safe(inst: Instruction, local_slots: List<String>) -> Bool
         // Range construction/extraction only manipulates two integers.
         let name: String = instr_call_fn(inst)
         let args: List<Value> = instr_call_args(inst)
+        if name == ".mn.vec.sum.u8" || name == ".mn.vec.sum.i64" || name == ".mn.vec.hist.u8": return true
         if name == "byte_at":
             if len(args) != 2: return false
             return args[0].ty.kind == TK_STRING() && args[1].ty.kind == TK_INT() && instr_dest(inst).ty.kind == TK_INT()
@@ -1266,6 +1267,10 @@ fn get_fn_attrs(name: String) -> String:
 fn declare_all_runtime(st: EmitState) -> EmitState:
     let mut s: EmitState = st
 
+    s = declare_runtime_fn(s, "__mn_vec_sum_u8", "i64", "ptr, i64, i64, ptr")
+    s = declare_runtime_fn(s, "__mn_vec_sum_i64", "i64", "ptr, i64, i64, ptr")
+    s = declare_runtime_fn(s, "__mn_vec_hist_u8", "i64", "ptr, i64, i64, ptr")
+
     // String runtime
     s = declare_runtime_fn(s, "__mn_sb_new", "ptr", "i64")
     s = declare_runtime_fn(s, "__mn_sb_append", "void", "ptr, " + llvm_string())
@@ -1842,9 +1847,16 @@ fn is_already_declared(st: EmitState, name: String) -> Bool:
         i = i + 1
     return false
 
+fn is_sort_int_list(ty: MIRType) -> Bool:
+    if ty.kind != TK_LIST() || len(ty.args) != 1: return false
+    return ty.args[0].kind == TK_INT()
+
 fn declare_mir_extern(st: EmitState, info: ExternFnInfo) -> EmitState:
     // Skip if already declared (avoids duplicate declarations)
     if is_already_declared(st, info.fn_name): return st
+    if info.fn_name == "__mn_sort_ints" && info.abi == "C" && len(info.param_types) == 1:
+        if is_sort_int_list(info.param_types[0]) && is_sort_int_list(info.return_type):
+            return declare_runtime_fn(st, info.fn_name, llvm_list_rt(), "ptr")
     let ret_ty: String = resolve_mir_type(info.return_type)
     // Retain every type through the join. Borrowing the first loop-local
     // string across iterations could corrupt multi-parameter declarations.
@@ -1885,6 +1897,9 @@ fn emit_mir_instruction(st: EmitState, inst: Instruction) -> EmitState:
     return emitted
 
 fn emit_mir_by_kind(st: EmitState, inst: Instruction, kind: String) -> EmitState:
+    // Keep the common scalar and memory operations in a small dispatcher.
+    // At -O0 each function sets up and drops all its ownership slots, even
+    // when returning early. Coroutine state belongs on the rare path.
     if kind == "const": return emit_const(st, instr_dest(inst), instr_const_type(inst), instr_const_val(inst))
     if kind == "copy": return emit_copy(st, instr_dest(inst), instr_copy_src(inst))
     if kind == "cast": return emit_cast(st, instr_dest(inst), instr_cast_src(inst), instr_cast_type(inst))
@@ -1900,6 +1915,11 @@ fn emit_mir_by_kind(st: EmitState, inst: Instruction, kind: String) -> EmitState
     if kind == "alloca": return emit_alloca(st, instr_dest(inst), instr_alloca_type(inst))
     if kind == "load": return emit_load(st, instr_dest(inst), instr_load_ptr(inst))
     if kind == "store": return emit_store(st, instr_store_ptr(inst), instr_store_val(inst))
+    if kind == "jump": return emit_line(st, emit_br(instr_jump_target(inst)))
+    if kind == "branch": return emit_mir_branch(st, inst)
+    return emit_remaining_instruction(st, inst, kind)
+
+fn emit_remaining_instruction(st: EmitState, inst: Instruction, kind: String) -> EmitState:
     if kind == "map_init": return emit_map_init(st, instr_dest(inst), instr_map_key_type(inst), instr_map_val_type(inst), instr_map_pairs(inst))
     if kind == "enum_init": return emit_enum_init(st, instr_dest(inst), instr_enum_type(inst), instr_enum_variant(inst), instr_enum_payload(inst))
     if kind == "enum_tag": return emit_enum_tag(st, instr_dest(inst), instr_enumtag_val(inst))
@@ -1933,8 +1953,6 @@ fn emit_mir_by_kind(st: EmitState, inst: Instruction, kind: String) -> EmitState
             s_call = emit_track_string(s_call, call_dest.name)
         return s_call
     if kind == "return": return emit_mir_return(emit_agent_cleanup(st), instr_return_val(inst))
-    if kind == "jump": return emit_line(st, emit_br(instr_jump_target(inst)))
-    if kind == "branch": return emit_mir_branch(st, inst)
     if kind == "switch": return emit_mir_switch(st, instr_switch_tag(inst), instr_switch_cases(inst), instr_switch_default(inst))
     if kind == "agent_spawn": return emit_agent_spawn(st, instr_dest(inst), instr_agent_type(inst), instr_agent_args(inst))
     if kind == "agent_send": return emit_agent_send(st, instr_agentsend_agent(inst), instr_agentsend_channel(inst), instr_agentsend_val(inst))
@@ -1966,6 +1984,9 @@ fn emit_mir_by_kind(st: EmitState, inst: Instruction, kind: String) -> EmitState
         let mut s: EmitState = st
         s.moved_locals.push(stripped)
         return s
+    return emit_coroutine_instruction(st, inst, kind)
+
+fn emit_coroutine_instruction(st: EmitState, inst: Instruction, kind: String) -> EmitState:
     // v5.5.4 Sh.4 Phase 2 — real coroutine drive.
     // Async fns now return `ptr %future` from their initial suspend
     // (see emit_mir_function).  BlockOn and AwaitSuspend must drive
@@ -4412,6 +4433,25 @@ fn is_packed_primitive(name: String) -> Bool:
 
 fn emit_mir_call(st: EmitState, dest: Value, fn_name: String, args: List<Value>) -> EmitState:
     let dn: String = dest.name
+
+    if fn_name.starts_with(".mn.vec."):
+        let mut runtime: String = "__mn_vec_sum_u8"
+        if fn_name == ".mn.vec.sum.i64": runtime = "__mn_vec_sum_i64"
+        if fn_name == ".mn.vec.hist.u8": runtime = "__mn_vec_hist_u8"
+        let span_args: String = "ptr " + args[0].name + ", i64 " + args[2].name + ", i64 " + args[3].name + ", ptr " + args[1].name
+        return emit_line(st, emit_call_ir(dn, "i64", runtime, span_args))
+
+    // The lowered call may have lost its generic element type. Only use the
+    // C ABI for the checked declaration, never a user-defined function.
+    if fn_name == "__mn_sort_ints" && len(args) == 1:
+        for line_index in 0..len(st.lines):
+            let line: String = st.lines[line_index]
+            if line.starts_with("declare void @__mn_sort_ints(ptr sret("):
+                let slot: String = dn + ".sort.input"
+                let mut sorting: EmitState = emit_line(st, "  " + slot + " = alloca " + llvm_list_rt())
+                sorting = emit_line(sorting, "  store " + llvm_list_rt() + " " + args[0].name + ", ptr " + slot)
+                sorting = emit_rt_call(sorting, dn, llvm_list_rt(), fn_name, "ptr " + slot)
+                return emit_track_list(sorting, dn)
 
     if is_packed_primitive(fn_name):
         let mut packed_args: List<String> = []
@@ -7055,9 +7095,12 @@ fn unsupported_range_flow(f: MIRFunction) -> Bool:
         for ii in 0..len(bb.instructions):
             let inst: Instruction = bb.instructions[ii]
             let kind: String = instr_kind(inst)
-            if kind == "copy" && instr_dest(inst).ty.kind == TK_RANGE(): return true
-            if kind == "load" && instr_dest(inst).ty.kind == TK_RANGE(): return true
-            if kind == "store" && instr_store_val(inst).ty.kind == TK_RANGE(): return true
+            // Logical operators eagerly evaluate both operands. Decode a
+            // value only for instruction kinds that actually carry it.
+            if kind == "copy" || kind == "load" || kind == "phi":
+                if instr_dest(inst).ty.kind == TK_RANGE(): return true
+            if kind == "store":
+                if instr_store_val(inst).ty.kind == TK_RANGE(): return true
             if kind == "return":
                 let ret: Option<Value> = instr_return_val(inst)
                 match ret:
@@ -7083,9 +7126,10 @@ fn unsupported_range_flow(f: MIRFunction) -> Bool:
                 let fields: List<FieldPair> = instr_struct_fields(inst)
                 for fi in 0..len(fields):
                     if fields[fi].val.ty.kind == TK_RANGE(): return true
-            if kind == "field_set" && instr_fieldset_val(inst).ty.kind == TK_RANGE(): return true
-            if kind == "index_set" && instr_indexset_val(inst).ty.kind == TK_RANGE(): return true
-            if kind == "phi" && instr_dest(inst).ty.kind == TK_RANGE(): return true
+            if kind == "field_set":
+                if instr_fieldset_val(inst).ty.kind == TK_RANGE(): return true
+            if kind == "index_set":
+                if instr_indexset_val(inst).ty.kind == TK_RANGE(): return true
     return false
 
 fn has_signal_handle(values: List<Value>) -> Bool:

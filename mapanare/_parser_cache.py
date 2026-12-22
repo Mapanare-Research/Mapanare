@@ -17,6 +17,50 @@ from lark.grammar import Rule
 from lark.lexer import TerminalDef
 
 
+def _compact_states(table: dict[str, Any]) -> None:
+    """Represent shifts by destination, reductions by complemented rule ID."""
+    # Lark's integer parser numbers both states and symbols densely from zero.
+    # Keep the column order within each row for identical diagnostics.
+    tokens = table["tokens"]
+    states = table["states"]
+    table["tokens"] = [tokens[i] for i in range(len(tokens))]
+    table["states"] = [
+        [list(row), [~arg["@"] if reduce else arg for reduce, arg in row.values()]]
+        for row in (states[i] for i in range(len(states)))
+    ]
+
+
+class _CompactLALR:
+    """Lark loader plug-in for the compact table only. Lark still owns parsing."""
+
+    @staticmethod
+    def deserialize(
+        data: dict[str, Any], memo: dict[int, Any], callbacks: Any, debug: bool = False
+    ) -> Any:
+        # Keep private implementation dependencies inside the cache-miss guard.
+        from lark.parsers.lalr_analysis import IntParseTable, Reduce, Shift
+        from lark.parsers.lalr_parser import LALR_Parser, _Parser
+
+        # Share one immutable action pair per target. For the Mapanare grammar
+        # this avoids over 33,000 deserializations of memoized rule references.
+        rows = data["states"]
+        actions: dict[int, tuple[Any, int | Rule]] = {i: (Shift, i) for i in range(len(rows))}
+        actions.update({~i: (Reduce, rule) for i, rule in memo.items() if isinstance(rule, Rule)})
+        token = data["tokens"].__getitem__
+        action = actions.__getitem__
+        states = {
+            i: dict(zip(map(token, keys), map(action, codes), strict=True))
+            for i, (keys, codes) in enumerate(rows)
+        }
+        # Lark's untyped constructor returns the same table as its stock loader.
+        new_table = cast(Any, IntParseTable)
+        table = new_table(states, data["start_states"], data["end_states"])
+        parser = LALR_Parser.__new__(LALR_Parser)
+        parser._parse_table = table
+        parser.parser = _Parser(table, callbacks, debug)
+        return parser
+
+
 def _cache_path() -> Path | None:
     """Keep parser tables outside projects and shared temporary directories."""
     if os.environ.get("MAPANARE_NO_PARSER_CACHE"):
@@ -50,13 +94,13 @@ def _read_table(path: Path, key: bytes, transformer: Transformer[Any, Any]) -> L
         if checksum != hashlib.sha256(key + payload).hexdigest().encode("ascii"):
             return None
         data, memo = json.loads(payload)
-        # JSON stringifies integer dictionary keys. Restore the two maps
-        # looked up by integer IDs during Lark's deserialization.
-        table = data["parser"]["parser"]
-        table["states"] = {int(k): v for k, v in table["states"].items()}
+        # JSON stringifies the integer keys in Lark's rule and terminal memo.
         memo = {int(k): v for k, v in memo.items()}
         load = getattr(Lark, "_load_from_dict")
-        return cast(Lark, load(data, memo, transformer=transformer))
+        return cast(
+            Lark,
+            load(data, memo, transformer=transformer, _plugins={"LALR_Parser": _CompactLALR}),
+        )
     except Exception:
         # An unreadable, damaged or incompatible table is always a cache miss.
         return None
@@ -68,6 +112,7 @@ def _save_table(path: Path, key: bytes, parser: Lark) -> None:
         # Lark's native disk cache uses pickle. Use the JSON representation
         # from lark.tools.serialize and bind fresh compiler callbacks on load.
         data, memo = parser.memo_serialize([TerminalDef, Rule])
+        _compact_states(data["parser"]["parser"])
         # Lark can expose the live options dict here. Keep it intact.
         data["options"] = {k: v for k, v in data["options"].items() if k != "transformer"}
         payload = json.dumps([data, memo], separators=(",", ":")).encode("utf-8")
@@ -91,7 +136,7 @@ def build_parser(grammar: str, transformer: Transformer[Any, Any]) -> Lark:
     # Imported grammars would also depend on files outside the source string.
     if path is None or "%import" in grammar:
         return Lark(grammar, parser="lalr", transformer=transformer)
-    version = f"lalr-v1:{lark.__version__}:{sys.version_info[:2]}:"
+    version = f"lalr-compact-v1:{lark.__version__}:{sys.version_info[:2]}:"
     key = hashlib.sha256((version + grammar).encode("utf-8")).digest()
     parser = _read_table(path, key, transformer)
     if parser is not None:

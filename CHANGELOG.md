@@ -7,6 +7,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [5.58.0] - 2026-12-22
+
+### Added
+
+- Both LLVM compilers recognize [counted reductions](docs/guides/reductions.md)
+  over bytes and integer lists. They preserve the original loop when a
+  range or buffer fails the runtime checks.
+- [`sort_ints`](stdlib/sort.mn) returns a fresh, stable ascending sort of a
+  signed integer list. Both compilers share the same native implementation.
+- The [matched benchmark suite](benchmarks/cross_language/matched/README.md)
+  measures library sorting separately from the original merge-sort loop.
+
+### Changed
+
+- Bootstrap uses a compact grammar cache and reuses already parsed
+  modules when their source is unchanged. The native compiler scans
+  identifiers in a single pass and skips unnecessary work when looking
+  up types, dispatching instructions and checking range ownership.
+
+### Fixed
+
+- Optimized bootstrap code retains ownership of a file buffer when a
+  read-only integer reduction calls the built-in `byte_at` in a loop.
+
 ## [5.57.0] - 2026-12-22
 
 ### Added

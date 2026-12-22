@@ -40,6 +40,29 @@ _PACKED_READERS: dict[str, tuple[tuple[TypeKind, ...], TypeKind]] = {
 }
 
 
+def _borrows_byte_loop(fn: MIRFunction) -> bool:
+    """Keep ownership in the caller for read-only loops over String bytes."""
+    if fn.is_async or len(fn.blocks) < 2 or fn.return_type.kind != TypeKind.INT:
+        return False
+    if not any(p.ty.kind == TypeKind.STRING for p in fn.params):
+        return False
+    if not all(_read_type(p.ty) for p in fn.params):
+        return False
+    reads_bytes = False
+    for block in fn.blocks:
+        for inst in block.instructions:
+            if isinstance(inst, Call) and inst.fn_name == "byte_at":
+                if (
+                    tuple(a.ty.kind for a in inst.args) != (TypeKind.STRING, TypeKind.INT)
+                    or inst.dest.ty.kind != TypeKind.INT
+                ):
+                    return False
+                reads_bytes = True
+            elif isinstance(inst, IndexSet) or not _instruction_borrows(inst):
+                return False
+    return reads_bytes
+
+
 def runtime_wrapper_borrowers(module: MIRModule) -> set[str]:
     """Recognize direct forwarding wrappers only after module symbol resolution."""
     signatures = {
@@ -58,6 +81,9 @@ def runtime_wrapper_borrowers(module: MIRModule) -> set[str]:
 
     borrowers: set[str] = set()
     for fn in module.functions:
+        if "byte_at" in signatures and _borrows_byte_loop(fn):
+            borrowers.add(fn.name)
+            continue
         if fn.is_async or len(fn.blocks) != 1 or len(fn.blocks[0].instructions) != 2:
             continue
         call, result = fn.blocks[0].instructions

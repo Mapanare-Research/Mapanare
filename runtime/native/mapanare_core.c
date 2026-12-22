@@ -1552,6 +1552,78 @@ MN_EXPORT MnList __mn_list_new(int64_t elem_size) {
     return list;
 }
 
+/* Sort a private array of signed 64-bit integers. Constant digits do not
+ * need a pass. Flip the sign bit in the last digit for signed ordering. */
+static void mn_radix_sort_ints(int64_t *data, size_t count) {
+    size_t first = 1;
+    while (first < count && data[first - 1] <= data[first]) ++first;
+    if (first == count) return;
+
+    if (count <= 32) {
+        /* Keep the ordered prefix and avoid allocating a second buffer. */
+        for (size_t i = first; i < count; ++i) {
+            int64_t key = data[i];
+            size_t j = i;
+            while (j && data[j - 1] > key) {
+                data[j] = data[j - 1];
+                --j;
+            }
+            data[j] = key;
+        }
+        return;
+    }
+
+    uint64_t varying = 0;
+    for (size_t i = 1; i < count; ++i)
+        varying |= (uint64_t)data[i] ^ (uint64_t)data[0];
+
+    const size_t bytes = count * sizeof(*data);
+    int64_t *scratch = (int64_t *)__mn_alloc((int64_t)bytes);
+    int64_t *src = data, *dst = scratch;
+    for (unsigned shift = 0; shift < 64; shift += 8) {
+        if (((varying >> shift) & 255) == 0) continue;
+        const unsigned flip = shift == 56 ? 128 : 0;
+        size_t positions[256] = {0};
+        for (size_t i = 0; i < count; ++i) {
+            unsigned digit = ((uint64_t)src[i] >> shift) & 255;
+            ++positions[digit ^ flip];
+        }
+        size_t start = 0;
+        for (size_t k = 0; k < 256; ++k) {
+            size_t frequency = positions[k];
+            positions[k] = start;
+            start += frequency;
+        }
+        /* Forward scatter preserves the order of previously sorted digits. */
+        for (size_t i = 0; i < count; ++i) {
+            unsigned digit = ((uint64_t)src[i] >> shift) & 255;
+            dst[positions[digit ^ flip]++] = src[i];
+        }
+        int64_t *swap = src;
+        src = dst;
+        dst = swap;
+    }
+    if (src != data) memcpy(data, src, bytes);
+    __mn_free(scratch);
+}
+
+MN_EXPORT MnList __mn_sort_ints(const MnList *values) {
+    MnList sorted = __mn_list_new(sizeof(int64_t));
+    if (!values || !values->data || values->elem_size != sizeof(int64_t) ||
+        values->len <= 0 || values->len > values->cap ||
+        (uint64_t)values->len > (SIZE_MAX - MN_LIST_HEADER_SIZE) / sizeof(int64_t) ||
+        values->len > (INT64_MAX - MN_LIST_HEADER_SIZE) / (int64_t)sizeof(int64_t))
+        return sorted;
+
+    sorted.len = sorted.cap = values->len;
+    sorted.data = mn_list_alloc_buf(sorted.cap, sorted.elem_size);
+    sorted.managed = 1;
+    size_t count = (size_t)sorted.len;
+    memcpy(sorted.data, values->data, count * sizeof(int64_t));
+    mn_radix_sort_ints((int64_t *)sorted.data, count);
+    return sorted;
+}
+
 static void mn_list_grow(MnList *list) {
 #ifdef MN_PROFILE_MEM
     atomic_fetch_add_explicit(&mn_grow_count, 1, memory_order_relaxed);
@@ -1731,6 +1803,90 @@ MN_EXPORT void __mn_debug_str(MnString s) {
 MN_EXPORT void __mn_debug_list(MnList list) {
     fprintf(stderr, "[DEBUG] list data=%p len=%ld cap=%ld esz=%ld\n",
             (void*)list.data, (long)list.len, (long)list.cap, (long)list.elem_size);
+}
+
+/* Auto-vectorized reductions. Each helper returns the first unprocessed
+ * index. A rejected span leaves every output untouched so the existing
+ * loop executes with its original bounds checks and ownership semantics. */
+static int mn_vector_span(int64_t i, int64_t end, uint64_t len) {
+    return i >= 0 && end >= i && end - i >= 32 && (uint64_t)end <= len;
+}
+
+MN_EXPORT int64_t __mn_vec_sum_u8(const MnString *s, int64_t i, int64_t end, int64_t *acc) {
+    if (!s->data || !mn_vector_span(i, end, s->len)) return i;
+    const uint8_t *p = (const uint8_t *)s->data;
+    uint64_t sum = (uint64_t)*acc;
+#if MN_PACKED_SSE2
+    __m128i lanes = _mm_setzero_si128();
+    for (; end - i >= 16; i += 16) {
+        __m128i v = _mm_loadu_si128((const __m128i *)(p + i));
+        lanes = _mm_add_epi64(lanes, _mm_sad_epu8(v, _mm_setzero_si128()));
+    }
+    uint64_t pair[2];
+    _mm_storeu_si128((__m128i *)pair, lanes);
+    sum += pair[0] + pair[1];
+#endif
+    for (; i < end; ++i) sum += p[i];
+    memcpy(acc, &sum, sizeof(sum));
+    return end;
+}
+
+MN_EXPORT int64_t __mn_vec_sum_i64(const MnList *xs, int64_t i, int64_t end, int64_t *acc) {
+    if (!xs->data || xs->elem_size != 8 || xs->len < 0 ||
+        !mn_vector_span(i, end, (uint64_t)xs->len)) return i;
+    const char *p = xs->data;
+    uint64_t sum = (uint64_t)*acc;
+#if MN_PACKED_SSE2
+    __m128i lanes = _mm_setzero_si128();
+    for (; end - i >= 2; i += 2)
+        lanes = _mm_add_epi64(lanes, _mm_loadu_si128((const __m128i *)(p + i * 8)));
+    uint64_t pair[2];
+    _mm_storeu_si128((__m128i *)pair, lanes);
+    sum += pair[0] + pair[1];
+#endif
+    for (; i < end; ++i) {
+        uint64_t value;
+        memcpy(&value, p + i * 8, sizeof(value));
+        sum += value;
+    }
+    memcpy(acc, &sum, sizeof(sum));
+    return end;
+}
+
+MN_EXPORT int64_t __mn_vec_hist_u8(const MnString *s, int64_t i, int64_t end, MnList *bins) {
+    if (!s->data || !mn_vector_span(i, end, s->len) || end - i < 1024 ||
+        bins->len < 256 || bins->elem_size != 8 || bins->managed != 1) return i;
+    int64_t *rc = mn_list_rc(bins);
+    if (!rc || __atomic_load_n(rc, __ATOMIC_ACQUIRE) != 1) return i;
+
+    /* Independent tables break dependencies on repeated bytes. Fold
+     * adjacent bins in parallel, preserving the user's initial counts. */
+    const uint8_t *p = (const uint8_t *)s->data;
+    uint64_t local[4][256] = {{0}};
+    for (; end - i >= 4; i += 4) {
+        ++local[0][p[i]];
+        ++local[1][p[i + 1]];
+        ++local[2][p[i + 2]];
+        ++local[3][p[i + 3]];
+    }
+    for (; i < end; ++i) ++local[0][p[i]];
+#if MN_PACKED_SSE2
+    for (int j = 0; j < 256; j += 2) {
+        __m128i *dst = (__m128i *)(bins->data + j * 8);
+        __m128i total = _mm_loadu_si128(dst);
+        for (int k = 0; k < 4; ++k)
+            total = _mm_add_epi64(total, _mm_loadu_si128((const __m128i *)&local[k][j]));
+        _mm_storeu_si128(dst, total);
+    }
+#else
+    for (int j = 0; j < 256; ++j) {
+        uint64_t total;
+        memcpy(&total, bins->data + j * 8, sizeof(total));
+        for (int k = 0; k < 4; ++k) total += local[k][j];
+        memcpy(bins->data + j * 8, &total, sizeof(total));
+    }
+#endif
+    return end;
 }
 
 MN_EXPORT int64_t __mn_list_len(MnList *list) {
