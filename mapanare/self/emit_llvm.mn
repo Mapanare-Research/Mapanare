@@ -109,10 +109,13 @@ fn borrow_instruction_safe(inst: Instruction, local_slots: List<String>) -> Bool
     if kind == "cast":
         return borrow_scalar_type(instr_dest(inst).ty) && borrow_scalar_type(instr_cast_src(inst).ty) && borrow_scalar_type(instr_cast_type(inst))
     if kind == "call":
-        // len(String/List) borrows; range construction/extraction only manipulates
-        // two integers. No other runtime or user calls are proven here.
+        // len and the checked byte load only inspect their inputs.
+        // Range construction/extraction only manipulates two integers.
         let name: String = instr_call_fn(inst)
         let args: List<Value> = instr_call_args(inst)
+        if name == "byte_at":
+            if len(args) != 2: return false
+            return args[0].ty.kind == TK_STRING() && args[1].ty.kind == TK_INT() && instr_dest(inst).ty.kind == TK_INT()
         if name == "len":
             if len(args) != 1: return false
             let arg_kind: Int = args[0].ty.kind
@@ -139,8 +142,56 @@ fn borrow_instruction_safe(inst: Instruction, local_slots: List<String>) -> Bool
     if kind == "switch": return borrow_scalar_type(instr_switch_tag(inst).ty)
     return false
 
+// The packed runtime borrows its inputs and creates fresh output storage.
+// Only accept direct, single-block forwarding wrappers. Returning an input
+// or making any other call still goes through the normal ownership rules.
+fn packed_borrows_inputs(f: MIRFunction) -> Bool:
+    if len(f.blocks) != 1: return false
+    let bb: BasicBlock = f.blocks[0]
+    let n: Int = len(bb.instructions)
+    if n < 2: return false
+    let call_inst: Instruction = bb.instructions[n - 2]
+    let ret_inst: Instruction = bb.instructions[n - 1]
+    if instr_kind(call_inst) != "call" || instr_kind(ret_inst) != "return": return false
+    let name: String = instr_call_fn(call_inst)
+    if !is_packed_primitive(name): return false
+    let output: Value = instr_dest(call_inst)
+    let returned: Option<Value> = instr_return_val(ret_inst)
+    match returned:
+        Some(v) =>:
+            if v.name != output.name || v.ty.kind != f.return_type.kind: return false
+        _ => return false
+    let args: List<Value> = instr_call_args(call_inst)
+    if len(args) != len(f.params): return false
+    let scalar: Bool = name == "__mn_packed_u32_at" || name == "__mn_packed_u32_sum"
+    if scalar && output.ty.kind != TK_INT(): return false
+    if !scalar && output.ty.kind != TK_STRING(): return false
+    let mut arity: Int = 2
+    if name == "__mn_packed_u32_sum": arity = 1
+    if name == "__mn_packed_u32_with" || name == "__mn_packed_blur3": arity = 3
+    if len(args) != arity: return false
+    for pi in 0..arity:
+        let mut expected: Int = TK_INT()
+        if pi == 0 && name != "__mn_packed_u32_fill": expected = TK_STRING()
+        if name == "__mn_packed_u32_add": expected = TK_STRING()
+        if args[pi].ty.kind != expected || f.params[pi].ty.kind != expected: return false
+    let mut slots: List<String> = []
+    let last: Int = n - 2
+    for i in 0..last:
+        let inst: Instruction = bb.instructions[i]
+        let kind: String = instr_kind(inst)
+        if kind == "alloca":
+            if !borrow_local_type(instr_alloca_type(inst)): return false
+            slots.push(instr_dest(inst).name)
+        else if kind == "load" || kind == "store":
+            if !borrow_instruction_safe(inst, slots): return false
+        else:
+            return false
+    return true
+
 fn function_borrows_strings(f: MIRFunction) -> Bool:
     if len(f.blocks) == 0 || fn_is_async(f): return false
+    if packed_borrows_inputs(f): return true
     if !borrow_scalar_type(f.return_type) && f.return_type.kind != TK_VOID(): return false
     for pi in 0..len(f.params):
         if !borrow_local_type(f.params[pi].ty): return false
@@ -1795,17 +1846,14 @@ fn declare_mir_extern(st: EmitState, info: ExternFnInfo) -> EmitState:
     // Skip if already declared (avoids duplicate declarations)
     if is_already_declared(st, info.fn_name): return st
     let ret_ty: String = resolve_mir_type(info.return_type)
-    let mut params_str: String = ""
-    let mut i: Int = 0
-    let nptypes: Int = len(info.param_types)
-    for _ in 0..500:
-        if i < nptypes:
-            let pty: String = resolve_mir_type(info.param_types[i])
-            if i > 0:
-                params_str = params_str + ", " + pty
-            else:
-                params_str = pty
-            i = i + 1
+    // Retain every type through the join. Borrowing the first loop-local
+    // string across iterations could corrupt multi-parameter declarations.
+    let mut types: List<String> = []
+    for i in 0..len(info.param_types):
+        types.push(resolve_mir_type(info.param_types[i]))
+    let params_str: String = join(", ", types)
+    if is_packed_primitive(info.fn_name):
+        return declare_runtime_fn(st, info.fn_name, ret_ty, params_str)
     return emit_line(st, "declare " + ret_ty + " @" + info.fn_name + "(" + params_str + ")")
 
 // ---------------------------------------------------------------------------
@@ -4355,8 +4403,22 @@ fn emit_unwrap(st: EmitState, dest: Value, val: Value) -> EmitState:
 // Call instruction
 // ---------------------------------------------------------------------------
 
+// Packed arrays have the ordinary String lifetime and C runtime ABI.
+fn is_packed_primitive(name: String) -> Bool:
+    if !name.starts_with("__mn_packed_"): return false
+    if name == "__mn_packed_u32_fill" || name == "__mn_packed_u32_at": return true
+    if name == "__mn_packed_u32_with" || name == "__mn_packed_u32_add": return true
+    return name == "__mn_packed_u32_sum" || name == "__mn_packed_blur3"
+
 fn emit_mir_call(st: EmitState, dest: Value, fn_name: String, args: List<Value>) -> EmitState:
     let dn: String = dest.name
+
+    if is_packed_primitive(fn_name):
+        let mut packed_args: List<String> = []
+        for pi in 0..len(args):
+            let arg: Value = args[pi]
+            packed_args.push(resolve_type(st, arg.ty) + " " + arg.name)
+        return emit_rt_call(st, dn, resolve_type(st, dest.ty), fn_name, join(", ", packed_args))
 
     // Optimizer-generated builder calls use the C runtime ABI (including
     // by-reference String arguments and sret results on Windows).
@@ -4877,10 +4939,9 @@ fn emit_mir_call(st: EmitState, dest: Value, fn_name: String, args: List<Value>)
         s_repl = emit_rt_call(s_repl, dn, llvm_string(), "__mn_str_replace", as_repl)
         return s_repl
     if fn_name == "byte_at":
-        let mut s_ba: EmitState = st
+        // This is a module-private LLVM function, not a platform C ABI call.
         let as_ba: String = llvm_string() + " " + args[0].name + ", i64 " + args[1].name
-        s_ba = emit_rt_call(s_ba, dn, llvm_int(), "__mn_str_byte_at", as_ba)
-        return s_ba
+        return emit_line(st, emit_call_ir(dn, llvm_int(), ".mn.byte.at", as_ba))
     // join(sep, list) → String via C runtime. List passed by pointer.
     if fn_name == "join":
         let mut s_join: EmitState = st
@@ -5124,7 +5185,8 @@ fn emit_builtin_len(st: EmitState, dest: Value, args: List<Value>) -> EmitState:
     let dn: String = dest.name
 
     if args[0].ty.kind == TK_STRING():
-        s = emit_rt_call(s, dn, llvm_int(), "__mn_str_len", llvm_string() + " " + an)
+        // Reuse the masked field so the loop guard and byte_at see the same length.
+        return emit_field_get(st, dest, args[0], "len")
     else:
         if args[0].ty.kind == TK_MAP():
             // v5.15.1 — `len(map)` dispatch. Pre-existing gap surfaced
@@ -7453,6 +7515,27 @@ fn emit_division_guard(st: EmitState) -> EmitState:
     s = emit_line(s, "}")
     return emit_blank(s)
 
+// Expose the byte load and bounds check to LLVM without splitting caller
+// blocks. The top bit of MnString's length word is the ownership flag.
+// Unsigned comparison also rejects negative indices. Never load on a miss.
+fn emit_checked_byte_helper(st: EmitState) -> EmitState:
+    let mut s: EmitState = st
+    s = emit_line(s, "define internal i64 @.mn.byte.at({ptr, i64} %str, i64 %i) alwaysinline nounwind readonly {")
+    s = emit_line(s, "  %raw = extractvalue {ptr, i64} %str, 1")
+    s = emit_line(s, "  %len = and i64 %raw, 9223372036854775807")
+    s = emit_line(s, "  %ok = icmp ult i64 %i, %len")
+    s = emit_line(s, "  br i1 %ok, label %hit, label %miss")
+    s = emit_line(s, "hit:")
+    s = emit_line(s, "  %data = extractvalue {ptr, i64} %str, 0")
+    s = emit_line(s, "  %p = getelementptr inbounds i8, ptr %data, i64 %i")
+    s = emit_line(s, "  %byte = load i8, ptr %p, align 1")
+    s = emit_line(s, "  %value = zext i8 %byte to i64")
+    s = emit_line(s, "  ret i64 %value")
+    s = emit_line(s, "miss:")
+    s = emit_line(s, "  ret i64 -1")
+    s = emit_line(s, "}")
+    return emit_blank(s)
+
 pub fn emit_mir_module(module: MIRModule, module_name: String) -> String:
     let mut st: EmitState = new_emit_state(module_name)
     // v5.8.4 Wb.2 + v5.8.6 We.1: detect host before any IR is
@@ -7500,6 +7583,7 @@ pub fn emit_mir_module(module: MIRModule, module_name: String) -> String:
     // Runtime declarations
     st = declare_all_runtime(st)
     st = emit_division_guard(st)
+    st = emit_checked_byte_helper(st)
 
     // Register struct types
     let mut si_idx: Int = 0

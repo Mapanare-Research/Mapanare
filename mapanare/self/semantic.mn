@@ -1146,6 +1146,11 @@ fn check_call_resolved(st: SemState, callee: Expr, arg_types: List<TypeInfo>) ->
                     if sym.type_info.is_function:
                         match sym.type_info.return_type:
                             Some(ret) =>:
+                                // An extern declaration always specifies a complete C
+                                // signature, even when its parameter list is empty.
+                                if sym.type_info.name == "<extern>":
+                                    let checked: SemState = check_extern_arguments(st, sym, arg_types)
+                                    return new_infer_result(ret, checked)
                                 if len(sym.type_info.param_types) > 0:
                                     if len(arg_types) != len(sym.type_info.param_types):
                                         let st_argc: SemState = add_error_here(st, "Function '" + name + "' argument count mismatch")
@@ -1165,6 +1170,16 @@ fn check_call_resolved(st: SemState, callee: Expr, arg_types: List<TypeInfo>) ->
     // v4.53.0: cascade suppression — ERROR callee propagates
     if type_is_error(cr.type_info): return new_infer_result(error_type(), cr.st)
     return new_infer_result(unknown_type(), cr.st)
+
+fn check_extern_arguments(st: SemState, sym: Symbol, args: List<TypeInfo>) -> SemState:
+    let params: List<TypeInfo> = sym.type_info.param_types
+    if len(args) != len(params):
+        return add_error_here(st, "Function '" + sym.name + "' expects " + toString(len(params)) + " argument(s), got " + toString(len(args)))
+    let mut s: SemState = st
+    for i in 0..len(args):
+        if !types_compatible(params[i], args[i]):
+            s = add_error_here(s, "Argument " + toString(i + 1) + " of '" + sym.name + "' expects " + params[i].name + ", got " + args[i].name)
+    return s
 
 // ---------------------------------------------------------------------------
 // Assignment
@@ -1711,8 +1726,30 @@ fn register_definitions(st: SemState, program: Program) -> SemState:
         i = i + 1
     return st2
 
+// Match a typed parameter so the self-hosted lowerer preserves the
+// TypeExpr payload. An omitted C return type means Void.
+fn extern_return_type(annotation: Option<TypeExpr>) -> TypeInfo:
+    match annotation:
+        Some(t) => return resolve_type_expr(t)
+        _ => return void_type()
+
+fn register_extern_signature(st: SemState, def: Definition) -> SemState:
+    let abi: String = def_extern_abi(def)
+    if abi != "C":
+        return add_error_here(st, "Unsupported ABI '" + abi + "'")
+    let name: String = def_extern_name(def)
+    let params: List<Param> = def_extern_params(def)
+    let mut types: List<TypeInfo> = []
+    for i in 0..len(params):
+        types.push(resolve_type_opt(params[i].type_annotation))
+    let ret: TypeInfo = extern_return_type(def_extern_return_type(def))
+    let mut signature: TypeInfo = make_fn_type(types, ret)
+    signature.name = "<extern>"
+    return define_in_scope(st, name, new_symbol(name, "function", signature, false))
+
 fn register_def(st: SemState, def: Definition) -> SemState:
     let dk: String = def_kind(def)
+    if dk == "extern_fn_def": return register_extern_signature(st, def)
     // v4.78.0 (CARRY_FORWARD A10b): handle const_def early, before the
     // long if-chain, to work around a codegen issue where later branches
     // are unreachable in the compiled binary.

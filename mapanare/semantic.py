@@ -1099,10 +1099,10 @@ class SemanticChecker:
                             )
                             break
                 if sym.type_info.is_function and sym.type_info.return_type:
-                    # Check argument count for non-builtin functions
-                    if sym.type_info.param_types and len(arg_types) != len(
-                        sym.type_info.param_types
-                    ):
+                    # Empty parameter metadata can denote a builtin, but an
+                    # explicit zero-argument C declaration is an exact signature.
+                    exact = bool(sym.type_info.param_types) or isinstance(sym.node, ExternFnDef)
+                    if exact and len(arg_types) != len(sym.type_info.param_types):
                         n_exp = len(sym.type_info.param_types)
                         n_got = len(arg_types)
                         fname = expr.callee.name

@@ -20,6 +20,7 @@ from mapanare.mir import (
     Instruction,
     Jump,
     MIRFunction,
+    MIRModule,
     MIRType,
     Phi,
     Return,
@@ -27,6 +28,57 @@ from mapanare.mir import (
     UnaryOp,
 )
 from mapanare.types import TypeKind
+
+# Only these exact C signatures borrow all input buffers and return either
+# a scalar or separate storage. An arbitrary extern has no such guarantee.
+_PACKED_READERS: dict[str, tuple[tuple[TypeKind, ...], TypeKind]] = {
+    "__mn_packed_u32_at": ((TypeKind.STRING, TypeKind.INT), TypeKind.INT),
+    "__mn_packed_u32_sum": ((TypeKind.STRING,), TypeKind.INT),
+    "__mn_packed_u32_add": ((TypeKind.STRING, TypeKind.STRING), TypeKind.STRING),
+    "__mn_packed_u32_with": ((TypeKind.STRING, TypeKind.INT, TypeKind.INT), TypeKind.STRING),
+    "__mn_packed_blur3": ((TypeKind.STRING, TypeKind.INT, TypeKind.INT), TypeKind.STRING),
+}
+
+
+def runtime_wrapper_borrowers(module: MIRModule) -> set[str]:
+    """Recognize direct forwarding wrappers only after module symbol resolution."""
+    signatures = {
+        name: sig
+        for abi, namespace, name, params, ret in module.extern_fns
+        if abi == "C"
+        and not namespace
+        and (sig := _PACKED_READERS.get(name)) is not None
+        and sig == (tuple(t.kind for t in params), ret.kind)
+    }
+    # A user function or external declaration can shadow the byte_at builtin.
+    if not any(name == "byte_at" for _, _, name, _, _ in module.extern_fns):
+        signatures["byte_at"] = ((TypeKind.STRING, TypeKind.INT), TypeKind.INT)
+    for fn in module.functions:
+        signatures.pop(fn.name, None)
+
+    borrowers: set[str] = set()
+    for fn in module.functions:
+        if fn.is_async or len(fn.blocks) != 1 or len(fn.blocks[0].instructions) != 2:
+            continue
+        call, result = fn.blocks[0].instructions
+        if not isinstance(call, Call) or not isinstance(result, Return) or result.val is None:
+            continue
+        signature = signatures.get(call.fn_name)
+        if signature is None:
+            continue
+        inputs, output = signature
+        if (
+            fn.return_type.kind == call.dest.ty.kind == result.val.ty.kind == output
+            and result.val.name == call.dest.name
+            and tuple(p.ty.kind for p in fn.params) == inputs
+            and tuple(a.ty.kind for a in call.args) == inputs
+            and all(
+                a.name == "%" + p.name and a.name != call.dest.name
+                for a, p in zip(call.args, fn.params, strict=True)
+            )
+        ):
+            borrowers.add(fn.name)
+    return borrowers
 
 
 def _scalar(ty: MIRType) -> bool:

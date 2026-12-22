@@ -39,6 +39,7 @@ include = ["mapanare*", "runtime*", "stdlib*"]
 "mapanare" = ["mapanare.lark"]
 "mapanare.templates" = ["init/**/*", "init/**/.gitignore"]
 "runtime" = ["native/*.h"]
+"stdlib" = ["packed.mn"]
 
 [project.scripts]
 mapanare = "mapanare.cli:main"

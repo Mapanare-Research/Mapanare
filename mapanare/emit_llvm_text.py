@@ -16,7 +16,7 @@ from mapanare.agent_ownership import (
     _private_agent_spawns,
     _worker_channel_types,
 )
-from mapanare.borrow import function_borrows_arguments
+from mapanare.borrow import function_borrows_arguments, runtime_wrapper_borrowers
 from mapanare.container_policy import list_copies_inputs, list_owned_constructor, map_copies_inputs
 from mapanare.list_ownership import owned_list_factories
 from mapanare.map_liveness import _alias_closure, _uses, recyclable_map_results
@@ -677,6 +677,12 @@ _RUNTIME_FN_SIGS: dict[str, tuple[str, list[str]]] = {
     "__mn_hmac_sha256_str": (STR, [STR, STR]),
     "__mn_hex_encode_str": (STR, [STR]),
     "__mn_random_bytes_str": (STR, [I64]),
+    "__mn_packed_u32_fill": (STR, [I64, I64]),
+    "__mn_packed_u32_at": (I64, [STR, I64]),
+    "__mn_packed_u32_with": (STR, [STR, I64, I64]),
+    "__mn_packed_u32_add": (STR, [STR, STR]),
+    "__mn_packed_u32_sum": (I64, [STR]),
+    "__mn_packed_blur3": (STR, [STR, I64, I64]),
     "__mn_regex_compile_str": (I64, [STR]),
     "__mn_regex_replace_str": (STR, [I64, STR, STR, I64]),
     "__mn_regex_free": (I64, [I64]),
@@ -1111,6 +1117,7 @@ class LLVMTextEmitter:
         # Compute before any body so forward calls follow the same ownership
         # rule. Purity alone is insufficient: returned/captured inputs escape.
         self._borrowing_fns = {f.name for f in mir.functions if function_borrows_arguments(f)}
+        self._borrowing_fns.update(runtime_wrapper_borrowers(mir))
         self._option_readers = _option_readers(mir.functions)
         self._owned_map_factories = owned_map_factories(mir.functions)
         self._owned_list_factories = owned_list_factories(mir.functions)
@@ -4156,6 +4163,35 @@ class LLVMTextEmitter:
         else:
             self._put(i.dest, "0", I64)
 
+    def _checked_string_byte(self, string: tuple[str, str], index: tuple[str, str]) -> str:
+        """Expose a checked byte load to LLVM without changing MIR predecessor labels."""
+        if ".mn.byte.at" not in self._declared:
+            self._declared.add(".mn.byte.at")
+            # The high bit of the length word records heap ownership. Using an
+            # unsigned comparison rejects negative indices before touching data.
+            self._decls.append(
+                "define internal i64 @.mn.byte.at({ptr, i64} %str, i64 %i) "
+                """alwaysinline nounwind readonly {
+  %raw = extractvalue {ptr, i64} %str, 1
+  %len = and i64 %raw, 9223372036854775807
+  %ok = icmp ult i64 %i, %len
+  br i1 %ok, label %hit, label %miss
+hit:
+  %data = extractvalue {ptr, i64} %str, 0
+  %p = getelementptr inbounds i8, ptr %data, i64 %i
+  %byte = load i8, ptr %p, align 1
+  %value = zext i8 %byte to i64
+  ret i64 %value
+miss:
+  ret i64 -1
+}"""
+            )
+        sv = self._coerce(string[0], string[1], STR) if string[1] != STR else string[0]
+        iv = self._coerce(index[0], index[1], I64) if index[1] != I64 else index[0]
+        result = self._f("byte")
+        self._L(f"{result} = call i64 @.mn.byte.at({STR} {sv}, i64 {iv})")
+        return result
+
     def _check_divisor(self, lhs: str, rhs: str) -> None:
         """Use a private helper to keep MIR predecessor labels valid for PHIs."""
         if ".mn.check.div" not in self._declared:
@@ -4380,7 +4416,13 @@ ok:
         # len
         if fn == "len":
             if i.args and i.args[0].ty.kind == TypeKind.STRING:
-                r = self._rt("__mn_str_len", I64, [STR], [args[0]])
+                sv, st = args[0]
+                if st != STR:
+                    sv = self._coerce(sv, st, STR)
+                raw = self._f("str.word")
+                r = self._f("str.len")
+                self._L(f"{raw} = extractvalue {STR} {sv}, 1")
+                self._L(f"{r} = and i64 {raw}, 9223372036854775807")
                 self._put(i.dest, r, I64)
             elif i.args and (i.args[0].ty.kind == TypeKind.LIST or args[0][1] == LIST):
                 lv = (
@@ -5128,9 +5170,16 @@ ok:
             return
 
         # String methods
+        if (
+            fn == "byte_at"
+            and fn not in self._sigs
+            and len(args) == 2
+            and i.args[0].ty.kind == TypeKind.STRING
+        ):
+            self._put(i.dest, self._checked_string_byte(args[0], args[1]), I64)
+            return
         _smeth: dict[str, tuple[str, list[str], str]] = {
             "char_at": ("__mn_str_char_at", [STR, I64], STR),
-            "byte_at": ("__mn_str_byte_at", [STR, I64], I64),
             "substr": ("__mn_str_substr", [STR, I64, I64], STR),
             "starts_with": ("__mn_str_starts_with", [STR, STR], I1),
             "ends_with": ("__mn_str_ends_with", [STR, STR], I1),
@@ -6265,7 +6314,7 @@ ok:
                         self._track_container(i.dest.name, "list")
                     self._put(i.dest, r, ety)
         elif ok == TypeKind.STRING:
-            r = self._rt("__mn_str_byte_at", I64, [STR, I64], [(ov, ot), (iv, it)])
+            r = self._checked_string_byte((ov, ot), (iv, it))
             self._put(i.dest, r, I64)
         elif ok == TypeKind.MAP:
             ka = self._alloca(it, "ka")
@@ -6286,6 +6335,51 @@ ok:
         else:
             self._put(i.dest, "null", PTR)
 
+    def _store_scalar_list_element(self, slot: str, index: str, value: str) -> None:
+        """Inline an 8-byte write only for a unique, ordinary COW buffer."""
+        if ".mn.list.write8" not in self._declared:
+            self._declared.add(".mn.list.write8")
+            self._ensure("__mn_list_set", VOID, [PTR, I64, PTR])
+            # Mirror mn_list_rc / mn_list_detach in mapanare_core.c. Only
+            # managed=1 has the ordinary [COWLIST, refs] prefix. Shared,
+            # owned and unmanaged lists keep the full runtime write path.
+            self._decls.append(
+                """define private void @.mn.list.write8(ptr %slot, i64 %i, ptr %src) alwaysinline {
+  %list = load {ptr, i64, i64, i64, i64}, ptr %slot
+  %data = extractvalue {ptr, i64, i64, i64, i64} %list, 0
+  %len = extractvalue {ptr, i64, i64, i64, i64} %list, 1
+  %stride = extractvalue {ptr, i64, i64, i64, i64} %list, 3
+  %managed = extractvalue {ptr, i64, i64, i64, i64} %list, 4
+  %nonnull = icmp ne ptr %data, null
+  %inside = icmp ult i64 %i, %len
+  %size = icmp eq i64 %stride, 8
+  %cow = icmp eq i64 %managed, 1
+  %valid = and i1 %nonnull, %inside
+  %plain = and i1 %size, %cow
+  %check = and i1 %valid, %plain
+  br i1 %check, label %header, label %runtime
+header:
+  %tagp = getelementptr i64, ptr %data, i64 -2
+  %tag = load i64, ptr %tagp, align 8
+  %marked = icmp eq i64 %tag, 18946059800236884
+  br i1 %marked, label %rc, label %runtime
+rc:
+  %refp = getelementptr i64, ptr %data, i64 -1
+  %refs = load atomic i64, ptr %refp acquire, align 8
+  %unique = icmp eq i64 %refs, 1
+  br i1 %unique, label %write, label %runtime
+write:
+  %elem = getelementptr inbounds i64, ptr %data, i64 %i
+  %bits = load i64, ptr %src, align 1
+  store i64 %bits, ptr %elem, align 8
+  ret void
+runtime:
+  call void @__mn_list_set(ptr %slot, i64 %i, ptr %src)
+  ret void
+}"""
+            )
+        self._L(f"call void @.mn.list.write8(ptr {slot}, i64 {index}, ptr {value})")
+
     # --- IndexSet ---
     def _do_idx_set(self, i: IndexSet) -> None:
         ov, ot = self._get(i.obj)
@@ -6305,7 +6399,10 @@ ok:
             iv = self._coerce(iv, it, I64) if it != I64 else iv
             ea = self._alloca(vt, "es")
             self._L(f"store {vt} {vv}, ptr {ea}")
-            self._rt("__mn_list_set", VOID, [PTR, I64, PTR], [(la, PTR), (iv, I64), (ea, PTR)])
+            if vt in (I64, DBL) and self._triple.startswith(("x86_64-", "aarch64-")):
+                self._store_scalar_list_element(la, iv, ea)
+            else:
+                self._rt("__mn_list_set", VOID, [PTR, I64, PTR], [(la, PTR), (iv, I64), (ea, PTR)])
             if temporary:
                 updated = self._f("list.set.updated")
                 self._L(f"{updated} = load {LIST}, ptr {la}")

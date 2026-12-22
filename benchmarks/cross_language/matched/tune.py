@@ -26,7 +26,7 @@ def experiment(args):
                 "-mavx2",
                 "-fPIC",
                 *flags,
-                '-DMAPANARE_VERSION="5.56.0"',
+                '-DMAPANARE_VERSION="5.57.0"',
                 "-c",
                 args.core,
                 "-o",
@@ -54,7 +54,8 @@ def experiment(args):
             check=True,
         )
         variants[name] = exe
-    variants["Rust"], _ = run.build(args, "Rust", 3, 0)
+    for control in ("Rust", "Rattle", "Bootstrap"):
+        variants[control], _ = run.build(args, control, 3, 0)
     for case in run.CASES:
         for binary in variants.values():
             run.measure(binary, case, 17, fixtures[17][case])
@@ -72,9 +73,10 @@ def experiment(args):
             for i, seed in enumerate(run.SEEDS):
                 info = fixtures[seed][case]
                 names = list(variants)
-                offset = i % 4
+                # Rotate through each position, then add two mirrored orders.
+                offset = i if i < len(names) else 2
                 order = names[offset:] + names[:offset]
-                if i >= 4:
+                if i == len(names) + 1:
                     order.reverse()
                 for pos, name in enumerate(order):
                     elapsed = run.measure(variants[name], case, seed, info)

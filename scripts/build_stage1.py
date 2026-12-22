@@ -90,7 +90,11 @@ def build() -> pathlib.Path:
     # LLVM -O2 dead-code-eliminates internal functions it considers
     # unreachable, but with sret calling conventions it sometimes
     # misjudges reachability, stripping functions that ARE called.
-    ir = ir.replace("define internal ", "define ")
+    # The compiler embeds IR templates as byte-counted string literals.
+    # Only rewrite linkage at the beginning of an actual definition line.
+    if ir.startswith("define internal "):
+        ir = "define " + ir[len("define internal ") :]
+    ir = ir.replace("\ndefine internal ", "\ndefine ")
 
     # v5.8.8 Da.1: triple + datalayout are now plumbed through
     # ``compile_multi_module_mir(target_name=None)`` —

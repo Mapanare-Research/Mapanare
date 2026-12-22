@@ -339,33 +339,23 @@ fn definition_name(defn: Definition) -> String:
     if dk == "extern_fn_def": return "__ex__" + def_extern_name(defn)
     return ""
 
-fn has_later_def(defs: List<Definition>, idx: Int, name: String, total: Int) -> Bool:
-    // Check if any definition after idx has the same name
-    let mut found: Bool = false
-    let mut j: Int = idx + 1
-    for _ in 0..10000:
-        if j < total:
-            if definition_name(defs[j]) == name:
-                found = true
-            j = j + 1
-    found
-
 fn dedup_definitions(defs: List<Definition>) -> List<Definition>:
     let mut result: List<Definition> = []
     let n: Int = len(defs)
-    let mut i: Int = 0
-    for _ in 0..10000:
-        if i < n:
-            let defn: Definition = defs[i]
-            let name: String = definition_name(defn)
-            // Keep definitions with no extractable name
-            if len(name) == 0:
-                result.push(defn)
-            else:
-                // Only keep if no later definition has the same name
-                if has_later_def(defs, i, name, n) == false:
-                    result.push(defn)
-            i = i + 1
+    // Keep the final definition at its original position, without a
+    // quadratic search or a fixed upper bound on module size.
+    let mut last: Map<String, Int> = #{}
+    for i in 0..n:
+        let key: String = definition_name(defs[i])
+        if len(key) > 0:
+            last[key] = i
+    for j in 0..n:
+        let name: String = definition_name(defs[j])
+        if len(name) == 0:
+            result.push(defs[j])
+        else:
+            if last[name] == j:
+                result.push(defs[j])
     result
 
 // ---------------------------------------------------------------------------
@@ -378,27 +368,16 @@ fn dedup_definitions(defs: List<Definition>) -> List<Definition>:
 fn resolve_imports(program: Program, filename: String, visited: List<String>) -> Program:
     let source_dir: String = dir_of_path(filename)
     let mut all_defs: List<Definition> = []
-    let mut vis: List<String> = visited
+    // Recursive pushes can grow the buffer. A child must never invalidate
+    // the parent's list before its next sibling import.
+    let mut vis: List<String> = []
+    for v in 0..len(visited):
+        vis.push(visited[v])
     vis.push(filename)
 
     // First pass: find and resolve import definitions
-    let mut i: Int = 0
     let ndefs: Int = len(program.definitions)
-    for _ in 0..2000:
-        if i >= ndefs:
-            // Append the original non-import definitions
-            let mut j: Int = 0
-            for _ in 0..10000:
-                if j >= ndefs:
-                    // Dedup: remove earlier stubs when real implementations exist
-                    let deduped: List<Definition> = dedup_definitions(all_defs)
-                    return start(deduped)
-                let defn_j: Definition = program.definitions[j]
-                if def_kind(defn_j) != "import_def":
-                    all_defs.push(defn_j)
-                j = j + 1
-            let deduped2: List<Definition> = dedup_definitions(all_defs)
-            return start(deduped2)
+    for i in 0..ndefs:
         let defn: Definition = program.definitions[i]
         if def_kind(defn) == "import_def":
             let imp_path: List<String> = def_import_path(defn)
@@ -414,23 +393,22 @@ fn resolve_imports(program: Program, filename: String, visited: List<String>) ->
                             // Recursively resolve imports in the imported module
                             let resolved_imp: Program = resolve_imports(imp_program, resolved_file, vis)
                             // Prepend imported definitions (skip import defs themselves)
-                            let mut k: Int = 0
                             let nimp: Int = len(resolved_imp.definitions)
-                            for _ in 0..10000:
-                                if k >= nimp: k = nimp + 1
-                                if k < nimp:
-                                    all_defs.push(resolved_imp.definitions[k])
-                                    k = k + 1
-        i = i + 1
-    return start(all_defs)
+                            for k in 0..nimp:
+                                all_defs.push(resolved_imp.definitions[k])
+
+    // Append local definitions last so they supersede imported stubs.
+    for j in 0..ndefs:
+        let local_def: Definition = program.definitions[j]
+        if def_kind(local_def) != "import_def":
+            all_defs.push(local_def)
+    let deduped: List<Definition> = dedup_definitions(all_defs)
+    return start(deduped)
 
 fn is_visited(visited: List<String>, path: String) -> Bool:
-    let mut i: Int = 0
     let n: Int = len(visited)
-    for _ in 0..100:
-        if i >= n: return false
+    for i in 0..n:
         if visited[i] == path: return true
-        i = i + 1
     return false
 
 // ---------------------------------------------------------------------------

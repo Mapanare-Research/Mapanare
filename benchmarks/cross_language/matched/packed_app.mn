@@ -1,0 +1,45 @@
+// Library variant. Include output allocation in the filter timer.
+// The reference loops in tasks.mn intentionally keep the original data layout.
+import packed {u32_at, blur3_u8}
+
+extern "C" fn bench_write_u8(value: Int) -> Int
+extern "C" fn bench_read_u32() -> Int
+extern "C" fn bench_write_u32(value: Int) -> Int
+extern "C" fn bench_start() -> Int
+extern "C" fn bench_stop() -> Int
+
+fn main():
+    let task: Int = bench_read_u32()
+    let n: Int = bench_read_u32()
+    let m: Int = bench_read_u32()
+    let file: String = read_file("input.bin")
+    if task == 4:
+        if n < 3 || m < 3 || n > 134217728 || m > 16777216: return
+        if len(file) != 12 + n * m: return
+        let pixels: String = file.substr(12, n * m)
+        bench_start()
+        let filtered: String = blur3_u8(pixels, n, m)
+        bench_stop()
+        for i in 0..len(filtered):
+            bench_write_u8(filtered.byte_at(i))
+    else if task == 1:
+        if n < 1 || m < 1 || len(file) != 12 + (n + m) * 4: return
+        let mut found: List<Int> = []
+        for q in 0..m:
+            found.push(4294967295)
+        // The first three 32-bit words form the fixture header.
+        bench_start()
+        for q in 0..m:
+            let key: Int = u32_at(file, 3 + n + q)
+            let mut lo: Int = 0
+            let mut hi: Int = n
+            while lo < hi:
+                let mid: Int = lo + (hi - lo) / 2
+                if u32_at(file, 3 + mid) < key:
+                    lo = mid + 1
+                else:
+                    hi = mid
+            found[q] = lo
+        bench_stop()
+        for j in 0..m:
+            bench_write_u32(found[j])

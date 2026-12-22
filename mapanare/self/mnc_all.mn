@@ -5203,6 +5203,11 @@ fn check_call_resolved(st: SemState, callee: Expr, arg_types: List<TypeInfo>) ->
                     if sym.type_info.is_function:
                         match sym.type_info.return_type:
                             Some(ret) =>:
+                                // An extern declaration always specifies a complete C
+                                // signature, even when its parameter list is empty.
+                                if sym.type_info.name == "<extern>":
+                                    let checked: SemState = check_extern_arguments(st, sym, arg_types)
+                                    return new_infer_result(ret, checked)
                                 if len(sym.type_info.param_types) > 0:
                                     if len(arg_types) != len(sym.type_info.param_types):
                                         let st_argc: SemState = add_error_here(st, "Function '" + name + "' argument count mismatch")
@@ -5222,6 +5227,16 @@ fn check_call_resolved(st: SemState, callee: Expr, arg_types: List<TypeInfo>) ->
     // v4.53.0: cascade suppression — ERROR callee propagates
     if type_is_error(cr.type_info): return new_infer_result(error_type(), cr.st)
     return new_infer_result(unknown_type(), cr.st)
+
+fn check_extern_arguments(st: SemState, sym: Symbol, args: List<TypeInfo>) -> SemState:
+    let params: List<TypeInfo> = sym.type_info.param_types
+    if len(args) != len(params):
+        return add_error_here(st, "Function '" + sym.name + "' expects " + toString(len(params)) + " argument(s), got " + toString(len(args)))
+    let mut s: SemState = st
+    for i in 0..len(args):
+        if !types_compatible(params[i], args[i]):
+            s = add_error_here(s, "Argument " + toString(i + 1) + " of '" + sym.name + "' expects " + params[i].name + ", got " + args[i].name)
+    return s
 
 // ---------------------------------------------------------------------------
 // Assignment
@@ -5768,8 +5783,30 @@ fn register_definitions(st: SemState, program: Program) -> SemState:
         i = i + 1
     return st2
 
+// Match a typed parameter so the self-hosted lowerer preserves the
+// TypeExpr payload. An omitted C return type means Void.
+fn extern_return_type(annotation: Option<TypeExpr>) -> TypeInfo:
+    match annotation:
+        Some(t) => return resolve_type_expr(t)
+        _ => return void_type()
+
+fn register_extern_signature(st: SemState, def: Definition) -> SemState:
+    let abi: String = def_extern_abi(def)
+    if abi != "C":
+        return add_error_here(st, "Unsupported ABI '" + abi + "'")
+    let name: String = def_extern_name(def)
+    let params: List<Param> = def_extern_params(def)
+    let mut types: List<TypeInfo> = []
+    for i in 0..len(params):
+        types.push(resolve_type_opt(params[i].type_annotation))
+    let ret: TypeInfo = extern_return_type(def_extern_return_type(def))
+    let mut signature: TypeInfo = make_fn_type(types, ret)
+    signature.name = "<extern>"
+    return define_in_scope(st, name, new_symbol(name, "function", signature, false))
+
 fn register_def(st: SemState, def: Definition) -> SemState:
     let dk: String = def_kind(def)
+    if dk == "extern_fn_def": return register_extern_signature(st, def)
     // v4.78.0 (CARRY_FORWARD A10b): handle const_def early, before the
     // long if-chain, to work around a codegen issue where later branches
     // are unreachable in the compiled binary.
@@ -15467,10 +15504,13 @@ fn borrow_instruction_safe(inst: Instruction, local_slots: List<String>) -> Bool
     if kind == "cast":
         return borrow_scalar_type(instr_dest(inst).ty) && borrow_scalar_type(instr_cast_src(inst).ty) && borrow_scalar_type(instr_cast_type(inst))
     if kind == "call":
-        // len(String/List) borrows; range construction/extraction only manipulates
-        // two integers. No other runtime or user calls are proven here.
+        // len and the checked byte load only inspect their inputs.
+        // Range construction/extraction only manipulates two integers.
         let name: String = instr_call_fn(inst)
         let args: List<Value> = instr_call_args(inst)
+        if name == "byte_at":
+            if len(args) != 2: return false
+            return args[0].ty.kind == TK_STRING() && args[1].ty.kind == TK_INT() && instr_dest(inst).ty.kind == TK_INT()
         if name == "len":
             if len(args) != 1: return false
             let arg_kind: Int = args[0].ty.kind
@@ -15497,8 +15537,56 @@ fn borrow_instruction_safe(inst: Instruction, local_slots: List<String>) -> Bool
     if kind == "switch": return borrow_scalar_type(instr_switch_tag(inst).ty)
     return false
 
+// The packed runtime borrows its inputs and creates fresh output storage.
+// Only accept direct, single-block forwarding wrappers. Returning an input
+// or making any other call still goes through the normal ownership rules.
+fn packed_borrows_inputs(f: MIRFunction) -> Bool:
+    if len(f.blocks) != 1: return false
+    let bb: BasicBlock = f.blocks[0]
+    let n: Int = len(bb.instructions)
+    if n < 2: return false
+    let call_inst: Instruction = bb.instructions[n - 2]
+    let ret_inst: Instruction = bb.instructions[n - 1]
+    if instr_kind(call_inst) != "call" || instr_kind(ret_inst) != "return": return false
+    let name: String = instr_call_fn(call_inst)
+    if !is_packed_primitive(name): return false
+    let output: Value = instr_dest(call_inst)
+    let returned: Option<Value> = instr_return_val(ret_inst)
+    match returned:
+        Some(v) =>:
+            if v.name != output.name || v.ty.kind != f.return_type.kind: return false
+        _ => return false
+    let args: List<Value> = instr_call_args(call_inst)
+    if len(args) != len(f.params): return false
+    let scalar: Bool = name == "__mn_packed_u32_at" || name == "__mn_packed_u32_sum"
+    if scalar && output.ty.kind != TK_INT(): return false
+    if !scalar && output.ty.kind != TK_STRING(): return false
+    let mut arity: Int = 2
+    if name == "__mn_packed_u32_sum": arity = 1
+    if name == "__mn_packed_u32_with" || name == "__mn_packed_blur3": arity = 3
+    if len(args) != arity: return false
+    for pi in 0..arity:
+        let mut expected: Int = TK_INT()
+        if pi == 0 && name != "__mn_packed_u32_fill": expected = TK_STRING()
+        if name == "__mn_packed_u32_add": expected = TK_STRING()
+        if args[pi].ty.kind != expected || f.params[pi].ty.kind != expected: return false
+    let mut slots: List<String> = []
+    let last: Int = n - 2
+    for i in 0..last:
+        let inst: Instruction = bb.instructions[i]
+        let kind: String = instr_kind(inst)
+        if kind == "alloca":
+            if !borrow_local_type(instr_alloca_type(inst)): return false
+            slots.push(instr_dest(inst).name)
+        else if kind == "load" || kind == "store":
+            if !borrow_instruction_safe(inst, slots): return false
+        else:
+            return false
+    return true
+
 fn function_borrows_strings(f: MIRFunction) -> Bool:
     if len(f.blocks) == 0 || fn_is_async(f): return false
+    if packed_borrows_inputs(f): return true
     if !borrow_scalar_type(f.return_type) && f.return_type.kind != TK_VOID(): return false
     for pi in 0..len(f.params):
         if !borrow_local_type(f.params[pi].ty): return false
@@ -17153,17 +17241,14 @@ fn declare_mir_extern(st: EmitState, info: ExternFnInfo) -> EmitState:
     // Skip if already declared (avoids duplicate declarations)
     if is_already_declared(st, info.fn_name): return st
     let ret_ty: String = resolve_mir_type(info.return_type)
-    let mut params_str: String = ""
-    let mut i: Int = 0
-    let nptypes: Int = len(info.param_types)
-    for _ in 0..500:
-        if i < nptypes:
-            let pty: String = resolve_mir_type(info.param_types[i])
-            if i > 0:
-                params_str = params_str + ", " + pty
-            else:
-                params_str = pty
-            i = i + 1
+    // Retain every type through the join. Borrowing the first loop-local
+    // string across iterations could corrupt multi-parameter declarations.
+    let mut types: List<String> = []
+    for i in 0..len(info.param_types):
+        types.push(resolve_mir_type(info.param_types[i]))
+    let params_str: String = join(", ", types)
+    if is_packed_primitive(info.fn_name):
+        return declare_runtime_fn(st, info.fn_name, ret_ty, params_str)
     return emit_line(st, "declare " + ret_ty + " @" + info.fn_name + "(" + params_str + ")")
 
 // ---------------------------------------------------------------------------
@@ -19713,8 +19798,22 @@ fn emit_unwrap(st: EmitState, dest: Value, val: Value) -> EmitState:
 // Call instruction
 // ---------------------------------------------------------------------------
 
+// Packed arrays have the ordinary String lifetime and C runtime ABI.
+fn is_packed_primitive(name: String) -> Bool:
+    if !name.starts_with("__mn_packed_"): return false
+    if name == "__mn_packed_u32_fill" || name == "__mn_packed_u32_at": return true
+    if name == "__mn_packed_u32_with" || name == "__mn_packed_u32_add": return true
+    return name == "__mn_packed_u32_sum" || name == "__mn_packed_blur3"
+
 fn emit_mir_call(st: EmitState, dest: Value, fn_name: String, args: List<Value>) -> EmitState:
     let dn: String = dest.name
+
+    if is_packed_primitive(fn_name):
+        let mut packed_args: List<String> = []
+        for pi in 0..len(args):
+            let arg: Value = args[pi]
+            packed_args.push(resolve_type(st, arg.ty) + " " + arg.name)
+        return emit_rt_call(st, dn, resolve_type(st, dest.ty), fn_name, join(", ", packed_args))
 
     // Optimizer-generated builder calls use the C runtime ABI (including
     // by-reference String arguments and sret results on Windows).
@@ -20235,10 +20334,9 @@ fn emit_mir_call(st: EmitState, dest: Value, fn_name: String, args: List<Value>)
         s_repl = emit_rt_call(s_repl, dn, llvm_string(), "__mn_str_replace", as_repl)
         return s_repl
     if fn_name == "byte_at":
-        let mut s_ba: EmitState = st
+        // This is a module-private LLVM function, not a platform C ABI call.
         let as_ba: String = llvm_string() + " " + args[0].name + ", i64 " + args[1].name
-        s_ba = emit_rt_call(s_ba, dn, llvm_int(), "__mn_str_byte_at", as_ba)
-        return s_ba
+        return emit_line(st, emit_call_ir(dn, llvm_int(), ".mn.byte.at", as_ba))
     // join(sep, list) → String via C runtime. List passed by pointer.
     if fn_name == "join":
         let mut s_join: EmitState = st
@@ -20482,7 +20580,8 @@ fn emit_builtin_len(st: EmitState, dest: Value, args: List<Value>) -> EmitState:
     let dn: String = dest.name
 
     if args[0].ty.kind == TK_STRING():
-        s = emit_rt_call(s, dn, llvm_int(), "__mn_str_len", llvm_string() + " " + an)
+        // Reuse the masked field so the loop guard and byte_at see the same length.
+        return emit_field_get(st, dest, args[0], "len")
     else:
         if args[0].ty.kind == TK_MAP():
             // v5.15.1 — `len(map)` dispatch. Pre-existing gap surfaced
@@ -22811,6 +22910,27 @@ fn emit_division_guard(st: EmitState) -> EmitState:
     s = emit_line(s, "}")
     return emit_blank(s)
 
+// Expose the byte load and bounds check to LLVM without splitting caller
+// blocks. The top bit of MnString's length word is the ownership flag.
+// Unsigned comparison also rejects negative indices. Never load on a miss.
+fn emit_checked_byte_helper(st: EmitState) -> EmitState:
+    let mut s: EmitState = st
+    s = emit_line(s, "define internal i64 @.mn.byte.at({ptr, i64} %str, i64 %i) alwaysinline nounwind readonly {")
+    s = emit_line(s, "  %raw = extractvalue {ptr, i64} %str, 1")
+    s = emit_line(s, "  %len = and i64 %raw, 9223372036854775807")
+    s = emit_line(s, "  %ok = icmp ult i64 %i, %len")
+    s = emit_line(s, "  br i1 %ok, label %hit, label %miss")
+    s = emit_line(s, "hit:")
+    s = emit_line(s, "  %data = extractvalue {ptr, i64} %str, 0")
+    s = emit_line(s, "  %p = getelementptr inbounds i8, ptr %data, i64 %i")
+    s = emit_line(s, "  %byte = load i8, ptr %p, align 1")
+    s = emit_line(s, "  %value = zext i8 %byte to i64")
+    s = emit_line(s, "  ret i64 %value")
+    s = emit_line(s, "miss:")
+    s = emit_line(s, "  ret i64 -1")
+    s = emit_line(s, "}")
+    return emit_blank(s)
+
 pub fn emit_mir_module(module: MIRModule, module_name: String) -> String:
     let mut st: EmitState = new_emit_state(module_name)
     // v5.8.4 Wb.2 + v5.8.6 We.1: detect host before any IR is
@@ -22858,6 +22978,7 @@ pub fn emit_mir_module(module: MIRModule, module_name: String) -> String:
     // Runtime declarations
     st = declare_all_runtime(st)
     st = emit_division_guard(st)
+    st = emit_checked_byte_helper(st)
 
     // Register struct types
     let mut si_idx: Int = 0
@@ -23298,33 +23419,23 @@ fn definition_name(defn: Definition) -> String:
     if dk == "extern_fn_def": return "__ex__" + def_extern_name(defn)
     return ""
 
-fn has_later_def(defs: List<Definition>, idx: Int, name: String, total: Int) -> Bool:
-    // Check if any definition after idx has the same name
-    let mut found: Bool = false
-    let mut j: Int = idx + 1
-    for _ in 0..10000:
-        if j < total:
-            if definition_name(defs[j]) == name:
-                found = true
-            j = j + 1
-    found
-
 fn dedup_definitions(defs: List<Definition>) -> List<Definition>:
     let mut result: List<Definition> = []
     let n: Int = len(defs)
-    let mut i: Int = 0
-    for _ in 0..10000:
-        if i < n:
-            let defn: Definition = defs[i]
-            let name: String = definition_name(defn)
-            // Keep definitions with no extractable name
-            if len(name) == 0:
-                result.push(defn)
-            else:
-                // Only keep if no later definition has the same name
-                if has_later_def(defs, i, name, n) == false:
-                    result.push(defn)
-            i = i + 1
+    // Keep the final definition at its original position, without a
+    // quadratic search or a fixed upper bound on module size.
+    let mut last: Map<String, Int> = #{}
+    for i in 0..n:
+        let key: String = definition_name(defs[i])
+        if len(key) > 0:
+            last[key] = i
+    for j in 0..n:
+        let name: String = definition_name(defs[j])
+        if len(name) == 0:
+            result.push(defs[j])
+        else:
+            if last[name] == j:
+                result.push(defs[j])
     result
 
 // ---------------------------------------------------------------------------
@@ -23337,27 +23448,16 @@ fn dedup_definitions(defs: List<Definition>) -> List<Definition>:
 fn resolve_imports(program: Program, filename: String, visited: List<String>) -> Program:
     let source_dir: String = dir_of_path(filename)
     let mut all_defs: List<Definition> = []
-    let mut vis: List<String> = visited
+    // Recursive pushes can grow the buffer. A child must never invalidate
+    // the parent's list before its next sibling import.
+    let mut vis: List<String> = []
+    for v in 0..len(visited):
+        vis.push(visited[v])
     vis.push(filename)
 
     // First pass: find and resolve import definitions
-    let mut i: Int = 0
     let ndefs: Int = len(program.definitions)
-    for _ in 0..2000:
-        if i >= ndefs:
-            // Append the original non-import definitions
-            let mut j: Int = 0
-            for _ in 0..10000:
-                if j >= ndefs:
-                    // Dedup: remove earlier stubs when real implementations exist
-                    let deduped: List<Definition> = dedup_definitions(all_defs)
-                    return start(deduped)
-                let defn_j: Definition = program.definitions[j]
-                if def_kind(defn_j) != "import_def":
-                    all_defs.push(defn_j)
-                j = j + 1
-            let deduped2: List<Definition> = dedup_definitions(all_defs)
-            return start(deduped2)
+    for i in 0..ndefs:
         let defn: Definition = program.definitions[i]
         if def_kind(defn) == "import_def":
             let imp_path: List<String> = def_import_path(defn)
@@ -23373,23 +23473,22 @@ fn resolve_imports(program: Program, filename: String, visited: List<String>) ->
                             // Recursively resolve imports in the imported module
                             let resolved_imp: Program = resolve_imports(imp_program, resolved_file, vis)
                             // Prepend imported definitions (skip import defs themselves)
-                            let mut k: Int = 0
                             let nimp: Int = len(resolved_imp.definitions)
-                            for _ in 0..10000:
-                                if k >= nimp: k = nimp + 1
-                                if k < nimp:
-                                    all_defs.push(resolved_imp.definitions[k])
-                                    k = k + 1
-        i = i + 1
-    return start(all_defs)
+                            for k in 0..nimp:
+                                all_defs.push(resolved_imp.definitions[k])
+
+    // Append local definitions last so they supersede imported stubs.
+    for j in 0..ndefs:
+        let local_def: Definition = program.definitions[j]
+        if def_kind(local_def) != "import_def":
+            all_defs.push(local_def)
+    let deduped: List<Definition> = dedup_definitions(all_defs)
+    return start(deduped)
 
 fn is_visited(visited: List<String>, path: String) -> Bool:
-    let mut i: Int = 0
     let n: Int = len(visited)
-    for _ in 0..100:
-        if i >= n: return false
+    for i in 0..n:
         if visited[i] == path: return true
-        i = i + 1
     return false
 
 // ---------------------------------------------------------------------------

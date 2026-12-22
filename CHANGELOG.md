@@ -7,6 +7,36 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [5.57.0] - 2026-12-22
+
+### Added
+
+- Both LLVM compilers support [packed unsigned 32-bit buffers](docs/guides/packed.md)
+  and a grayscale box filter. The native runtime uses SSE2 where available
+  and includes scalar implementations.
+- The [matched benchmarks](benchmarks/cross_language/matched/README.md)
+  compare both compilers with Rust, Rattle, GCC and Clang on the same inputs.
+  Separate trials measure packed storage, vectorization and link settings.
+
+### Changed
+
+- Both LLVM compilers inline checked byte reads and string lengths.
+  Bootstrap also specializes scalar list writes with a copy-on-write fallback.
+- Bootstrap reuses grammar tables across processes. Set
+  `MAPANARE_NO_PARSER_CACHE=1` to disable the cache. The self-hosted compiler
+  resolves imports without fixed scan limits or quadratic duplicate searches.
+
+### Fixed
+
+- The self-hosted checker registers C declarations before checking calls.
+  Both compilers check explicit zero-argument signatures. The benchmark now
+  builds the same source directly with each compiler.
+- Both LLVM paths recognize borrowing through checked byte reads and
+  the packed library wrappers. Stage-one linking preserves internal linkage
+  in embedded LLVM templates.
+- Deep import chains no longer invalidate the parent's visited-file list
+  when a child grows its own list before a sibling import.
+
 ## [5.56.0] - 2026-12-21
 
 ### Added

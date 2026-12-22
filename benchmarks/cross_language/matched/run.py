@@ -56,18 +56,6 @@ def prepare(args):
     shutil.copy2(args.mnc, "mnc")
     if sha((args.rattle / "bin/rattle").read_bytes()) != RATTLE_SHA:
         raise RuntimeError("Unexpected Rattle compiler hash")
-    # MNC 5.56 does not register extern fn declarations during semantic checking.
-    # Supply signatures with non-inlineable bodies, then turn ONLY the five
-    # helpers into external declarations with llvm-extract before linking.
-    source = Path("tasks.mn").read_text()
-    stub = (
-        r"\1 { let mut marker: Int = 0\n"
-        r" while marker < 1 { marker = marker + 1 }\n return marker\n}"
-    )
-    adapted, count = re.subn(r'^extern "C" (fn .+)$', stub, source, flags=re.M)
-    if count != len(HELPERS):
-        raise ValueError("Unexpected FFI declarations")
-    Path("native.mn").write_text(adapted)
     sp.run(["clang", "-O2", "-c", "bench.c", "-o", "bench.o"], check=True)
     seeds = [17] if args.pilot else [17, *SEEDS]
     with ProcessPoolExecutor(max_workers=4) as pool:
@@ -90,7 +78,6 @@ def build(args, program, opt, iteration):
     directory.mkdir(parents=True)
     exe = directory / "app"
     ll = directory / "program.ll"
-    raw = directory / "raw.ll"
     flag = f"-O{opt}"
     vector = ["-mavx2"] if opt else []
     commands = []
@@ -141,21 +128,7 @@ def build(args, program, opt, iteration):
         )
     else:
         if program == "Mapanare":
-            commands.append((["./mnc", "emit-llvm", "native.mn", flag], raw))
-            commands.append(
-                (
-                    [
-                        "llvm-extract",
-                        "--delete",
-                        *["--func=" + h for h in HELPERS],
-                        raw,
-                        "-S",
-                        "-o",
-                        ll,
-                    ],
-                    None,
-                )
-            )
+            commands.append((["./mnc", "emit-llvm", "tasks.mn", flag], ll))
         else:
             commands.append(
                 ([sys.executable, "-m", "mapanare", "emit-llvm", "tasks.mn", flag, "-o", ll], None)

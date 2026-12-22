@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import sys
+from functools import cached_property
 from pathlib import Path
 from typing import Any
 
@@ -2046,11 +2047,22 @@ class MapanareTransformer(Transformer):  # type: ignore[type-arg]
 # ---------------------------------------------------------------------------
 
 _GRAMMAR_PATH = Path(__file__).parent / "mapanare.lark"
-_parser = Lark(
-    _GRAMMAR_PATH.read_text(encoding="utf-8"),
-    parser="lalr",
-    transformer=MapanareTransformer(),
-)
+
+
+class _LazyParser:
+    """Metadata commands can import the compiler without preparing a grammar."""
+
+    @cached_property
+    def engine(self) -> Lark:
+        from mapanare._parser_cache import build_parser
+
+        return build_parser(_GRAMMAR_PATH.read_text(encoding="utf-8"), MapanareTransformer())
+
+    def parse(self, source: str) -> Any:
+        return self.engine.parse(source)
+
+
+_parser = _LazyParser()
 
 
 # v5.14.0 Te.1: openers whose colon-block body is comma-separated.

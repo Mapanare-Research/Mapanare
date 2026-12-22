@@ -48,10 +48,7 @@
  * At the LLVM-IR level the second eightbyte is a plain i64 whose
  * high bit is is_heap; Mapanare-generated code reading ``.len`` via
  * ``extractvalue`` must mask bit 63 explicitly, since LLVM does not
- * know about the bitfield layout. The Python bootstrap emitter routes
- * ``.len`` through the ``__mn_str_len`` runtime helper, which reads
- * the bitfield on the C side and therefore returns the masked length.
- * The self-hosted emitter masks inline.
+ * know about the bitfield layout. Both native LLVM emitters mask inline.
  * ----------------------------------------------------------------------- */
 
 typedef struct {
@@ -83,6 +80,16 @@ MN_EXPORT MnString __mn_str_from_parts(const char *data, int64_t len);
 
 /** Create an empty string. */
 MN_EXPORT MnString __mn_str_empty(void);
+
+/* Immutable packed bytes. U32 elements use four little-endian bytes.
+ * Inputs are borrowed. Returned strings follow the ordinary string ABI.
+ * Invalid buffer shapes return an empty string or -1 for scalar queries. */
+MN_EXPORT MnString __mn_packed_u32_fill(int64_t count, int64_t value);
+MN_EXPORT int64_t __mn_packed_u32_at(MnString bytes, int64_t index);
+MN_EXPORT MnString __mn_packed_u32_with(MnString bytes, int64_t index, int64_t value);
+MN_EXPORT MnString __mn_packed_u32_add(MnString a, MnString b);
+MN_EXPORT int64_t __mn_packed_u32_sum(MnString bytes);
+MN_EXPORT MnString __mn_packed_blur3(MnString pixels, int64_t width, int64_t height);
 
 /** Concatenate two strings. Returns a new heap-allocated string. */
 MN_EXPORT MnString __mn_str_concat(MnString a, MnString b);

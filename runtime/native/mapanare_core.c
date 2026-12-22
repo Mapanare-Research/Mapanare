@@ -484,6 +484,163 @@ MN_EXPORT MnString __mn_str_empty(void) {
     return s;
 }
 
+/* Packed byte arrays use MnString ownership and may contain embedded NULs.
+ * Use byte loads/stores in the fallback so sliced and unaligned inputs work
+ * on hosts of either byte order. No raw address is exposed to Mapanare. */
+#if !defined(MN_PACKED_SCALAR) && (defined(__SSE2__) || defined(_M_X64))
+#include <emmintrin.h>
+#define MN_PACKED_SSE2 1
+#else
+#define MN_PACKED_SSE2 0
+#endif
+
+static uint32_t mn_load_u32le(const uint8_t *p) {
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
+           ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+static void mn_store_u32le(uint8_t *p, uint32_t value) {
+    p[0] = (uint8_t)value;
+    p[1] = (uint8_t)(value >> 8);
+    p[2] = (uint8_t)(value >> 16);
+    p[3] = (uint8_t)(value >> 24);
+}
+
+/* Leave room for the trailing NUL on both 32- and 64-bit targets. */
+static int mn_packed_size_ok(uint64_t size) {
+    return size > 0 && size < INT64_MAX && size < SIZE_MAX;
+}
+
+static MnString mn_packed_alloc(size_t size) {
+    MnString result;
+    result.data = (const char *)__mn_alloc((int64_t)size + 1);
+    result.len = size;
+    result.is_heap = 1;
+    return result;
+}
+
+MN_EXPORT MnString __mn_packed_u32_fill(int64_t count, int64_t value) {
+    if (count <= 0 || (uint64_t)count > (uint64_t)INT64_MAX / 4 ||
+        (uint64_t)value > UINT32_MAX || !mn_packed_size_ok((uint64_t)count * 4))
+        return __mn_str_empty();
+    MnString result = mn_packed_alloc((size_t)count * 4);
+    if (value != 0) {
+        for (size_t i = 0; i < result.len; i += 4)
+            mn_store_u32le((uint8_t *)result.data + i, (uint32_t)value);
+    }
+    return result;
+}
+
+MN_EXPORT int64_t __mn_packed_u32_at(MnString bytes, int64_t index) {
+    if (!bytes.data || (bytes.len & 3) || (uint64_t)index >= bytes.len / 4) return -1;
+    return mn_load_u32le((const uint8_t *)bytes.data + 4 * (size_t)index);
+}
+
+MN_EXPORT MnString __mn_packed_u32_with(MnString bytes, int64_t index, int64_t value) {
+    if ((uint64_t)value > UINT32_MAX || !mn_packed_size_ok(bytes.len) ||
+        __mn_packed_u32_at(bytes, index) < 0) return __mn_str_empty();
+    MnString result = __mn_str_from_parts(bytes.data, (int64_t)bytes.len);
+    mn_store_u32le((uint8_t *)result.data + 4 * (size_t)index, (uint32_t)value);
+    return result;
+}
+
+MN_EXPORT MnString __mn_packed_u32_add(MnString a, MnString b) {
+    if (!a.data || !b.data || a.len != b.len || (a.len & 3) ||
+        !mn_packed_size_ok(a.len)) return __mn_str_empty();
+    MnString result = mn_packed_alloc((size_t)a.len);
+    const uint8_t *x = (const uint8_t *)a.data, *y = (const uint8_t *)b.data;
+    uint8_t *dst = (uint8_t *)result.data;
+    size_t i = 0, n = (size_t)a.len;
+#if MN_PACKED_SSE2
+    for (; n - i >= 16; i += 16) {
+        __m128i vx = _mm_loadu_si128((const __m128i *)(x + i));
+        __m128i vy = _mm_loadu_si128((const __m128i *)(y + i));
+        _mm_storeu_si128((__m128i *)(dst + i), _mm_add_epi32(vx, vy));
+    }
+#endif
+    for (; i < n; i += 4)
+        mn_store_u32le(dst + i, mn_load_u32le(x + i) + mn_load_u32le(y + i));
+    return result;
+}
+
+MN_EXPORT int64_t __mn_packed_u32_sum(MnString bytes) {
+    if ((bytes.len & 3) || (!bytes.data && bytes.len)) return -1;
+    const uint8_t *p = (const uint8_t *)bytes.data;
+    size_t i = 0, n = (size_t)bytes.len;
+    uint64_t total = 0;
+#if MN_PACKED_SSE2
+    const __m128i zero = _mm_setzero_si128();
+    /* Fold partial sums at bounded intervals to check signed overflow. */
+    while (n - i >= 16) {
+        size_t chunk = n - i > 65536 ? 65536 : (n - i) & ~(size_t)15;
+        size_t end = i + chunk;
+        __m128i sum = zero;
+        for (; i < end; i += 16) {
+            __m128i v = _mm_loadu_si128((const __m128i *)(p + i));
+            sum = _mm_add_epi64(sum, _mm_unpacklo_epi32(v, zero));
+            sum = _mm_add_epi64(sum, _mm_unpackhi_epi32(v, zero));
+        }
+        uint64_t partial[2];
+        _mm_storeu_si128((__m128i *)partial, sum);
+        total += partial[0] + partial[1];
+        if (total > INT64_MAX) return -1;
+    }
+#endif
+    for (; i < n; i += 4) {
+        total += mn_load_u32le(p + i);
+        if (total > INT64_MAX) return -1;
+    }
+    return (int64_t)total;
+}
+
+/* A 3x3 grayscale box filter. Preserve border pixels and round down, as in
+ * a direct nine-sample average. SIMD loads stay within each row. */
+MN_EXPORT MnString __mn_packed_blur3(MnString pixels, int64_t width, int64_t height) {
+    if (!pixels.data || width < 1 || height < 1 || width > INT64_MAX / height ||
+        (uint64_t)(width * height) != pixels.len || !mn_packed_size_ok(pixels.len))
+        return __mn_str_empty();
+    if (width < 3 || height < 3)
+        return __mn_str_from_parts(pixels.data, (int64_t)pixels.len);
+    const uint8_t *src = (const uint8_t *)pixels.data;
+    const size_t w = (size_t)width, h = (size_t)height;
+    MnString result = mn_packed_alloc((size_t)pixels.len);
+    uint8_t *dst = (uint8_t *)result.data;
+    memcpy(dst, src, w);
+    memcpy(dst + (h - 1) * w, src + (h - 1) * w, w);
+    for (size_t y = 1; y < h - 1; ++y) {
+        size_t row = y * w, x = 1;
+        dst[row] = src[row];
+        dst[row + w - 1] = src[row + w - 1];
+#if MN_PACKED_SSE2
+        const __m128i zero = _mm_setzero_si128();
+        const __m128i reciprocal = _mm_set1_epi16(7282);
+        for (; w - 1 - x >= 16; x += 16) {
+            __m128i lo = zero, hi = zero;
+            for (size_t j = 0; j < 3; ++j) {
+                const uint8_t *p = src + row - w + j * w + x - 1;
+                for (size_t k = 0; k < 3; ++k) {
+                    __m128i bytes = _mm_loadu_si128((const __m128i *)(p + k));
+                    lo = _mm_add_epi16(lo, _mm_unpacklo_epi8(bytes, zero));
+                    hi = _mm_add_epi16(hi, _mm_unpackhi_epi8(bytes, zero));
+                }
+            }
+            /* ceil(2^16/9) gives exact floor division for sums in 0..2295. */
+            lo = _mm_mulhi_epu16(lo, reciprocal);
+            hi = _mm_mulhi_epu16(hi, reciprocal);
+            _mm_storeu_si128((__m128i *)(dst + row + x), _mm_packus_epi16(lo, hi));
+        }
+#endif
+        for (; x < w - 1; ++x) {
+            const uint8_t *p = src + row - w + x - 1;
+            unsigned sum = 0;
+            for (size_t j = 0; j < 3; ++j)
+                sum += p[j * w] + p[j * w + 1] + p[j * w + 2];
+            dst[row + x] = (uint8_t)(sum / 9);
+        }
+    }
+    return result;
+}
+
 MN_EXPORT MnString __mn_str_concat(MnString a, MnString b) {
     if (a.len <= 0 && b.len <= 0) return __mn_str_empty();
     if (a.len <= 0) return __mn_str_from_parts(b.data, (int64_t)b.len);

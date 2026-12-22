@@ -1,0 +1,28 @@
+// Packed, immutable binary data. Four little-endian bytes per unsigned integer.
+// A String is a length-delimited buffer here, including any embedded zeros.
+extern "C" fn __mn_packed_u32_fill(count: Int, value: Int) -> String
+extern "C" fn __mn_packed_u32_at(data: String, index: Int) -> Int
+extern "C" fn __mn_packed_u32_with(data: String, index: Int, value: Int) -> String
+extern "C" fn __mn_packed_u32_add(a: String, b: String) -> String
+extern "C" fn __mn_packed_u32_sum(data: String) -> Int
+extern "C" fn __mn_packed_blur3(pixels: String, width: Int, height: Int) -> String
+
+// Construct count copies of a value in 0..4294967295, or empty on invalid input.
+pub fn u32_fill(count: Int, value: Int) -> String = __mn_packed_u32_fill(count, value)
+
+// Element access by index. Returns -1 on malformed input or an invalid index.
+pub fn u32_at(data: String, index: Int) -> Int = __mn_packed_u32_at(data, index)
+
+// Copy with a single replacement. Invalid input returns an empty buffer.
+pub fn u32_with(data: String, index: Int, value: Int) -> String:
+    return __mn_packed_u32_with(data, index, value)
+
+// Lane-wise addition modulo 2^32. Inputs must have equal lengths in whole lanes.
+pub fn u32_add(a: String, b: String) -> String = __mn_packed_u32_add(a, b)
+
+// Sum into Int. Returns -1 on a partial lane or signed overflow.
+pub fn u32_sum(data: String) -> Int = __mn_packed_u32_sum(data)
+
+// Grayscale box filter over row-major bytes. Retain the one-pixel border.
+pub fn blur3_u8(pixels: String, width: Int, height: Int) -> String:
+    return __mn_packed_blur3(pixels, width, height)
