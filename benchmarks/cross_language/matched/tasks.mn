@@ -1,0 +1,198 @@
+// Matched tasks on the little-endian fixtures from Arjay McCandless.
+// "input.bin" and stdin refer to the same regular file. Only Mapanare
+// runs between the two clock calls. Int stores each u32 as a 64-bit value.
+extern "C" fn bench_write_u8(value: Int) -> Int
+extern "C" fn bench_read_u32() -> Int
+extern "C" fn bench_write_u32(value: Int) -> Int
+extern "C" fn bench_start() -> Int
+extern "C" fn bench_stop() -> Int
+
+fn merge_runs(src: List<Int>, dst: List<Int>, count: Int, width: Int) {
+    let mut base: Int = 0
+    while base < count {
+        let mut split: Int = base + width
+        if split > count { split = count }
+        let mut limit: Int = base + width * 2
+        if limit > count { limit = count }
+        let mut i: Int = base
+        let mut j: Int = split
+        let mut pos: Int = base
+        while pos < limit {
+            let mut from_left: Bool = j == limit
+            if j < limit && i < split {
+                from_left = src[i] <= src[j]
+            }
+            if from_left {
+                dst[pos] = src[i]
+                i = i + 1
+            } else {
+                dst[pos] = src[j]
+                j = j + 1
+            }
+            pos = pos + 1
+        }
+        base = limit
+    }
+}
+
+fn sort_ids(count: Int) {
+    let mut ids: List<Int> = []
+    let mut scratch: List<Int> = []
+    for i in 0..count {
+        ids.push(bench_read_u32())
+        scratch.push(4294967295)
+    }
+    bench_start()
+    let mut width: Int = 1
+    let mut original: Bool = true
+    while width < count {
+        if original {
+            merge_runs(ids, scratch, count, width)
+        } else {
+            merge_runs(scratch, ids, count, width)
+        }
+        width = width * 2
+        original = !original
+    }
+    bench_stop()
+    for k in 0..count {
+        if original {
+            bench_write_u32(ids[k])
+        } else {
+            bench_write_u32(scratch[k])
+        }
+    }
+}
+
+// Synthetic decimal fields without quoting. Only the loop is timed.
+fn sum_csv(size: Int, shops: Int) {
+    let file: String = read_file("input.bin")
+    let limit: Int = 12 + size
+    if len(file) != limit { return }
+    let mut totals: List<Int> = []
+    for index in 0..shops {
+        totals.push(0)
+    }
+    let mut number: Int = 0
+    let mut shop: Int = 0
+    let mut i: Int = 12
+    bench_start()
+    while i < limit {
+        let byte: Int = file.byte_at(i)
+        if byte >= 48 && byte < 58 {
+            number = number * 10 + (byte - 48)
+        } else if byte == 44 {
+            shop = number
+            number = 0
+        } else {
+            if byte != 10 || shop >= shops { return }
+            totals[shop] = totals[shop] + number
+            number = 0
+        }
+        i = i + 1
+    }
+    bench_stop()
+    for k in 0..shops {
+        bench_write_u32(totals[k])
+    }
+}
+
+fn count_bytes(size: Int) {
+    let file: String = read_file("input.bin")
+    let limit: Int = 12 + size
+    if len(file) != limit { return }
+    let mut counts: List<Int> = []
+    for k in 0..256 {
+        counts.push(0)
+    }
+    let mut i: Int = 12
+    bench_start()
+    while i < limit {
+        let b: Int = file.byte_at(i)
+        counts[b] = counts[b] + 1
+        i = i + 1
+    }
+    bench_stop()
+    for j in 0..256 {
+        bench_write_u32(counts[j])
+    }
+}
+
+fn lookup_keys(n: Int, queries: Int) {
+    let mut keys: List<Int> = []
+    let mut found: List<Int> = []
+    let size: Int = n + queries
+    for a in 0..size {
+        keys.push(bench_read_u32())
+    }
+    for q in 0..queries {
+        found.push(4294967295)
+    }
+    bench_start()
+    for index in 0..queries {
+        let target: Int = keys[n + index]
+        let mut lower: Int = 0
+        let mut upper: Int = n
+        while lower < upper {
+            let pivot: Int = lower + (upper - lower) / 2
+            if keys[pivot] < target {
+                lower = pivot + 1
+            } else {
+                upper = pivot
+            }
+        }
+        found[index] = lower
+    }
+    bench_stop()
+    for k in 0..queries {
+        bench_write_u32(found[k])
+    }
+}
+
+fn blur_pixels(w: Int, h: Int) {
+    let file: String = read_file("input.bin")
+    let size: Int = w * h
+    if len(file) != 12 + size { return }
+    let mut pixels: List<Int> = []
+    for k in 0..size {
+        pixels.push(file.byte_at(12 + k))
+    }
+    bench_start()
+    let mut y: Int = 1
+    while y < h - 1 {
+        let mut x: Int = 1
+        while x < w - 1 {
+            let p: Int = y * w + x + 12
+            let above: Int = file.byte_at(p - w - 1) + file.byte_at(p - w) + file.byte_at(p - w + 1)
+            let middle: Int = file.byte_at(p - 1) + file.byte_at(p) + file.byte_at(p + 1)
+            let below: Int = file.byte_at(p + w - 1) + file.byte_at(p + w) + file.byte_at(p + w + 1)
+            pixels[p - 12] = (above + middle + below) / 9
+            x = x + 1
+        }
+        y = y + 1
+    }
+    bench_stop()
+    for pos in 0..size {
+        bench_write_u8(pixels[pos])
+    }
+}
+
+fn main() {
+    let task: Int = bench_read_u32()
+    let n: Int = bench_read_u32()
+    let m: Int = bench_read_u32()
+    if n < 1 || n > 134217728 || m > 16777216 { return }
+    if task == 1 {
+        lookup_keys(n, m)
+    } else if task == 2 {
+        sort_ids(n)
+    } else if task == 3 {
+        sum_csv(n, m)
+    } else if task == 4 {
+        if n >= 3 && m >= 3 && n * m <= 134217728 {
+            blur_pixels(n, m)
+        }
+    } else if task == 5 {
+        count_bytes(n)
+    }
+}
