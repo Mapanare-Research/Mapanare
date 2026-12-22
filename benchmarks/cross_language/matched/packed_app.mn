@@ -1,6 +1,6 @@
-// Library variant. Include output allocation in the filter timer.
+// Library variant. Include output allocation in both timers.
 // The reference loops in tasks.mn intentionally keep the original data layout.
-import packed {u32_at, blur3_u8}
+import packed {u32_at, u32_lower_bounds, blur3_u8}
 
 extern "C" fn bench_write_u8(value: Int) -> Int
 extern "C" fn bench_read_u32() -> Int
@@ -24,22 +24,13 @@ fn main():
             bench_write_u8(filtered.byte_at(i))
     else if task == 1:
         if n < 1 || m < 1 || len(file) != 12 + (n + m) * 4: return
-        let mut found: List<Int> = []
-        for q in 0..m:
-            found.push(4294967295)
-        // The first three 32-bit words form the fixture header.
+        // Prepare the two input buffers before starting the timer, just
+        // as the other builds decode the fixture header and input arrays.
+        let keys: String = file.substr(12, n * 4)
+        let queries: String = file.substr(12 + n * 4, m * 4)
         bench_start()
-        for q in 0..m:
-            let key: Int = u32_at(file, 3 + n + q)
-            let mut lo: Int = 0
-            let mut hi: Int = n
-            while lo < hi:
-                let mid: Int = lo + (hi - lo) / 2
-                if u32_at(file, 3 + mid) < key:
-                    lo = mid + 1
-                else:
-                    hi = mid
-            found[q] = lo
+        let found: String = u32_lower_bounds(keys, queries)
         bench_stop()
+        if len(found) != m * 4: return
         for j in 0..m:
-            bench_write_u32(found[j])
+            bench_write_u32(u32_at(found, j))

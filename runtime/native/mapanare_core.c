@@ -563,6 +563,51 @@ MN_EXPORT MnString __mn_packed_u32_add(MnString a, MnString b) {
     return result;
 }
 
+/* Search independent queries at the same depth together. A cache miss for
+ * one lane can overlap the probes for the others. For each lane the answer
+ * lies in [base, base + span]. Halving span rounds down, and moving by
+ * span - half on a strict comparison preserves that invariant even when
+ * the two candidate ranges overlap by one index. */
+MN_EXPORT MnString __mn_packed_u32_lower_bounds(MnString keys, MnString queries) {
+    if ((keys.len & 3) || (queries.len & 3) || keys.len / 4 > UINT32_MAX ||
+        (keys.len && (!keys.data || !mn_packed_size_ok(keys.len))) ||
+        !queries.data || !mn_packed_size_ok(queries.len)) return __mn_str_empty();
+
+    MnString result = mn_packed_alloc((size_t)queries.len);
+    if (!keys.len) return result;  /* All insertion indices are zero. */
+    const uint8_t *data = (const uint8_t *)keys.data;
+    const uint8_t *input = (const uint8_t *)queries.data;
+    uint8_t *out = (uint8_t *)result.data;
+    const size_t count = (size_t)queries.len / 4;
+    const uint32_t n = (uint32_t)(keys.len / 4);
+    enum { BATCH = 32 };
+    for (size_t offset = 0; offset < count; offset += BATCH) {
+        uint32_t base[BATCH] = {0}, target[BATCH];
+        size_t lanes = count - offset < BATCH ? count - offset : BATCH;
+        for (size_t j = 0; j < lanes; ++j)
+            target[j] = mn_load_u32le(input + 4 * (offset + j));
+        for (uint32_t span = n; span; span >>= 1) {
+            uint32_t half = span >> 1;
+            for (size_t j = 0; j < lanes; ++j) {
+                size_t probe = base[j] + half;
+                uint32_t key = mn_load_u32le(data + 4 * probe);
+                base[j] += (0u - (uint32_t)(key < target[j])) & (span - half);
+#if defined(__GNUC__) || defined(__clang__)
+                /* The next probe is a valid key if half > 0. Skip hints
+                 * when the keys fit in cache or the next read is nearby. */
+                if (n >= 32768 && half >= 16) {
+                    size_t next = base[j] + (half >> 1);
+                    __builtin_prefetch(data + 4 * next, 0, 1);
+                }
+#endif
+            }
+        }
+        for (size_t j = 0; j < lanes; ++j)
+            mn_store_u32le(out + 4 * (offset + j), base[j]);
+    }
+    return result;
+}
+
 MN_EXPORT int64_t __mn_packed_u32_sum(MnString bytes) {
     if ((bytes.len & 3) || (!bytes.data && bytes.len)) return -1;
     const uint8_t *p = (const uint8_t *)bytes.data;
@@ -593,6 +638,77 @@ MN_EXPORT int64_t __mn_packed_u32_sum(MnString bytes) {
     return (int64_t)total;
 }
 
+#if MN_PACKED_SSE2 && (defined(__GNUC__) || defined(__clang__)) && \
+    (defined(__i386__) || defined(__x86_64__)) && !defined(MN_PACKED_NO_AVX2)
+#include <immintrin.h>
+#define MN_BLUR_AVX2 1
+
+/* Split even and odd output pixels into 16-bit lanes. The two loads
+ * cover neighboring byte pairs (a,b) and (c,d); their shared inner
+ * sum b+c contributes to both a+b+c and b+c+d. */
+typedef struct { __m256i even, odd; } MnBlurPairs;
+
+__attribute__((target("avx2")))
+static inline MnBlurPairs mn_blur_horizontal(const uint8_t *p) {
+    const __m256i mask = _mm256_set1_epi16(255);
+    __m256i ab = _mm256_loadu_si256((const __m256i *)p);
+    __m256i cd = _mm256_loadu_si256((const __m256i *)(p + 2));
+    __m256i mid = _mm256_add_epi16(_mm256_srli_epi16(ab, 8), _mm256_and_si256(cd, mask));
+    MnBlurPairs sums;
+    sums.even = _mm256_add_epi16(mid, _mm256_and_si256(ab, mask));
+    sums.odd = _mm256_add_epi16(mid, _mm256_srli_epi16(cd, 8));
+    return sums;
+}
+
+__attribute__((target("avx2")))
+static inline void mn_blur_store(uint8_t *dst, MnBlurPairs a, MnBlurPairs b, MnBlurPairs c) {
+    /* ceil(2^16/9) gives exact floor division for sums in 0..2295. */
+    const __m256i reciprocal = _mm256_set1_epi16(7282);
+    __m256i even = _mm256_add_epi16(_mm256_add_epi16(a.even, b.even), c.even);
+    __m256i odd = _mm256_add_epi16(_mm256_add_epi16(a.odd, b.odd), c.odd);
+    even = _mm256_mulhi_epu16(even, reciprocal);
+    odd = _mm256_mulhi_epu16(odd, reciprocal);
+    _mm256_storeu_si256((__m256i *)dst, _mm256_or_si256(even, _mm256_slli_epi16(odd, 8)));
+}
+
+/* Process four output rows together so each horizontal sum feeds up
+ * to three rows without a temporary image. Overlap the final vector
+ * when necessary, keeping its reads entirely inside the source row. */
+__attribute__((target("avx2")))
+static void mn_blur_avx2(const uint8_t *src, uint8_t *dst, size_t w, size_t h) {
+    size_t y = 1;
+    for (; h - 1 - y >= 4; y += 4) {
+        for (size_t x = 1;;) {
+            const uint8_t *p = src + (y - 1) * w + x - 1;
+            uint8_t *out = dst + y * w + x;
+            MnBlurPairs a = mn_blur_horizontal(p);
+            MnBlurPairs b = mn_blur_horizontal(p + w);
+            MnBlurPairs c = mn_blur_horizontal(p + 2*w);
+            mn_blur_store(out, a, b, c);
+            a = mn_blur_horizontal(p + 3*w);
+            mn_blur_store(out + w, b, c, a);
+            b = mn_blur_horizontal(p + 4*w);
+            mn_blur_store(out + 2*w, c, a, b);
+            c = mn_blur_horizontal(p + 5*w);
+            mn_blur_store(out + 3*w, a, b, c);
+            if (x == w - 33) break;
+            x = w - 33 - x < 32 ? w - 33 : x + 32;
+        }
+    }
+    for (; y < h - 1; ++y) {
+        for (size_t x = 1;;) {
+            const uint8_t *p = src + (y - 1) * w + x - 1;
+            mn_blur_store(dst + y*w + x, mn_blur_horizontal(p),
+                          mn_blur_horizontal(p + w), mn_blur_horizontal(p + 2*w));
+            if (x == w - 33) break;
+            x = w - 33 - x < 32 ? w - 33 : x + 32;
+        }
+    }
+}
+#else
+#define MN_BLUR_AVX2 0
+#endif
+
 /* A 3x3 grayscale box filter. Preserve border pixels and round down, as in
  * a direct nine-sample average. SIMD loads stay within each row. */
 MN_EXPORT MnString __mn_packed_blur3(MnString pixels, int64_t width, int64_t height) {
@@ -603,10 +719,25 @@ MN_EXPORT MnString __mn_packed_blur3(MnString pixels, int64_t width, int64_t hei
         return __mn_str_from_parts(pixels.data, (int64_t)pixels.len);
     const uint8_t *src = (const uint8_t *)pixels.data;
     const size_t w = (size_t)width, h = (size_t)height;
-    MnString result = mn_packed_alloc((size_t)pixels.len);
+    /* Every pixel is written, including the borders. Avoid clearing an
+     * entire image first when the allocator reuses an existing buffer. */
+    int64_t bytes = (int64_t)pixels.len + 1;
+    MN_PROFILE_ALLOC(bytes);
+    MnString result = {(const char *)__mn_realloc(NULL, bytes), pixels.len, 1};
     uint8_t *dst = (uint8_t *)result.data;
+    dst[pixels.len] = 0;
     memcpy(dst, src, w);
     memcpy(dst + (h - 1) * w, src + (h - 1) * w, w);
+#if MN_BLUR_AVX2
+    if (w >= 34 && __builtin_cpu_supports("avx2")) {
+        mn_blur_avx2(src, dst, w, h);
+        for (size_t y = 1; y < h - 1; ++y) {
+            dst[y*w] = src[y*w];
+            dst[y*w + w - 1] = src[y*w + w - 1];
+        }
+        return result;
+    }
+#endif
     for (size_t y = 1; y < h - 1; ++y) {
         size_t row = y * w, x = 1;
         dst[row] = src[row];

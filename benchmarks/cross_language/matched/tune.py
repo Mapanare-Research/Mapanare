@@ -26,7 +26,7 @@ def experiment(args):
                 "-mavx2",
                 "-fPIC",
                 *flags,
-                '-DMAPANARE_VERSION="5.58.0"',
+                '-DMAPANARE_VERSION="5.59.0"',
                 "-c",
                 args.core,
                 "-o",

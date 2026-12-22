@@ -4,6 +4,7 @@ extern "C" fn __mn_packed_u32_fill(count: Int, value: Int) -> String
 extern "C" fn __mn_packed_u32_at(data: String, index: Int) -> Int
 extern "C" fn __mn_packed_u32_with(data: String, index: Int, value: Int) -> String
 extern "C" fn __mn_packed_u32_add(a: String, b: String) -> String
+extern "C" fn __mn_packed_u32_lower_bounds(keys: String, queries: String) -> String
 extern "C" fn __mn_packed_u32_sum(data: String) -> Int
 extern "C" fn __mn_packed_blur3(pixels: String, width: Int, height: Int) -> String
 
@@ -19,6 +20,13 @@ pub fn u32_with(data: String, index: Int, value: Int) -> String:
 
 // Lane-wise addition modulo 2^32. Inputs must have equal lengths in whole lanes.
 pub fn u32_add(a: String, b: String) -> String = __mn_packed_u32_add(a, b)
+
+// For each query, return the first index with keys[index] >= query, or
+// the key count if none. Keys must be sorted in ascending unsigned order.
+// Inputs and result are packed u32. Partial lanes or more than 4294967295
+// keys return an empty buffer. Empty keys give one zero per query.
+pub fn u32_lower_bounds(keys: String, queries: String) -> String:
+    return __mn_packed_u32_lower_bounds(keys, queries)
 
 // Sum into Int. Returns -1 on a partial lane or signed overflow.
 pub fn u32_sum(data: String) -> Int = __mn_packed_u32_sum(data)

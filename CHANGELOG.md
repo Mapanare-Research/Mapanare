@@ -7,6 +7,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [5.59.0] - 2026-12-22
+
+### Added
+
+- Both LLVM compilers support [batched lower-bound searches](docs/guides/packed.md)
+  on sorted, packed 32-bit keys.
+- [Incremental LLVM emission](docs/guides/incremental.md) reuses unchanged
+  standalone modules with either compiler.
+
+### Changed
+
+- The grayscale box filter uses AVX2 when available and retains SSE2 and
+  scalar paths. Direct packed wrappers transfer their fresh results without
+  another buffer copy in the bootstrap compiler.
+- Bootstrap groups large sets of owned strings and list fields into arrays
+  and releases them in loops to reduce repeated LLVM at return sites.
+
+### Fixed
+
+- The seed build preserves LLVM string constants when removing internal
+  linkage from function definitions.
+
 ## [5.58.0] - 2026-12-22
 
 ### Added

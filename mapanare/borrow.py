@@ -35,6 +35,7 @@ _PACKED_READERS: dict[str, tuple[tuple[TypeKind, ...], TypeKind]] = {
     "__mn_packed_u32_at": ((TypeKind.STRING, TypeKind.INT), TypeKind.INT),
     "__mn_packed_u32_sum": ((TypeKind.STRING,), TypeKind.INT),
     "__mn_packed_u32_add": ((TypeKind.STRING, TypeKind.STRING), TypeKind.STRING),
+    "__mn_packed_u32_lower_bounds": ((TypeKind.STRING, TypeKind.STRING), TypeKind.STRING),
     "__mn_packed_u32_with": ((TypeKind.STRING, TypeKind.INT, TypeKind.INT), TypeKind.STRING),
     "__mn_packed_blur3": ((TypeKind.STRING, TypeKind.INT, TypeKind.INT), TypeKind.STRING),
 }

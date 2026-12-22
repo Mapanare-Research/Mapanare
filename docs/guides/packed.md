@@ -1,7 +1,7 @@
 # Packed numbers and grayscale images
 
 Both LLVM compilers can use [packed.mn](../../stdlib/packed.mn) with the
-5.57.0 native runtime. Rebuild the runtime with `make build-rt` after
+5.59.0 native runtime. Rebuild the runtime with `make build-rt` after
 updating a source checkout. Copy `stdlib/packed.mn` beside the program
 so that both compilers resolve the same module.
 
@@ -29,12 +29,38 @@ layout. Indexes count elements starting at zero.
 | `u32_with(data, index, value)` | A full copy with one element replaced | Empty buffer |
 | `u32_add(a, b)` | Pairwise addition modulo 2³² | Empty buffer for unequal lengths or partial elements |
 | `u32_sum(data)` | Sum as a signed 64-bit `Int` | -1 for a partial element or overflow |
+| `u32_lower_bounds(keys, queries)` | One packed insertion index per query | Empty buffer for partial elements or more than 4,294,967,295 keys |
 | `blur3_u8(pixels, width, height)` | Grayscale bytes in row order | Empty buffer for nonpositive dimensions or a byte length different from width × height |
+
+## Search sorted keys
+
+Supply keys in ascending unsigned order. The runtime trusts the order and
+does not scan the keys to validate it. Each result points to the first key
+greater than or equal to the query. A result equal to the number of keys
+means every key was smaller. Duplicates resolve to the first occurrence.
+The query order is preserved.
+
+```mn
+import packed {u32_fill, u32_with, u32_at, u32_lower_bounds}
+
+fn main():
+    let keys: String = u32_with(u32_fill(3, 7), 2, 12)
+    let queries: String = u32_with(u32_fill(2, 7), 1, 10)
+    let positions: String = u32_lower_bounds(keys, queries)
+    print(u32_at(positions, 0))  // 0
+    print(u32_at(positions, 1))  // 2
+```
+
+The runtime interleaves up to 32 independent searches so the CPU can
+fetch several keys at once. It allocates a new packed result. Empty keys
+produce one zero for every query.
+
+## Filter grayscale pixels
 
 The filter averages each interior pixel and its eight neighbors, rounding
 down and preserving the outer border. Images smaller than three pixels
-in either direction are copied unchanged. The runtime uses SSE2 when
-available for addition, summation and blur, with scalar handling for tails
-and other targets. Per-element access is scalar. For a workload dominated
-by small random lookups, check the [measurements](../../benchmarks/cross_language/matched/README.md)
-before choosing a representation.
+in either direction are copied unchanged. On supported x86 builds, the
+runtime checks for AVX2 before using the four-row filter for widths of at
+least 34 pixels. Other targets use the SSE2 or scalar implementation.
+See the [measurements](../../benchmarks/cross_language/matched/README.md)
+for timings that include output allocation.

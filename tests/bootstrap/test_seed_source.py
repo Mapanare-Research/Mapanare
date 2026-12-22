@@ -64,11 +64,25 @@ case "$FAILURE" in
     echo "Undefined function '__mn_build_cache_lookup'" >&2
     exit 7 ;;
   seed-empty) exit 0 ;;
-  *) echo '; stage one' ;;
+  *)
+    echo 'define internal void @f() { ret void }'
+    echo '@s = constant [16 x i8] c"define internal "' ;;
 esac
 """,
     )
-    _executable(tmp_path / "clang", "exit 0")
+    _executable(
+        tmp_path / "clang",
+        """
+for arg in "$@"; do
+    case "$arg" in
+        */mapanare_stage1.ll)
+            grep -Fxq 'define void @f() { ret void }' "$arg"
+            grep -Fxq '@s = constant [16 x i8] c"define internal "' "$arg"
+            ;;
+    esac
+done
+""",
+    )
     _executable(tmp_path / "llvm-as", 'test -s "$1"')
     _executable(
         tmp_path / "gcc",

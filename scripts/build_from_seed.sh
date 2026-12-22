@@ -83,8 +83,9 @@ STAGE1_LL="${WORK}/mapanare_stage1.ll"
 test -s "${STAGE1_LL}" || { echo "error: seed emitted empty stage 1 IR" >&2; exit 1; }
 echo "  IR: $(wc -l < "${STAGE1_LL}") lines"
 
-# Remove 'internal' linkage (LLVM -O2 may strip needed functions)
-sed -i 's/define internal /define /g' "${STAGE1_LL}"
+# Only change function definitions. String constants may contain the same
+# words as data, and editing them would invalidate their LLVM byte lengths.
+sed -i 's/^define internal /define /' "${STAGE1_LL}"
 
 echo "[2/4] Stage 1: compiling stage1 IR → stage1 binary"
 STAGE1_O="${WORK}/mapanare_stage1.o"

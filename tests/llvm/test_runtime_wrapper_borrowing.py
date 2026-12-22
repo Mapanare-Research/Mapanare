@@ -25,6 +25,7 @@ def test_packed_and_byte_wrappers_borrow_inputs() -> None:
         "u32_at",
         "u32_sum",
         "u32_add",
+        "u32_lower_bounds",
         "u32_with",
         "blur3_u8",
     }

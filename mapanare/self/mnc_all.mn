@@ -15640,7 +15640,7 @@ fn packed_borrows_inputs(f: MIRFunction) -> Bool:
     for pi in 0..arity:
         let mut expected: Int = TK_INT()
         if pi == 0 && name != "__mn_packed_u32_fill": expected = TK_STRING()
-        if name == "__mn_packed_u32_add": expected = TK_STRING()
+        if name == "__mn_packed_u32_add" || name == "__mn_packed_u32_lower_bounds": expected = TK_STRING()
         if args[pi].ty.kind != expected || f.params[pi].ty.kind != expected: return false
     let mut slots: List<String> = []
     let last: Int = n - 2
@@ -19895,6 +19895,7 @@ fn is_packed_primitive(name: String) -> Bool:
     if !name.starts_with("__mn_packed_"): return false
     if name == "__mn_packed_u32_fill" || name == "__mn_packed_u32_at": return true
     if name == "__mn_packed_u32_with" || name == "__mn_packed_u32_add": return true
+    if name == "__mn_packed_u32_lower_bounds": return true
     return name == "__mn_packed_u32_sum" || name == "__mn_packed_blur3"
 
 fn emit_mir_call(st: EmitState, dest: Value, fn_name: String, args: List<Value>) -> EmitState:

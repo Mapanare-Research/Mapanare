@@ -682,6 +682,7 @@ _RUNTIME_FN_SIGS: dict[str, tuple[str, list[str]]] = {
     "__mn_packed_u32_at": (I64, [STR, I64]),
     "__mn_packed_u32_with": (STR, [STR, I64, I64]),
     "__mn_packed_u32_add": (STR, [STR, STR]),
+    "__mn_packed_u32_lower_bounds": (STR, [STR, STR]),
     "__mn_packed_u32_sum": (I64, [STR]),
     "__mn_packed_blur3": (STR, [STR, I64, I64]),
     "__mn_regex_compile_str": (I64, [STR]),
@@ -1123,7 +1124,15 @@ class LLVMTextEmitter:
         # Compute before any body so forward calls follow the same ownership
         # rule. Purity alone is insufficient: returned/captured inputs escape.
         self._borrowing_fns = {f.name for f in mir.functions if function_borrows_arguments(f)}
-        self._borrowing_fns.update(runtime_wrapper_borrowers(mir))
+        runtime_wrappers = runtime_wrapper_borrowers(mir)
+        self._borrowing_fns.update(runtime_wrappers)
+        # Only direct, signature-checked packed wrappers return fresh buffers.
+        # A general borrowing function could return an alias of its input.
+        self._fresh_string_wrappers = {
+            f.name
+            for f in mir.functions
+            if f.name in runtime_wrappers and f.return_type.kind == TypeKind.STRING
+        }
         self._borrowing_fns.update(sort_functions)
         self._option_readers = _option_readers(mir.functions)
         self._owned_map_factories = owned_map_factories(mir.functions)
@@ -1981,8 +1990,7 @@ class LLVMTextEmitter:
         non-returned strings.
         """
         slot = self._f("str_track")
-        self._ent.append(f"  {slot} = alloca {{ptr, i64}}, align 8")
-        self._ent.append(f"  store {{ptr, i64}} zeroinitializer, ptr {slot}")
+        # Storage is emitted after all blocks, once the slot count is known.
         # v5.4.3 — Rt.03: free-before-store inside loop bodies.
         if self._loop_depth > 0:
             prev = self._f("prev_str")
@@ -2253,6 +2261,54 @@ class LLVMTextEmitter:
             self._rt("__mn_map_retain", PTR, [PTR], [(field, PTR)])
         return value
 
+    def _owner_storage(self, slots: list[str], ty: str, base: str) -> None:
+        """Keep individual addresses for writes and a dense array for bulk cleanup."""
+        if len(slots) < 16:
+            for slot in slots:
+                self._ent.append(f"  {slot} = alloca {ty}, align 8")
+                self._ent.append(f"  store {ty} zeroinitializer, ptr {slot}")
+            return
+        array = f"[{len(slots)} x {ty}]"
+        self._ent.append(f"  {base} = alloca {array}, align 8")
+        self._ent.append(f"  store {array} zeroinitializer, ptr {base}")
+        for i, slot in enumerate(slots):
+            self._ent.append(f"  {slot} = getelementptr inbounds {ty}, ptr {base}, i64 {i}")
+
+    def _drop_owner_slots(self, slots: list[str], ty: str, base: str) -> None:
+        """Free in declaration order. Both runtime operations accept zeroed slots."""
+        if not slots:
+            return
+        if ty == LIST:
+            self._ensure("__mn_list_free", VOID, [PTR])
+        if len(slots) < 16:
+            for slot in slots:
+                self._drop_owner_slot(slot, ty)
+            return
+        start = self._f("owners.start")[1:]
+        loop = self._f("owners.loop")[1:]
+        done = self._f("owners.done")[1:]
+        index, addr, following, more = (self._f("owner") for _ in range(4))
+        self._L(f"br label %{start}")
+        self._blk[start] = [f"  br label %{loop}"]
+        self._blk[loop] = []
+        self._cb = loop
+        self._L(f"{index} = phi i64 [ 0, %{start} ], [ {following}, %{loop} ]")
+        self._L(f"{addr} = getelementptr inbounds {ty}, ptr {base}, i64 {index}")
+        self._drop_owner_slot(addr, ty)
+        self._L(f"{following} = add i64 {index}, 1")
+        self._L(f"{more} = icmp ult i64 {following}, {len(slots)}")
+        self._L(f"br i1 {more}, label %{loop}, label %{done}")
+        self._blk[done] = []
+        self._cb = done
+
+    def _drop_owner_slot(self, slot: str, ty: str) -> None:
+        if ty == LIST:
+            self._L(f"call void @__mn_list_free(ptr {slot})")
+        else:
+            previous = self._f("struct.string.drop")
+            self._L(f"{previous} = load {STR}, ptr {slot}")
+            self._rt("__mn_str_free", VOID, [STR], [(previous, STR)])
+
     def _emit_drop_glue(self, ret_val: str | None, ret_ty: str) -> None:
         """Dispatch per-resource cleanup before a return instruction.
 
@@ -2303,15 +2359,8 @@ class LLVMTextEmitter:
         if self._list_vars:
             self._ensure("__mn_list_free", VOID, ["ptr"])
         self._emit_drop_glue_lists(ret_list_ptrs, ret_ptr_fields)
-        for slots in self._struct_list_owners.values():
-            for _, slot in slots:
-                self._ensure("__mn_list_free", VOID, [PTR])
-                self._L(f"call void @__mn_list_free(ptr {slot})")
-        for slots in self._struct_string_owners.values():
-            for _, slot in slots:
-                previous = self._f("struct.string.drop")
-                self._L(f"{previous} = load {STR}, ptr {slot}")
-                self._rt("__mn_str_free", VOID, [STR], [(previous, STR)])
+        self._drop_owner_slots(self._list_fields, LIST, "%owners.lists")
+        self._drop_owner_slots(self._string_fields, STR, "%owners.strings")
         for slots in self._struct_map_owners.values():
             for _, slot in slots:
                 previous = self._f("struct.map.drop")
@@ -2429,6 +2478,10 @@ class LLVMTextEmitter:
         function is returning (ret_str_ptrs + ret_ptr_fields), and
         calls __mn_str_free unless the pointer would alias.
         """
+        if len(self._local_strings) >= 16 and not ret_str_ptrs and not ret_ptr_fields:
+            # Only the prefix registered at this return can have been written.
+            self._drop_owner_slots(self._local_strings, STR, "%owners.locals")
+            return
         for slot in self._local_strings:
             sv = self._f("drop.s")
             self._L(f"{sv} = load {{ptr, i64}}, ptr {slot}")
@@ -3063,8 +3116,6 @@ class LLVMTextEmitter:
                     copied.add(dest_name)
         for name in sorted(copied):
             slot = self._f("str_view")
-            self._ent.append(f"  {slot} = alloca {{ptr, i64}}, align 8")
-            self._ent.append(f"  store {{ptr, i64}} zeroinitializer, ptr {slot}")
             self._copied_string_views[name] = slot
             self._local_strings.append(slot)
             self._local_strings_source.append(name)
@@ -3096,8 +3147,7 @@ class LLVMTextEmitter:
                     # Register them up front, including for early return sites.
                     key = f"option.owner.{inst.dest.name}"
                     if inst.val.ty.kind == TypeKind.STRING:
-                        slot = self._alloca(STR, "option.owner")
-                        self._ent.append(f"  store {STR} zeroinitializer, ptr {slot}")
+                        slot = self._f("option.owner")
                         self._struct_string_owners[key] = [((1,), slot)]
                         self._option_owners[inst.dest.name] = Value(name=key, ty=inst.dest.ty)
                         continue
@@ -3117,8 +3167,7 @@ class LLVMTextEmitter:
                 if fields:
                     slots: list[tuple[tuple[int, ...], str]] = []
                     for path in fields:
-                        slot = self._alloca(LIST, "struct_owner")
-                        self._ent.append(f"  store {LIST} zeroinitializer, ptr {slot}")
+                        slot = self._f("struct_owner")
                         slots.append((path, slot))
                     self._struct_list_owners[dest.name] = slots
                 string_fields = self._owned_struct_paths(
@@ -3127,8 +3176,7 @@ class LLVMTextEmitter:
                 if string_fields:
                     string_slots: list[tuple[tuple[int, ...], str]] = []
                     for path in string_fields:
-                        slot = self._alloca(STR, "struct_string_owner")
-                        self._ent.append(f"  store {STR} zeroinitializer, ptr {slot}")
+                        slot = self._f("struct_string_owner")
                         string_slots.append((path, slot))
                     self._struct_string_owners[dest.name] = string_slots
                 map_fields = self._owned_struct_paths(name, TypeKind.MAP, actual_type=actual_type)
@@ -3221,11 +3269,15 @@ class LLVMTextEmitter:
             for idx in self._owned_struct_list_fields(sn):
                 if (param.name, self._structs[sn][idx][0]) not in written_fields:
                     continue
-                slot = self._alloca(LIST, "param.list.owner")
-                self._ent.append(f"  store {LIST} zeroinitializer, ptr {slot}")
+                slot = self._f("param.list.owner")
                 self._struct_list_owners.setdefault(param.name, []).append(((idx,), slot))
             if param.name in self._struct_list_owners:
                 mutable_params.append(param)
+
+        self._list_fields = [s for group in self._struct_list_owners.values() for _, s in group]
+        self._string_fields = [s for group in self._struct_string_owners.values() for _, s in group]
+        self._owner_storage(self._list_fields, LIST, "%owners.lists")
+        self._owner_storage(self._string_fields, STR, "%owners.strings")
 
         # phi allocas
         shared_phis: dict[str, tuple[str, str]] = {}
@@ -3367,6 +3419,8 @@ class LLVMTextEmitter:
             if bumped:
                 self._loop_depth -= 1
             block_tails[bb.label] = self._cb
+
+        self._owner_storage(self._local_strings, STR, "%owners.locals")
 
         # deferred phi stores
         shared_edges: dict[tuple[str, str], list[tuple[str, str, Value]]] = {}
@@ -5637,7 +5691,11 @@ ok:
     def _do_ret(self, i: Return) -> None:
         if i.val is not None:
             v, t = self._get(i.val)
-            if self._fn is not None and self._fn.return_type.kind == TypeKind.STRING:
+            if (
+                self._fn is not None
+                and self._fn.return_type.kind == TypeKind.STRING
+                and self._fn.name not in self._fresh_string_wrappers
+            ):
                 # Internal String results have independent ownership, including
                 # borrowed fields/parameters. Cleanup releases the original locals.
                 v = self._rt("__mn_str_copy", STR, [STR], [(v, STR)])

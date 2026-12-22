@@ -88,6 +88,8 @@ MN_EXPORT MnString __mn_packed_u32_fill(int64_t count, int64_t value);
 MN_EXPORT int64_t __mn_packed_u32_at(MnString bytes, int64_t index);
 MN_EXPORT MnString __mn_packed_u32_with(MnString bytes, int64_t index, int64_t value);
 MN_EXPORT MnString __mn_packed_u32_add(MnString a, MnString b);
+/* One little-endian insertion index per query. Keys must be sorted. */
+MN_EXPORT MnString __mn_packed_u32_lower_bounds(MnString keys, MnString queries);
 MN_EXPORT int64_t __mn_packed_u32_sum(MnString bytes);
 MN_EXPORT MnString __mn_packed_blur3(MnString pixels, int64_t width, int64_t height);
 
