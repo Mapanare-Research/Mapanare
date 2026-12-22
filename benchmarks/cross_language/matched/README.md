@@ -6,14 +6,14 @@ It adds a Mapanare implementation and compares both Mapanare compilers.
 The reference project supplies the C and Rust sources, seeded data generator,
 Python oracles and recorded hashes. See its [methodology](https://github.com/arjaythedev/rattle-rust-c-benchmarks/blob/89620a4caf077aabd7fe805491d1100e516b73e4/METHODOLOGY.md).
 
-## Mapanare 5.59.0
+## Mapanare 5.60.0
 
-Open the [interactive report](results/5.59.0/report.html) locally to
+Open the [interactive report](results/5.60.0/report.html) locally to
 compare trials and see paired wins. Download the raw rows for
-[the main run](results/5.59.0/all.csv), [sorting](results/5.59.0/sort.csv),
-[compiler emission](results/5.59.0/emit.csv), [runtime options](results/5.59.0/tuned.csv),
-[packed storage](results/5.59.0/packed.csv) or [repeat builds](results/5.59.0/repeat.csv). The
-[5.58.0](results/5.58.0/), [5.57.0](results/5.57.0/) and [5.56.0](results/5.56.0/) results are preserved.
+[the main run](results/5.60.0/all.csv), [sorting](results/5.60.0/sort.csv),
+[compiler emission](results/5.60.0/emit.csv), [runtime options](results/5.60.0/tuned.csv),
+[packed storage](results/5.60.0/packed.csv) or [repeat builds](results/5.60.0/repeat.csv). The
+[earlier results](results/) include 5.56.0 through 5.59.0.
 
 Medians in milliseconds over eight trials per build, pinned to logical CPU 8
 on an AMD Ryzen 9 7950X running Ubuntu 24.04 under WSL2. Lower is faster.
@@ -22,14 +22,14 @@ timings cover 48 development builds and 80 compiler-only runs.
 
 | Median ms | Mapanare | Rust | Rattle |
 | --- | ---: | ---: | ---: |
-| Sum 2,097,152 CSV rows | 14.42 | 18.41 | 16.83 |
-| Sort 1,048,576 random IDs | 13.96 | 11.57 | 66.52 |
-| Search 4,096 keys (packed) | 7.06 | 23.05 | 22.98 |
-| Search 16,777,216 keys (packed) | 82.51 | 314.58 | 344.47 |
-| Blur a 4K image (packed) | 2.19 | 1.42 | 1.70 |
-| Histogram, uniform bytes | 17.17 | 24.56 | 15.28 |
-| Histogram, 93.75% zeros expected | 28.07 | 80.20 | 86.73 |
-| Development build | 299.34 | 339.39 | 24.44 |
+| Sum 2,097,152 CSV rows | 13.83 | 17.61 | 15.59 |
+| Sort 1,048,576 random IDs | 7.68 | 11.52 | 65.29 |
+| Search 4,096 keys (packed) | 5.76 | 19.82 | 20.18 |
+| Search 16,777,216 keys (packed) | 80.02 | 302.60 | 347.75 |
+| Blur a 4K image (packed) | 2.58 | 1.47 | 1.57 |
+| Histogram, uniform bytes | 16.41 | 25.77 | 16.86 |
+| Histogram, 93.75% zeros expected | 32.08 | 87.33 | 90.79 |
+| Development build | 226.28 | 309.30 | 22.70 |
 
 Each task has one Mapanare median, always from the self-hosted compiler.
 The search and image rows use the packed library. The sort row uses
@@ -37,50 +37,48 @@ The search and image rows use the packed library. The sort row uses
 The other rows use the original loops. These are implementation choices,
 so the tables below also show the unchanged algorithms and both compilers.
 
-Mapanare beat Rust and Rattle on all eight inputs for CSV, the skewed
-histogram and both packed searches. For 524,288 queries over 16.8 million
-keys the batched library took 82.51 ms, compared with 480.90 ms for
-Mapanare's original loop. The 5.58 packed experiment read one key at a
-time. The new library interleaves queries, so its gain includes a change
-of algorithm. Rust and Rattle retain the original sequential loops.
-The 4K filter fell from 31.39 ms in the original loop to 2.19 ms in the
-packed library. Rust and Rattle were both faster on this task.
+On random IDs the library median fell from [13.96 ms in 5.59.0](results/5.59.0/sort.csv)
+to 7.68 ms. Its inputs are 64-bit signed integers. For this range the
+sorter can use two 32-bit buffers inside one result allocation. The
+original merge sort took 73.36 ms and trailed Rust and Rattle.
 
-A separate optimized compiler build ran on logical CPU 16 during the
-measurements. The processes can still share memory bandwidth and power
-limits. Compare trials within each run and treat small differences with
-care.
+The self-hosted executable beat Rust and Rattle on all eight seeds for
+CSV, both batched searches and the skewed histogram. Its lead on uniform
+histograms was small. The [second 5.59.0 session](results/5.59.0/optimized.md)
+also shows why the CSV ranking should be treated cautiously.
 
-In a [second run](results/5.59.0/optimized.md) with the self-hosted
-compiler itself built at `-O2`, the compiler emitted identical LLVM for
-the benchmark. Rattle led CSV by 0.81 ms in that session, reversing the
-first result. Treat CSV as close. The skewed histogram remained faster
-in Mapanare. The [extra measurements](results/5.59.0/optimized.csv) are
-separate from the medians above.
+Rust and Rattle led the single-call image filter, with preallocated
+outputs. Mapanare's 2.58 ms included allocation and was slower than the
+[previous 2.19 ms](results/5.59.0/packed.csv). The repeated-call measurements
+at the end of this report separate the SSE2 and AVX2 paths.
+
+A separate seed build ran on CPU 16 during the measurements. The final
+self-compilation check overlapped the start of the run on CPU 18. Other
+cores can still affect memory bandwidth and clock speed.
 
 ### Original algorithms, both compilers
 
 | Median ms | Mapanare | Bootstrap | Rust | Rattle | GCC | Clang |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Sum 2,097,152 CSV rows | 14.42 | 17.34 | 18.41 | 16.83 | 17.15 | 19.68 |
-| Merge sort 1,048,576 random IDs | 78.83 | 84.05 | 72.36 | 67.91 | 62.01 | 60.81 |
-| Merge sort ordered IDs | 19.86 | 31.87 | 19.34 | 14.05 | 11.81 | 12.84 |
-| Search 4,096 keys | 25.27 | 11.55 | 20.37 | 21.09 | 22.43 | 21.16 |
-| Search 16,777,216 keys | 480.90 | 693.20 | 303.71 | 332.26 | 268.24 | 252.88 |
-| Blur a 4K image | 31.39 | 35.79 | 1.49 | 1.62 | 1.28 | 1.10 |
-| Histogram, uniform bytes | 17.17 | 17.01 | 24.56 | 15.28 | 20.40 | 17.61 |
-| Histogram, 93.75% zeros expected | 28.07 | 28.12 | 80.20 | 86.73 | 81.76 | 85.46 |
-| Development build | 299.34 | 762.34 | 339.39 | 24.44 | 248.04 | 195.39 |
+| Sum 2,097,152 CSV rows | 13.83 | 15.64 | 17.61 | 15.59 | 15.90 | 18.07 |
+| Merge sort 1,048,576 random IDs | 73.36 | 85.19 | 69.75 | 64.72 | 60.24 | 60.92 |
+| Merge sort ordered IDs | 19.59 | 29.91 | 17.54 | 13.77 | 11.28 | 12.63 |
+| Search 4,096 keys | 24.81 | 10.91 | 20.01 | 20.17 | 21.76 | 20.02 |
+| Search 16,777,216 keys | 468.85 | 669.38 | 340.16 | 377.01 | 274.30 | 242.41 |
+| Blur a 4K image | 33.12 | 36.85 | 1.39 | 1.43 | 1.24 | 0.94 |
+| Histogram, uniform bytes | 16.41 | 15.89 | 25.77 | 16.86 | 20.22 | 16.26 |
+| Histogram, 93.75% zeros expected | 32.08 | 31.77 | 87.33 | 90.79 | 89.20 | 94.73 |
+| Development build | 226.28 | 712.62 | 309.30 | 22.70 | 252.82 | 166.55 |
 
 | Faster than Rust and Rattle | Mapanare | Bootstrap |
 | --- | ---: | ---: |
-| Sum 2,097,152 CSV rows | 8 / 8 | 0 / 8 |
+| Sum 2,097,152 CSV rows | 8 / 8 | 2 / 8 |
 | Merge sort 1,048,576 random IDs | 0 / 8 | 0 / 8 |
 | Merge sort ordered IDs | 0 / 8 | 0 / 8 |
 | Search 4,096 keys | 0 / 8 | 8 / 8 |
 | Search 16,777,216 keys | 0 / 8 | 0 / 8 |
 | Blur a 4K image | 0 / 8 | 0 / 8 |
-| Histogram, uniform bytes | 4 / 8 | 4 / 8 |
+| Histogram, uniform bytes | 7 / 8 | 5 / 8 |
 | Histogram, 93.75% zeros expected | 8 / 8 | 8 / 8 |
 
 A paired win means the executable ran faster than both controls on the
@@ -89,9 +87,9 @@ as uncertain, especially across separate sessions.
 
 ### Measurement details
 
-- **Mapanare** uses the self-hosted 5.59.0 compiler. **Bootstrap** uses
+- **Mapanare** uses the self-hosted 5.60.0 compiler. **Bootstrap** uses
   the Python compiler from the same tree. Both emit LLVM IR and link native executables with Clang 18.1.3.
-  The self-hosted compiler itself was rebuilt locally with `MNC_BUILD_OPT=-O0`.
+  The self-hosted compiler itself was rebuilt locally with `MNC_BUILD_OPT=-Oz`.
   That setting affects development build time. Timed programs use Clang
   `-O3 -mavx2`. The self-hosted frontend uses its default MIR settings.
 - **Rattle** 3237c1496 compiled the same `tasks.rs` as Rust 1.94.1,
@@ -125,7 +123,7 @@ as uncertain, especially across separate sessions.
 
 ## Repeat on x86-64 Linux
 
-Use a clean Mapanare 5.59.0 checkout, Bash, an AVX2-capable CPU,
+Use a clean Mapanare 5.60.0 checkout, Bash, an AVX2-capable CPU,
 Python 3.12 with the project's compiler dependencies, GNU make, Clang,
 LLVM tools, GCC, Rust and a few GiB of temporary disk space.
 The reference code is imported and run locally. Review it before use.
@@ -140,7 +138,7 @@ work=$(mktemp -d)
 git clone https://github.com/arjaythedev/rattle-rust-c-benchmarks.git "$work/ref"
 git -C "$work/ref" checkout --detach 89620a4caf077aabd7fe805491d1100e516b73e4
 make build-rt
-MNC_BUILD_OPT=-O0 bash scripts/rebuild.sh
+MNC_BUILD_OPT=-Oz bash scripts/rebuild.sh
 ```
 
 For the same Rattle installation layout, the following extracts a pinned
@@ -173,29 +171,31 @@ python3 "$bench/sort_bench.py" "${common[@]}" --sort-module stdlib/sort.mn \
 
 | Median ms | Mapanare | Bootstrap | Rust stable | Rust unstable | Rust merge | Rattle merge | GCC merge | Clang merge |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Random IDs | 13.96 | 14.84 | 17.39 | 11.57 | 72.01 | 66.52 | 61.15 | 67.49 |
-| Ordered IDs | 3.00 | 2.63 | 0.32 | 0.32 | 18.96 | 14.42 | 13.30 | 14.14 |
+| Random IDs | 7.68 | 8.06 | 16.33 | 11.52 | 70.07 | 65.29 | 59.25 | 60.71 |
+| Ordered IDs | 2.92 | 2.73 | 0.29 | 0.34 | 18.65 | 14.65 | 11.85 | 13.45 |
 
 [The separate Mapanare program](sort_app.mn) calls
-[`sort_ints`](../../../stdlib/sort.mn). Timing includes copying the input
-and allocating scratch space. Both compilers use the same stable radix
-sort for large random inputs. Ordered input takes the check-and-copy path.
+[`sort_ints`](../../../stdlib/sort.mn). Both compilers time the allocation
+of a fresh result. For these inputs each value fits in a 32-bit offset
+from the minimum. Two scratch buffers share the final 64-bit allocation.
+The stable radix sorter then widens the result in place. Ordered input takes the check-and-copy path.
 Rust's standard library sorts operate in place on unsigned 32-bit keys.
 The runner substitutes each Rust call in a temporary copy of the same
 program, keeping the timer, input and output code. Rattle and both C
 builds use the original merge sort. All eight builds rotate through all
 timing positions. All 128 outputs matched.
 
-On random IDs, Mapanare's median fell between Rust's two library sorts.
-It beat Rust's unstable sort in three of eight trials and Rattle's merge
-sort in all eight. Rust's library led on ordered data.
+On random IDs Mapanare beat Rust's unstable library sort in seven of
+eight trials and the Rattle reference in all eight. Rust's in-place
+sorts were faster on already ordered input. Rattle and C used their
+original merge sorts throughout.
 
 ## Compiler startup and LLVM emission
 
-| Compiler | 5.58.0 ms | 5.59.0 ms | Time saved | Faster trials |
+| Compiler | 5.59.0 ms | 5.60.0 ms | Time saved | Faster trials |
 | --- | ---: | ---: | ---: | ---: |
-| Mapanare | 143.04 | 127.07 | 11.2% | 4 / 8 |
-| Bootstrap | 731.29 | 750.20 | -2.6% | 3 / 8 |
+| Mapanare | 49.21 | 51.48 | -4.6% | 3 / 8 |
+| Bootstrap | 544.95 | 528.96 | 2.9% | 4 / 8 |
 
 [The compiler script](compile_bench.py) uses a separate home directory for
 each version, warms each compiler once, then rotates all four builds
@@ -205,22 +205,46 @@ include startup, parsing, lowering and writing LLVM at `-O0`. The main
 development benchmark also compiles that LLVM and links an executable.
 
 ```bash
-git worktree add --detach "$work/previous" 12d2968bf49903d74bc15bfb364c213eb0d92c2d
+git worktree add --detach "$work/previous" 655abd44024776e3daf68713e9d13a3e70af3b1b
 (
     cd "$work/previous"
     export PYTHONPATH="$PWD"
     make build-rt
-    MNC_BUILD_OPT=-O0 bash scripts/rebuild.sh
+    MNC_BUILD_OPT=-O2 bash scripts/rebuild.sh
 )
 python3 "$bench/compile_bench.py" --previous "$work/previous" --out "$work/emit.csv"
+```
+
+### Compiler size
+
+| Linux x86-64 build | Stripped bytes | MiB |
+| --- | ---: | ---: |
+| Python bootstrap, 5.59.0, `-O2` | 31,177,968 | 29.73 |
+| Python bootstrap, 5.60.0, `-Oz` | 8,690,928 | 8.29 |
+| Seed bootstrap, 5.60.0, `-Oz` | 8,498,152 | 8.10 |
+
+The compiler's own optimization flag changed along with the record handling.
+The 5.60.0 Python bootstrap emitted 883,725 lines before compaction. Both
+paths produced identical LLVM for the full compiler, with SHA-256
+`6ec4fd083a5e70efd28f695510c5cd22914218edc4b94ce9cb4e1a1080740078`.
+The [size check](../../../tests/bench/bench_compile.sh) still uses the
+10 MiB limit. The interactive comparison uses
+[5.59.0's optimized run](results/5.59.0/optimized.csv) for its historical
+original-loop table.
+
+```bash
+bash tests/bench/bench_compile.sh --gate
+bash scripts/build_from_seed.sh --verify
+strip -o "$work/seed-stripped" ./mnc
+wc -c "$work/seed-stripped"
 ```
 
 ### Incremental emission
 
 | Median ms | Normal | Unchanged | Edited |
 | --- | ---: | ---: | ---: |
-| Mapanare | 185.00 | 72.81 | 302.53 |
-| Bootstrap | 944.86 | 358.00 | 1463.08 |
+| Mapanare | 54.32 | 40.71 | 95.10 |
+| Bootstrap | 518.00 | 219.40 | 859.34 |
 
 ```bash
 python3 "$bench/repeat_bench.py" --mnc mapanare/self/mnc-stage1 --out "$work/repeat.csv"
@@ -248,8 +272,8 @@ python3 "$bench/tune.py" "${common[@]}" --core runtime/native/mapanare_core.c \
 
 | Median ms | Stock archive | Clang O3 core | Clang O3 core with LTO | Bootstrap | Rust | Rattle |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| CSV | 14.09 | 15.48 | 15.56 | 16.36 | 19.52 | 16.65 |
-| Random IDs | 80.36 | 79.88 | 78.69 | 89.40 | 74.25 | 66.71 |
+| CSV | 13.80 | 15.20 | 16.13 | 15.31 | 17.66 | 15.43 |
+| Random IDs | 75.01 | 75.30 | 73.21 | 87.41 | 70.40 | 63.69 |
 
 The alternate builds compile `mapanare_core.c` with Clang and AVX2 and link
 with gold. The archive supplies any remaining runtime symbols. Comparing
@@ -273,11 +297,35 @@ output. All input decoding and output serialization are outside the timer.
 
 | Median ms | Mapanare | Bootstrap | Scalar core | SIMD core | Rust | Rattle | GCC | Clang |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Blur 4K | 2.19 | 2.15 | 11.83 | 2.24 | 1.42 | 1.70 | 1.24 | 1.03 |
-| Search 4,096 keys | 7.06 | 5.87 | 24.92 | 3.23 | 23.05 | 22.98 | 25.12 | 21.28 |
-| Search 16,777,216 keys | 82.51 | 80.90 | 105.92 | 92.82 | 314.58 | 344.47 | 274.88 | 244.25 |
+| Blur 4K | 2.58 | 2.55 | 12.18 | 2.53 | 1.47 | 1.57 | 1.22 | 1.09 |
+| Search 4,096 keys | 5.76 | 5.79 | 22.11 | 3.03 | 19.82 | 20.18 | 21.45 | 19.95 |
+| Search 16,777,216 keys | 80.02 | 83.64 | 103.81 | 99.71 | 302.60 | 347.75 | 257.47 | 247.41 |
 
 The first two columns use the standard runtime. The next two link identical
 self-hosted LLVM against a Clang 18 core built at `-O3 -mavx2`. The scalar
 build disables explicit SIMD and automatic vectorization throughout the
 core. All 192 outputs matched.
+
+### First and repeated 4K filters
+
+[The runtime diagnostic](blur_repeat.py) alternates the two versions
+and the AVX2 and SSE2 paths on logical CPU 14. Each of the eight seeds
+runs in a fresh process for each build. A first call and two settling
+calls precede seven repeats. Each call allocates a fresh output. Every
+byte including the border matched the reference on all 320 calls.
+The repeat column uses the median of the seven repeats per seed, then
+the median across seeds. Two other cores were compiling during this run.
+The [raw rows](results/5.60.0/blur-repeat.csv) include the settling calls.
+
+| Path | 5.59 first ms | 5.60 first ms | 5.59 repeat ms | 5.60 repeat ms | Faster repeat seeds |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| AVX2 | 2.914 | 2.589 | 0.860 | 0.842 | 4 / 8 |
+| SSE2 | 4.508 | 3.622 | 2.329 | 1.417 | 8 / 8 |
+
+Repeated SSE2 filtering took 39% less time. The AVX2 repeat result is
+inconclusive. The separate Rust and Rattle comparison uses a single call,
+and their loops have preallocated output.
+
+```bash
+python3 "$bench/blur_repeat.py" --cpu 14 --previous "$work/previous" --out "$work/blur-repeat.csv"
+```

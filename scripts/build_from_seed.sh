@@ -122,7 +122,10 @@ fi
 
 echo "[4/4] Stage 2: compiling stage2 IR → final binary"
 STAGE2_O="${WORK}/mapanare_stage2.o"
-clang -c -O2 "${STAGE2_LL}" -o "${STAGE2_O}"
+# Compile a working copy and compare the canonical modules below.
+cc -O2 "${ROOT}/scripts/compact_records.c" -o "${WORK}/compact"
+"${WORK}/compact" "${STAGE2_LL}" "${WORK}/compact.ll"
+clang -c -Oz -mno-red-zone "${WORK}/compact.ll" -o "${STAGE2_O}"
 CANDIDATE="${WORK}/mnc"
 gcc "${MAIN_O}" "${STAGE2_O}" "${CORE_O}" "${RT_O}" -o "${CANDIDATE}" \
     -no-pie -rdynamic -lm -lpthread
@@ -182,7 +185,8 @@ mv -f "${CANDIDATE}" "${OUTPUT}"
 if [ "${1:-}" != "--keep" ] && [ -z "${KEEP}" ]; then
     rm -f "${STAGE1_LL}" "${STAGE1_O}" "${STAGE2_LL}" "${STAGE2_O}" \
           "${CORE_O}" "${RT_O}" "${MAIN_O}" "${STAGE1_BIN}" \
-          "${WORK}/smoke.ll" "${WORK}/stage3.ll" "${WORK}/golden.ll"
+          "${WORK}/smoke.ll" "${WORK}/stage3.ll" "${WORK}/golden.ll" \
+          "${WORK}/compact" "${WORK}/compact.ll"
     rmdir "${WORK}"
 fi
 echo "=== Success: ${OUTPUT} ($(wc -c < "${OUTPUT}") bytes) ==="

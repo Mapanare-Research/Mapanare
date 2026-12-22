@@ -82,6 +82,11 @@ fn main():
     let gray: String = blur3_u8("000090000", 3, 3)
     print(gray.byte_at(4))
     print(len(blur3_u8("abc", 10, 5)))
+    let pixels: String = read_file("pixels.bin")
+    let blurred: String = blur3_u8(pixels, 99, 13)
+    for i in 0..len(blurred):
+        print(pixels.byte_at(i))
+        print(blurred.byte_at(i))
 """
 
 
@@ -92,6 +97,16 @@ def test_packed_import(tmp_path: Path, compiler: str, opt: str) -> None:
         pytest.skip("requires a compiled runtime and the selected compiler")
     shutil.copyfile(ROOT / "stdlib/packed.mn", tmp_path / "packed.mn")
     (tmp_path / "program.mn").write_text(PROGRAM, encoding="utf-8")
+    # 97 interior columns and 11 rows exercise overlapping SIMD tails
+    # and the three remaining rows after two four-row groups.
+    w, h = 99, 13
+    pixels = bytes((i * 47 + i // 7 + (i // w) * 73) % 256 for i in range(w * h))
+    (tmp_path / "pixels.bin").write_bytes(pixels)
+    expected = bytearray(pixels)
+    for y in range(1, h - 1):
+        for x in range(1, w - 1):
+            total = sum(sum(pixels[k * w + x - 1 : k * w + x + 2]) for k in range(y - 1, y + 2))
+            expected[y * w + x] = total // 9
     cmd = [str(MNC)] if compiler == "native" else [sys.executable, "-m", "mapanare"]
     _run([*cmd, "emit-llvm", "program.mn", "-o", "program.ll", opt], tmp_path)
     _run(
@@ -111,7 +126,8 @@ def test_packed_import(tmp_path: Path, compiler: str, opt: str) -> None:
         tmp_path,
     )
     output = _run(["./program"], tmp_path)
-    assert [int(s) for s in output.splitlines()] == [
+    values = [int(s) for s in output.splitlines()]
+    assert values[: -2 * len(pixels)] == [
         28,
         4294967295,
         30064771065,
@@ -129,3 +145,6 @@ def test_packed_import(tmp_path: Path, compiler: str, opt: str) -> None:
         49,
         0,
     ]
+    image = values[-2 * len(pixels) :]
+    assert bytes(image[::2]) == pixels
+    assert bytes(image[1::2]) == expected

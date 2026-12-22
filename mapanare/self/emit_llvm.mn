@@ -3328,6 +3328,10 @@ fn emit_list_init(st: EmitState, dest: Value, elem_ty: MIRType, elements: List<V
     let alloca_name: String = dn + ".addr"
     s.entry_prelude_lines.push("  " + alloca_name + " = alloca " + llvm_list_rt() + ", align 8")
     s.entry_prelude_lines.push("  store " + llvm_list_rt() + " zeroinitializer, ptr " + alloca_name)
+    // Each field or binding retains its own share of a scalar list. Release
+    // the literal's previous share when the loop reuses this temporary.
+    if s.loop_depth > 0 && borrow_scalar_type(elem_ty):
+        s = emit_rt_call_void(s, "__mn_list_free", "ptr " + alloca_name)
     // The init store stays at the original emission point.
     s = emit_line(s, llvm_store(llvm_list_rt(), list_name, alloca_name))
     let list_owned_name: String = ret_val_base(alloca_name)
@@ -3548,11 +3552,41 @@ fn emit_index_set(st: EmitState, obj: Value, idx: Value, val: Value) -> EmitStat
         s = emit_line(s, "  " + eszp + " = getelementptr inbounds " + lt + ", ptr " + la + ", i32 0, i32 3")
         let esz: String = "%ls.esz." + cnt
         s = emit_line(s, "  " + esz + " = load i64, ptr " + eszp)
+        // A local may share a scalar list with a struct. Detach through the
+        // actual binding so its later reads and drop see the new buffer.
+        // Borrowed parameters write through to the caller's storage.
+        let local: Bool = list_ref.ends_with(".addr") && list_has_string(s.list_owned, ret_val_base(list_ref)) && elem_ty != "ptr"
+        let done: String = "ls.done." + cnt
+        if local:
+            let prefix: String = "%ls.cow." + cnt
+            let check: String = "ls.check." + cnt
+            let shared: String = "ls.shared." + cnt
+            let direct: String = "ls.direct." + cnt
+            let held: String = prefix + ".value"
+            s.entry_prelude_lines.push("  " + held + " = alloca " + elem_ty + ", align 8")
+            s = emit_line(s, "  " + prefix + ".kind = extractvalue " + lt + " %ls.ld" + cnt + ", 4")
+            s = emit_line(s, "  " + prefix + ".plain = icmp eq i64 " + prefix + ".kind, 1")
+            s = emit_line(s, "  " + prefix + ".size = icmp eq i64 " + esz + ", 8")
+            s = emit_line(s, "  " + prefix + ".check = and i1 " + prefix + ".plain, " + prefix + ".size")
+            s = emit_line(s, "  br i1 " + prefix + ".check, label %" + check + ", label %" + direct)
+            s = emit_line(s, check + ":")
+            s = emit_line(s, "  " + prefix + ".rc = getelementptr i64, ptr " + data + ", i64 -1")
+            s = emit_line(s, "  " + prefix + ".n = load atomic i64, ptr " + prefix + ".rc acquire, align 8")
+            s = emit_line(s, "  " + prefix + ".many = icmp ugt i64 " + prefix + ".n, 1")
+            s = emit_line(s, "  br i1 " + prefix + ".many, label %" + shared + ", label %" + direct)
+            s = emit_line(s, shared + ":")
+            s = emit_line(s, "  store " + elem_ty + " " + elem_name + ", ptr " + held)
+            s = emit_rt_call_void(s, "__mn_list_set", "ptr " + list_ref + ", i64 " + idx_name + ", ptr " + held)
+            s = emit_line(s, "  br label %" + done)
+            s = emit_line(s, direct + ":")
         let off: String = "%ls.off." + cnt
         s = emit_line(s, "  " + off + " = mul i64 " + idx_name + ", " + esz)
         let ep: String = "%ls.ep." + cnt
         s = emit_line(s, "  " + ep + " = getelementptr inbounds i8, ptr " + data + ", i64 " + off)
         s = emit_line(s, "  store " + elem_ty + " " + elem_name + ", ptr " + ep)
+        if local:
+            s = emit_line(s, "  br label %" + done)
+            s = emit_line(s, done + ":")
     else:
         // Slow path: opaque call for String, structs, etc.
         let ea: String = "%set_ea" + cnt
@@ -3583,10 +3617,10 @@ fn emit_index_set(st: EmitState, obj: Value, idx: Value, val: Value) -> EmitStat
 fn list_type_copies_inputs(ty: MIRType) -> Bool:
     if ty.kind != TK_LIST(): return false
     if len(ty.args) == 0: return false
-    // A list of enums still owns its buffer. Sharing the handle needs a
-    // retain for copy-on-write, even though push does not copy enum boxes.
+    // Scalar and enum lists also own their COW buffers. Retain a share
+    // for each field or local even when push only copies the element bits.
     let kind: Int = ty.args[0].kind
-    return kind == TK_ENUM() || list_copies_inputs(kind)
+    return borrow_scalar_type(ty.args[0]) || kind == TK_ENUM() || list_copies_inputs(kind)
 
 fn emit_alloca(st: EmitState, dest: Value, ty: MIRType) -> EmitState:
     if list_type_copies_inputs(ty) && dest.name.ends_with(".addr"):
@@ -5647,11 +5681,20 @@ fn register_struct_owner_slots(st: EmitState, f: MIRFunction) -> EmitState:
                             s.fresh_struct_values.push(dest.name)
                 if dest.ty.kind == TK_STRUCT() && !dest_is_sret_scratch:
                     let indices: List<String> = owned_struct_list_paths(s, dest.ty.name)
+                    let group: String = "%record.slots." + ret_val_base(dest.name)
+                    if len(indices) >= 4:
+                        if !list_has_string(s.list_owned, struct_list_slot(dest, indices[0])):
+                            let array: String = "[" + toString(len(indices)) + " x " + llvm_list_rt() + "]"
+                            s.entry_prelude_lines.push("  " + group + " = alloca " + array + ", align 8")
+                            s.entry_prelude_lines.push("  store " + array + " zeroinitializer, ptr " + group)
                     for fi in 0..len(indices):
                         let slot: String = struct_list_slot(dest, indices[fi])
                         if !list_has_string(s.list_owned, slot):
-                            s.entry_prelude_lines.push("  %" + slot + " = alloca " + llvm_list_rt() + ", align 8")
-                            s.entry_prelude_lines.push("  store " + llvm_list_rt() + " zeroinitializer, ptr %" + slot)
+                            if len(indices) >= 4:
+                                s.entry_prelude_lines.push("  %" + slot + " = getelementptr " + llvm_list_rt() + ", ptr " + group + ", i64 " + toString(fi))
+                            else:
+                                s.entry_prelude_lines.push("  %" + slot + " = alloca " + llvm_list_rt() + ", align 8")
+                                s.entry_prelude_lines.push("  store " + llvm_list_rt() + " zeroinitializer, ptr %" + slot)
                             s.list_owned.push(slot)
                             s.list_owned_source.push(local_owner_base(dest.name))
                     let string_indices: List<String> = owned_struct_string_paths(s, dest.ty.name)
@@ -5672,11 +5715,53 @@ fn register_struct_owner_slots(st: EmitState, f: MIRFunction) -> EmitState:
                             s.map_owned_source.push(local_owner_base(dest.name))
     return s
 
+// Share the field operations of wide records across every copy and return.
+// LLVM computes each nested offset from the actual record layout. The source
+// is a snapshot, so releasing a previous owner cannot change a later read.
+fn emit_wide_list_op(st: EmitState, obj: Value, ty: String, value: String, paths: List<String>, borrow: Bool, returning: Bool) -> EmitState:
+    let mut s: EmitState = st
+    let mut mode: String = "take"
+    if borrow: mode = "share"
+    if returning: mode = "return"
+    let mut index: Int = 0
+    for i in 0..len(st.structs):
+        if st.structs[i].name == obj.ty.name:
+            index = i
+            break
+    let helper: String = "@__mn.record.lists." + mode + "." + toString(index)
+    let extra: String = if returning { "" } else { ", ptr %dst" }
+    let header: String = "define private void " + helper + "(ptr %src" + extra + ") noinline {"
+    if !list_has_string(s.str_globals, header):
+        s = emit_global(s, header)
+        for i in 0..len(paths):
+            let n: String = toString(i)
+            let path: String = paths[i].replace(", ", ", i32 ")
+            s = emit_global(s, "  %p" + n + " = getelementptr " + ty + ", ptr %src, i32 0, i32 " + path)
+            if borrow || returning:
+                s = emit_global(s, "  call void @__mn_list_retain(ptr %p" + n + ")")
+            if !returning:
+                s = emit_global(s, "  %v" + n + " = load " + llvm_list_rt() + ", ptr %p" + n)
+                s = emit_global(s, "  %d" + n + " = getelementptr " + llvm_list_rt() + ", ptr %dst, i64 " + n)
+                s = emit_global(s, "  call void @__mn_list_free(ptr %d" + n + ")")
+                s = emit_global(s, "  store " + llvm_list_rt() + " %v" + n + ", ptr %d" + n)
+        s = emit_global(s, "  ret void")
+        s = emit_global(s, "}")
+    let tmp: String = "%record.source." + toString(s.counter)
+    s.counter = s.counter + 1
+    s.entry_prelude_lines.push("  " + tmp + " = alloca " + ty)
+    s = emit_line(s, "  store " + ty + " " + value + ", ptr " + tmp)
+    let mut dst: String = ""
+    if !returning: dst = ", ptr %" + struct_list_slot(obj, paths[0])
+    return emit_line(s, "  call void " + helper + "(ptr " + tmp + dst + ")")
+
 fn emit_track_struct_lists(st: EmitState, dest: Value, value_name: String, borrow: Bool) -> EmitState:
     if dest.ty.kind != TK_STRUCT(): return st
     let mut s: EmitState = st
     let indices: List<String> = owned_struct_list_paths(s, dest.ty.name)
     let sty: String = resolve_type(s, dest.ty)
+    if len(indices) >= 4:
+        if list_has_string(s.list_owned, struct_list_slot(dest, indices[0])):
+            return emit_wide_list_op(s, dest, sty, value_name, indices, borrow, false)
     for fi in 0..len(indices):
         let path: String = indices[fi]
         let slot: String = struct_list_slot(dest, path)
@@ -6638,7 +6723,10 @@ fn emit_mir_return(st: EmitState, val_opt: Option<Value>) -> EmitState:
                     let mut ret_value: String = val.name
                     if len(string_indices) > 0:
                         ret_value = "%ret.struct.updated." + toString(ss.counter - 1)
+                    if len(indices) >= 4:
+                        ss = emit_wide_list_op(ss, val, ty, ret_value, indices, true, true)
                     for fi in 0..len(indices):
+                        if len(indices) >= 4: break
                         let path: String = indices[fi]
                         let id: String = toString(ss.counter)
                         ss.counter = ss.counter + 1

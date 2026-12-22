@@ -643,17 +643,19 @@ MN_EXPORT int64_t __mn_packed_u32_sum(MnString bytes) {
 #include <immintrin.h>
 #define MN_BLUR_AVX2 1
 
-/* Split even and odd output pixels into 16-bit lanes. The two loads
- * cover neighboring byte pairs (a,b) and (c,d); their shared inner
- * sum b+c contributes to both a+b+c and b+c+d. */
+/* Split neighboring output pixels into even and odd 16-bit lanes.
+ * For four input bytes a,b,c,d the two outputs share b+c. A byte
+ * multiply-add with unit weights computes all 16 shared sums at once.
+ * Its signed saturation is unreachable because b+c is at most 510. */
 typedef struct { __m256i even, odd; } MnBlurPairs;
 
 __attribute__((target("avx2")))
 static inline MnBlurPairs mn_blur_horizontal(const uint8_t *p) {
     const __m256i mask = _mm256_set1_epi16(255);
     __m256i ab = _mm256_loadu_si256((const __m256i *)p);
+    __m256i bc = _mm256_loadu_si256((const __m256i *)(p + 1));
     __m256i cd = _mm256_loadu_si256((const __m256i *)(p + 2));
-    __m256i mid = _mm256_add_epi16(_mm256_srli_epi16(ab, 8), _mm256_and_si256(cd, mask));
+    __m256i mid = _mm256_maddubs_epi16(bc, _mm256_set1_epi8(1));
     MnBlurPairs sums;
     sums.even = _mm256_add_epi16(mid, _mm256_and_si256(ab, mask));
     sums.odd = _mm256_add_epi16(mid, _mm256_srli_epi16(cd, 8));
@@ -678,6 +680,11 @@ __attribute__((target("avx2")))
 static void mn_blur_avx2(const uint8_t *src, uint8_t *dst, size_t w, size_t h) {
     size_t y = 1;
     for (; h - 1 - y >= 4; y += 4) {
+        /* Finish each group here to avoid revisiting cold rows for the borders. */
+        for (size_t k = y; k < y + 4; ++k) {
+            dst[k*w] = src[k*w];
+            dst[k*w + w - 1] = src[k*w + w - 1];
+        }
         for (size_t x = 1;;) {
             const uint8_t *p = src + (y - 1) * w + x - 1;
             uint8_t *out = dst + y * w + x;
@@ -696,6 +703,8 @@ static void mn_blur_avx2(const uint8_t *src, uint8_t *dst, size_t w, size_t h) {
         }
     }
     for (; y < h - 1; ++y) {
+        dst[y*w] = src[y*w];
+        dst[y*w + w - 1] = src[y*w + w - 1];
         for (size_t x = 1;;) {
             const uint8_t *p = src + (y - 1) * w + x - 1;
             mn_blur_store(dst + y*w + x, mn_blur_horizontal(p),
@@ -731,10 +740,6 @@ MN_EXPORT MnString __mn_packed_blur3(MnString pixels, int64_t width, int64_t hei
 #if MN_BLUR_AVX2
     if (w >= 34 && __builtin_cpu_supports("avx2")) {
         mn_blur_avx2(src, dst, w, h);
-        for (size_t y = 1; y < h - 1; ++y) {
-            dst[y*w] = src[y*w];
-            dst[y*w + w - 1] = src[y*w + w - 1];
-        }
         return result;
     }
 #endif
@@ -743,22 +748,25 @@ MN_EXPORT MnString __mn_packed_blur3(MnString pixels, int64_t width, int64_t hei
         dst[row] = src[row];
         dst[row + w - 1] = src[row + w - 1];
 #if MN_PACKED_SSE2
-        const __m128i zero = _mm_setzero_si128();
+        /* SSE2 has no byte multiply-add. Use two overlapping loads per row
+         * and share the middle two samples between adjacent outputs. */
+        const __m128i mask = _mm_set1_epi16(255);
         const __m128i reciprocal = _mm_set1_epi16(7282);
         for (; w - 1 - x >= 16; x += 16) {
-            __m128i lo = zero, hi = zero;
+            __m128i even = _mm_setzero_si128(), odd = _mm_setzero_si128();
             for (size_t j = 0; j < 3; ++j) {
                 const uint8_t *p = src + row - w + j * w + x - 1;
-                for (size_t k = 0; k < 3; ++k) {
-                    __m128i bytes = _mm_loadu_si128((const __m128i *)(p + k));
-                    lo = _mm_add_epi16(lo, _mm_unpacklo_epi8(bytes, zero));
-                    hi = _mm_add_epi16(hi, _mm_unpackhi_epi8(bytes, zero));
-                }
+                __m128i ab = _mm_loadu_si128((const __m128i *)p);
+                __m128i cd = _mm_loadu_si128((const __m128i *)(p + 2));
+                __m128i mid = _mm_add_epi16(_mm_srli_epi16(ab, 8), _mm_and_si128(cd, mask));
+                even = _mm_add_epi16(even, _mm_add_epi16(mid, _mm_and_si128(ab, mask)));
+                odd = _mm_add_epi16(odd, _mm_add_epi16(mid, _mm_srli_epi16(cd, 8)));
             }
             /* ceil(2^16/9) gives exact floor division for sums in 0..2295. */
-            lo = _mm_mulhi_epu16(lo, reciprocal);
-            hi = _mm_mulhi_epu16(hi, reciprocal);
-            _mm_storeu_si128((__m128i *)(dst + row + x), _mm_packus_epi16(lo, hi));
+            even = _mm_mulhi_epu16(even, reciprocal);
+            odd = _mm_mulhi_epu16(odd, reciprocal);
+            _mm_storeu_si128((__m128i *)(dst + row + x),
+                             _mm_or_si128(even, _mm_slli_epi16(odd, 8)));
         }
 #endif
         for (; x < w - 1; ++x) {
@@ -1683,14 +1691,65 @@ MN_EXPORT MnList __mn_list_new(int64_t elem_size) {
     return list;
 }
 
-/* Sort a private array of signed 64-bit integers. Constant digits do not
- * need a pass. Flip the sign bit in the last digit for signed ordering. */
-static void mn_radix_sort_ints(int64_t *data, size_t count) {
-    size_t first = 1;
-    while (first < count && data[first - 1] <= data[first]) ++first;
-    if (first == count) return;
+/* A borrowed list can use an external, byte-aligned buffer. */
+static inline int64_t mn_sort_key(const char *input, size_t i) {
+    int64_t key;
+    memcpy(&key, input + i * sizeof(key), sizeof(key));
+    return key;
+}
 
-    if (count <= 32) {
+/* Offsets from the minimum preserve signed ordering, including across zero.
+ * Only use this path if both the count and the largest offset fit in 32 bits.
+ * The two 32-bit buffers share one allocation for the 64-bit result. */
+static void mn_radix_offsets(char *out, const char *input, size_t count,
+                             int64_t base, uint32_t span) {
+    unsigned passes = 1;
+    for (uint32_t rest = span >> 8; rest; rest >>= 8) ++passes;
+    uint32_t hist[4][256] = {{0}};
+    uint32_t *low = (uint32_t *)out;
+    uint32_t *high = low + count;
+    /* Choose the first buffer so the final scatter always ends in low. */
+    uint32_t *src = (passes & 1) ? high : low;
+    uint32_t *dst = (passes & 1) ? low : high;
+    for (size_t i = 0; i < count; ++i) {
+        uint32_t key = (uint32_t)(mn_sort_key(input, i) - base);
+        src[i] = key;
+        ++hist[0][key & 255];
+        ++hist[1][(key >> 8) & 255];
+        ++hist[2][(key >> 16) & 255];
+        ++hist[3][key >> 24];
+    }
+    for (unsigned pass = 0; pass < passes; ++pass) {
+        uint32_t *positions = hist[pass];
+        uint32_t start = 0;
+        for (size_t k = 0; k < 256; ++k) {
+            uint32_t frequency = positions[k];
+            positions[k] = start;
+            start += frequency;
+        }
+        unsigned shift = pass * 8;
+        for (size_t i = 0; i < count; ++i) {
+            uint32_t key = src[i];
+            dst[positions[(key >> shift) & 255]++] = key;
+        }
+        uint32_t *swap = src;
+        src = dst;
+        dst = swap;
+    }
+    /* Widen backwards so writes never cover unread offsets. */
+    for (size_t i = count; i-- > 0;) {
+        int64_t value = base + (int64_t)low[i];
+        memcpy(out + i * sizeof(value), &value, sizeof(value));
+    }
+}
+
+static void mn_radix_sort_ints(int64_t *data, const char *input, size_t count) {
+    const size_t bytes = count * sizeof(*data);
+    size_t first = 1;
+    while (first < count && mn_sort_key(input, first - 1) <= mn_sort_key(input, first))
+        ++first;
+    if (first == count || count <= 32) {
+        memcpy(data, input, bytes);
         /* Keep the ordered prefix and avoid allocating a second buffer. */
         for (size_t i = first; i < count; ++i) {
             int64_t key = data[i];
@@ -1704,19 +1763,37 @@ static void mn_radix_sort_ints(int64_t *data, size_t count) {
         return;
     }
 
+    const int64_t initial = mn_sort_key(input, 0);
+    int64_t base = initial, top = initial;
     uint64_t varying = 0;
-    for (size_t i = 1; i < count; ++i)
-        varying |= (uint64_t)data[i] ^ (uint64_t)data[0];
+    for (size_t i = 1; i < count; ++i) {
+        int64_t key = mn_sort_key(input, i);
+        varying |= (uint64_t)key ^ (uint64_t)initial;
+        if (key < base) base = key;
+        if (key > top) top = key;
+    }
+    /* Unsigned subtraction handles even the entire INT64_MIN..INT64_MAX span.
+     * For small arrays a single histogram per pass costs less to initialize. */
+    uint64_t span = (uint64_t)top - (uint64_t)base;
+    if (count >= 256 && count <= UINT32_MAX && span <= UINT32_MAX) {
+        mn_radix_offsets((char *)data, input, count, base, (uint32_t)span);
+        return;
+    }
 
-    const size_t bytes = count * sizeof(*data);
-    int64_t *scratch = (int64_t *)__mn_alloc((int64_t)bytes);
-    int64_t *src = data, *dst = scratch;
+    /* Read directly from the borrowed list on the first pass. An odd
+     * number of varying digits starts and finishes in the result. */
+    unsigned passes = 0;
+    for (unsigned shift = 0; shift < 64; shift += 8)
+        if ((varying >> shift) & 255) ++passes;
+    int64_t *scratch = passes > 1 ? (int64_t *)__mn_alloc((int64_t)bytes) : NULL;
+    int64_t *dst = (passes & 1) ? data : scratch;
+    const char *src = input;
     for (unsigned shift = 0; shift < 64; shift += 8) {
         if (((varying >> shift) & 255) == 0) continue;
         const unsigned flip = shift == 56 ? 128 : 0;
         size_t positions[256] = {0};
         for (size_t i = 0; i < count; ++i) {
-            unsigned digit = ((uint64_t)src[i] >> shift) & 255;
+            unsigned digit = ((uint64_t)mn_sort_key(src, i) >> shift) & 255;
             ++positions[digit ^ flip];
         }
         size_t start = 0;
@@ -1727,14 +1804,13 @@ static void mn_radix_sort_ints(int64_t *data, size_t count) {
         }
         /* Forward scatter preserves the order of previously sorted digits. */
         for (size_t i = 0; i < count; ++i) {
-            unsigned digit = ((uint64_t)src[i] >> shift) & 255;
-            dst[positions[digit ^ flip]++] = src[i];
+            int64_t key = mn_sort_key(src, i);
+            unsigned digit = ((uint64_t)key >> shift) & 255;
+            dst[positions[digit ^ flip]++] = key;
         }
-        int64_t *swap = src;
-        src = dst;
-        dst = swap;
+        src = (const char *)dst;
+        dst = dst == data ? scratch : data;
     }
-    if (src != data) memcpy(data, src, bytes);
     __mn_free(scratch);
 }
 
@@ -1750,8 +1826,7 @@ MN_EXPORT MnList __mn_sort_ints(const MnList *values) {
     sorted.data = mn_list_alloc_buf(sorted.cap, sorted.elem_size);
     sorted.managed = 1;
     size_t count = (size_t)sorted.len;
-    memcpy(sorted.data, values->data, count * sizeof(int64_t));
-    mn_radix_sort_ints((int64_t *)sorted.data, count);
+    mn_radix_sort_ints((int64_t *)sorted.data, values->data, count);
     return sorted;
 }
 

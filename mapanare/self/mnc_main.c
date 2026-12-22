@@ -93,8 +93,9 @@ extern CompileResult compile_and_print(MnString source, MnString filename);
 extern void __mn_argv_init(int argc, char **argv);
 extern void mn_main(void);
 
-/* Stack size for compiler thread: 32 MB (self-compilation needs ~16 MB) */
-#define MNC_STACK_SIZE (32 * 1024 * 1024)
+/* The worker has its own stack, independent of the linker's reservation.
+ * Match the 64 MiB budget used for recursive lowering in the native build. */
+#define MNC_STACK_SIZE (64 * 1024 * 1024)
 
 #ifndef _WIN32
 /* Passed to compiler_thread so the breadcrumb lives on the same thread

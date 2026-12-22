@@ -53,3 +53,36 @@ finally:
         check=True,
         timeout=15,
     )
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="The Docker images use Linux glibc")
+def test_bookworm_runtime_symbols(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Building on a newer runner must not import glibc's C23-only symbols."""
+    gcc = shutil.which("gcc")
+    if not gcc or not shutil.which("nm") or not shutil.which("make"):
+        pytest.skip("GCC, nm and make required")
+    probe = subprocess.run(
+        [gcc, "-std=gnu2x", "-x", "c", "-fsyntax-only", "-"], input=b"", capture_output=True
+    )
+    if probe.returncode:
+        pytest.skip("GCC must support -std=gnu2x to simulate a C23 default")
+
+    # A real compiler with a C23 default also exercises hosts still using GCC 13.
+    wrapper = tmp_path / "gcc"
+    wrapper.write_text('#!/bin/sh\nexec "$REAL_GCC" -std=gnu2x "$@"\n')
+    wrapper.chmod(0o755)
+    monkeypatch.setenv("REAL_GCC", gcc)
+    monkeypatch.setenv("PATH", str(tmp_path) + os.pathsep + os.environ["PATH"])
+    monkeypatch.setenv("CC", str(wrapper))
+    monkeypatch.setattr(build_native, "NATIVE_DIR", tmp_path)
+    shared = build_native.build()
+    archive = tmp_path / "libmapanare_rt.a"
+    subprocess.run(
+        ["make", "build-rt", f"RT_OUTPUT={archive}"],
+        cwd=Path(__file__).parents[2],
+        check=True,
+        timeout=120,
+    )
+    for library in (archive, shared):
+        symbols = subprocess.check_output(["nm", "-u", library], text=True)
+        assert "__isoc23_" not in symbols, library

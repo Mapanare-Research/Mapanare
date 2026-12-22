@@ -41,6 +41,9 @@ def test_seed_stops_on_invalid_emission(
     for path in (script, seed, source):
         path.parent.mkdir(parents=True)
     script.write_text((ROOT / "scripts/build_from_seed.sh").read_text(encoding="utf-8"))
+    (script.parent / "compact_records.c").write_bytes(
+        (ROOT / "scripts/compact_records.c").read_bytes()
+    )
     (tmp_path / "VERSION").write_bytes(b"5.54.2\r\n")
     original = b"// original compiler source\n"
     source.write_bytes(original)

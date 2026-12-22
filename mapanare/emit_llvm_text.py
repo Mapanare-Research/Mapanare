@@ -164,6 +164,15 @@ def _list_copy_in(ty: MIRType) -> bool:
     return len(args) > 0 and list_copies_inputs(args[0].kind)
 
 
+def _list_shares_buffer(ty: MIRType) -> bool:
+    """A scalar list owns its COW buffer even when its elements need no drop glue."""
+    if ty.kind != TypeKind.LIST or not ty.type_info.args:
+        return False
+    kind = ty.type_info.args[0].kind
+    scalars = (TypeKind.INT, TypeKind.FLOAT, TypeKind.BOOL, TypeKind.CHAR)
+    return kind in scalars or list_copies_inputs(kind)
+
+
 def _option_readers(functions: list[MIRFunction]) -> set[str]:
     """Find synchronous observers that cannot retain an aggregate argument."""
     reads = (
@@ -1093,6 +1102,9 @@ class LLVMTextEmitter:
             for f in mir.functions
             if f.blocks and not f.is_async and f.return_type.kind == TypeKind.STRING
         }
+        self._list_helpers: dict[
+            tuple[str, tuple[tuple[tuple[int, ...], bool], ...], bool], str
+        ] = {}
         self._owned_struct_returns = {
             f.name.lstrip("%")
             for f in mir.functions
@@ -2082,12 +2094,7 @@ class LLVMTextEmitter:
         result: list[int] = []
         for index, (_, llvm_type) in enumerate(fields):
             mir_type = mir_fields.get(index)
-            if (
-                llvm_type == LIST
-                and mir_type is not None
-                and mir_type.type_info.args
-                and list_copies_inputs(mir_type.type_info.args[0].kind)
-            ):
+            if llvm_type == LIST and mir_type is not None and _list_shares_buffer(mir_type):
                 result.append(index)
         return result
 
@@ -2214,6 +2221,43 @@ class LLVMTextEmitter:
             self._L(f"store {STR} {field}, ptr {slot}")
         return value
 
+    def _wide_list_op(
+        self,
+        ty: str,
+        value: str,
+        fields: list[tuple[tuple[int, ...], bool]],
+        first: str | None = None,
+    ) -> None:
+        """Outline repeated field transfers. Slots for one value are consecutive."""
+        key = (ty, tuple(fields), first is None)
+        helper = self._list_helpers.get(key)
+        if helper is None:
+            helper = f"@__mn.record.lists.{len(self._list_helpers)}"
+            self._list_helpers[key] = helper
+            args = "ptr %src" if first is None else "ptr %src, ptr %dst"
+            body = [f"define private void {helper}({args}) noinline {{"]
+            for i, (path, retain) in enumerate(fields):
+                indices = ", ".join(f"i32 {idx}" for idx in path)
+                body.append(f"  %p{i} = getelementptr {ty}, ptr %src, i32 0, {indices}")
+                if retain:
+                    self._ensure("__mn_list_retain", VOID, [PTR])
+                    body.append(f"  call void @__mn_list_retain(ptr %p{i})")
+                if first is not None:
+                    self._ensure("__mn_list_free", VOID, [PTR])
+                    body.extend(
+                        [
+                            f"  %v{i} = load {LIST}, ptr %p{i}",
+                            f"  %d{i} = getelementptr {LIST}, ptr %dst, i64 {i}",
+                            f"  call void @__mn_list_free(ptr %d{i})",
+                            f"  store {LIST} %v{i}, ptr %d{i}",
+                        ]
+                    )
+            self._globals.append("\n".join([*body, "  ret void", "}"]))
+        source = self._alloca(ty, "record.source")
+        self._L(f"store {ty} {value}, ptr {source}")
+        extra = "" if first is None else f", ptr {first}"
+        self._L(f"call void {helper}(ptr {source}{extra})")
+
     def _track_struct_lists(
         self, dest: Value, value: str, *, borrow: bool, nested_borrow: bool = False
     ) -> None:
@@ -2221,6 +2265,14 @@ class LLVMTextEmitter:
         if not slots:
             return
         struct_type = self._rty(dest.ty)
+        if (
+            len(slots) >= 4
+            and len(self._list_fields) >= 16
+            and all(self._llvm_path_type(struct_type, path) == LIST for path, _ in slots)
+        ):
+            fields = [(p, borrow or (nested_borrow and len(p) > 1)) for p, _ in slots]
+            self._wide_list_op(struct_type, value, fields, slots[0][1])
+            return
         for path, slot in slots:
             if self._llvm_path_type(struct_type, path) != LIST:
                 continue
@@ -3856,7 +3908,7 @@ class LLVMTextEmitter:
         # local must acquire a separate reference before a push or index set.
         copied_list = t == LIST and (
             i.src.name in self._lroots
-            or (i.src.name in self._borrowed_list_fields and _list_copy_in(i.src.ty))
+            or (i.src.name in self._borrowed_list_fields and _list_shares_buffer(i.src.ty))
         )
         if copied_list:
             # A second binding owns its own COW reference. The initial
@@ -5732,7 +5784,12 @@ ok:
                     )
                     v = updated
                     owned_struct_return = True
-                for path in self._owned_struct_paths(name, TypeKind.LIST, actual_type=t):
+                list_paths = self._owned_struct_paths(name, TypeKind.LIST, actual_type=t)
+                if len(list_paths) >= 4:
+                    self._wide_list_op(t, v, [(path, True) for path in list_paths])
+                    owned_struct_return = True
+                    list_paths = []
+                for path in list_paths:
                     field = self._f("ret.struct.list")
                     self._L(f"{field} = extractvalue {t} {v}, {self._struct_path(path)}")
                     held = self._alloca(LIST, "ret.struct.keep")
@@ -5890,14 +5947,12 @@ ok:
                 if t == STR:
                     v = self._rt("__mn_str_copy", STR, [STR], [(v, STR)])
                     copy_in = True
-                elif t == LIST and fval.ty.kind == TypeKind.LIST:
-                    args = fval.ty.type_info.args
-                    if args and list_copies_inputs(args[0].kind):
-                        held = self._alloca(LIST, "struct.field.keep")
-                        self._L(f"store {LIST} {v}, ptr {held}")
-                        self._ensure("__mn_list_retain", VOID, [PTR])
-                        self._L(f"call void @__mn_list_retain(ptr {held})")
-                        copy_in = True
+                elif t == LIST and _list_shares_buffer(fval.ty):
+                    held = self._alloca(LIST, "struct.field.keep")
+                    self._L(f"store {LIST} {v}, ptr {held}")
+                    self._ensure("__mn_list_retain", VOID, [PTR])
+                    self._L(f"call void @__mn_list_retain(ptr {held})")
+                    copy_in = True
                 elif fval.ty.kind in (TypeKind.MAP, TypeKind.STRUCT):
                     # Map fields are retained by _track_struct_maps; nested
                     # struct leaves are copied/retained by the trackers below.
@@ -6040,7 +6095,7 @@ ok:
             ft = self._structs[sn][idx][1]
             copy_list_field = (
                 ft == LIST
-                and _list_copy_in(i.val.ty)
+                and _list_shares_buffer(i.val.ty)
                 and i.val.name not in self._mutated_list_values
             )
             string_slot = dict(self._struct_string_owners.get(i.obj.name, ())).get((idx,))
@@ -6103,7 +6158,7 @@ ok:
                 vv = self._coerce(vv, vt, ft)
             copy_list_field = (
                 ft == LIST
-                and _list_copy_in(i.val.ty)
+                and _list_shares_buffer(i.val.ty)
                 and i.val.name not in self._mutated_list_values
             )
             if copy_list_field:
@@ -6208,6 +6263,24 @@ ok:
             r = self._f("ll")
             self._L(f"{r} = load {LIST}, ptr {la}")
             lv = r
+        # A list literal used directly in a struct keeps a temporary share
+        # in addition to the field's share. Release it on the next iteration.
+        # A Copy may instead transfer the temporary to a local, so require
+        # that every consumer retains the value in a field. Move instructions
+        # are markers emitted after field assignments.
+        if (
+            self._loop_depth > 0
+            and self._fn is not None
+            and _list_shares_buffer(i.dest.ty)
+            and all(
+                isinstance(inst, (StructInit, FieldSet, Move)) or i.dest.name not in _uses(inst)
+                for block in self._fn.blocks
+                for inst in block.instructions
+            )
+        ):
+            previous, _ = self._ensure_value_alloca(i.dest, LIST)
+            self._ensure("__mn_list_free", VOID, [PTR])
+            self._L(f"call void @__mn_list_free(ptr {previous})")
         self._put(i.dest, lv, LIST)
 
     # --- TensorInit (v4.42.0) ---
@@ -6446,16 +6519,17 @@ ok:
         else:
             self._put(i.dest, "null", PTR)
 
-    def _store_scalar_list_element(self, slot: str, index: str, value: str) -> None:
-        """Inline an 8-byte write only for a unique, ordinary COW buffer."""
+    def _store_scalar_list_element(self, slot: str, index: str, value: str, borrowed: bool) -> None:
+        """Detach shared locals, preserving write-through on borrowed list parameters."""
         if ".mn.list.write8" not in self._declared:
             self._declared.add(".mn.list.write8")
             self._ensure("__mn_list_set", VOID, [PTR, I64, PTR])
             # Mirror mn_list_rc / mn_list_detach in mapanare_core.c. Only
-            # managed=1 has the ordinary [COWLIST, refs] prefix. Shared,
-            # owned and unmanaged lists keep the full runtime write path.
+            # managed=1 has the ordinary [COWLIST, refs] prefix. Shared
+            # locals and other layouts keep the full runtime write path.
             self._decls.append(
-                """define private void @.mn.list.write8(ptr %slot, i64 %i, ptr %src) alwaysinline {
+                "define private void @.mn.list.write8(ptr %slot, i64 %i, ptr %src, i1 %borrow)"
+                """ alwaysinline {
   %list = load {ptr, i64, i64, i64, i64}, ptr %slot
   %data = extractvalue {ptr, i64, i64, i64, i64} %list, 0
   %len = extractvalue {ptr, i64, i64, i64, i64} %list, 1
@@ -6478,7 +6552,8 @@ rc:
   %refp = getelementptr i64, ptr %data, i64 -1
   %refs = load atomic i64, ptr %refp acquire, align 8
   %unique = icmp eq i64 %refs, 1
-  br i1 %unique, label %write, label %runtime
+  %direct = or i1 %unique, %borrow
+  br i1 %direct, label %write, label %runtime
 write:
   %elem = getelementptr inbounds i64, ptr %data, i64 %i
   %bits = load i64, ptr %src, align 1
@@ -6489,7 +6564,8 @@ runtime:
   ret void
 }"""
             )
-        self._L(f"call void @.mn.list.write8(ptr {slot}, i64 {index}, ptr {value})")
+        flag = "true" if borrowed else "false"
+        self._L(f"call void @.mn.list.write8(ptr {slot}, i64 {index}, ptr {value}, i1 {flag})")
 
     # --- IndexSet ---
     def _do_idx_set(self, i: IndexSet) -> None:
@@ -6511,7 +6587,12 @@ runtime:
             ea = self._alloca(vt, "es")
             self._L(f"store {vt} {vv}, ptr {ea}")
             if vt in (I64, DBL) and self._triple.startswith(("x86_64-", "aarch64-")):
-                self._store_scalar_list_element(la, iv, ea)
+                # A detached parameter copy would lose the new pointer at
+                # return and decrement a share owned by the caller.
+                borrowed = self._fn is not None and any(
+                    p.name.lstrip("%") == i.obj.name.lstrip("%") for p in self._fn.params
+                )
+                self._store_scalar_list_element(la, iv, ea, borrowed)
             else:
                 self._rt("__mn_list_set", VOID, [PTR, I64, PTR], [(la, PTR), (iv, I64), (ea, PTR)])
             if temporary:

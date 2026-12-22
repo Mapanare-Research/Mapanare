@@ -68,9 +68,16 @@ fn main():
 
 This prints `-2` and `4`. The return value is a fresh list in ascending
 signed 64-bit order. The input stays unchanged. Already ordered data
-requires a check and a copy. The implementation uses insertion sort for
-small lists and a stable radix sort for larger ones, skipping byte
-positions that are the same across the input.
+requires a check and a copy. Unordered lists of up to 32 elements use
+insertion sort. Larger lists use a stable radix sort.
+
+In 5.60.0, both compilers use a compact sort when the list has at least
+256 elements and both the length and the difference between the largest
+and smallest values fit in 32 unsigned bits. The runtime subtracts the
+minimum value, sorts the offsets in two halves of the result buffer,
+then restores the original 64-bit values. This works across zero and
+avoids a separate scratch allocation. The full-width path skips byte
+positions that are identical across the input.
 
 The [benchmark](../../benchmarks/cross_language/matched/README.md)
 reports this library call separately from hand-written merge sort.

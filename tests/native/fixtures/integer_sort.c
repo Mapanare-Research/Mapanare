@@ -27,6 +27,19 @@ static void check(const int64_t *input, size_t n) {
         __mn_list_set(&result, 0, &replacement);
         assert(!memcmp(src.data, input, n * sizeof(int64_t)));
         assert(!memcmp(alias.data, input, n * sizeof(int64_t)));
+        /* The first radix pass reads borrowed input directly. A host can
+         * supply a valid list whose backing bytes are not 8-byte aligned. */
+        size_t bytes = n * sizeof(int64_t);
+        char *raw = malloc(bytes + 1);
+        assert(raw);
+        memcpy(raw + 1, input, bytes);
+        MnList view = {raw + 1, (int64_t)n, (int64_t)n, sizeof(int64_t), 0};
+        MnList ordered = __mn_sort_ints(&view);
+        assert(ordered.len == (int64_t)n && ordered.managed);
+        assert(!memcmp(ordered.data, expected, bytes));
+        assert(!memcmp(view.data, input, bytes));
+        __mn_list_free(&ordered);
+        free(raw);
         free(expected);
     }
     __mn_list_free(&src);
@@ -61,6 +74,27 @@ int main(void) {
         }
         check(values, n);
     }
+    /* Exercise odd and even byte counts, the exact 32-bit range limit
+     * and the first wider span, including offsets near signed limits. */
+    const int64_t spans[] = {255, 256, 65535, 65536, 16777215, 16777216,
+                             UINT32_MAX, INT64_C(4294967296)};
+    for (size_t j = 0; j < sizeof(spans) / sizeof(spans[0]); ++j) {
+        int64_t span = spans[j];
+        const int64_t bases[] = {INT64_MIN, -span / 2, INT64_MAX - span};
+        for (size_t b = 0; b < sizeof(bases) / sizeof(bases[0]); ++b) {
+            for (size_t i = 0; i < 4099; ++i) {
+                state = state * UINT64_C(6364136223846793005) + 1;
+                values[i] = bases[b] + (int64_t)(state % (uint64_t)(span + 1));
+            }
+            values[0] = values[1] = bases[b] + span;
+            values[2] = bases[b];
+            check(values, 4099);
+        }
+    }
+    /* Only the sign byte varies, so no scratch buffer is needed. */
+    for (size_t i = 0; i < 4099; ++i)
+        values[i] = i % 2 ? INT64_MIN : 0;
+    check(values, 4099);
     assert(__mn_sort_ints(NULL).len == 0);
     MnList invalid = {(char *)values, 1, 1, 4, 0};
     assert(__mn_sort_ints(&invalid).len == 0);

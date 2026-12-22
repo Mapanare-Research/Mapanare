@@ -121,14 +121,25 @@ def build() -> pathlib.Path:
 
     # Prefer clang for IR->object compilation.  The text emitter generates
     # UB-free alloca-based IR that is safe at all optimization levels.
-    # -O2 produces a 6.7x smaller binary with ~30x faster compile times.
+    # Optimize the compiler for size. This does not set the flags of user programs.
     import shutil
 
     clang_bin = shutil.which("clang")
     if not clang_bin:
         print("error: clang not found. Install LLVM/clang to compile IR to object code.")
         sys.exit(1)
-    opt_flag = os.environ.get("MNC_BUILD_OPT", "-O2")
+    opt_flag = os.environ.get("MNC_BUILD_OPT", "-Oz")
+    compile_input = ir_path
+    if opt_flag != "-O0":
+        # Use the same record lowering as the independent, Python-free seed
+        # build. Preserve main.ll for audits and fixed-point comparisons.
+        compact = build_tmp / ("compact.exe" if sys.platform == "win32" else "compact")
+        compile_input = build_tmp / "compact.ll"
+        subprocess.run(
+            [CC, "-O2", str(ROOT / "scripts/compact_records.c"), "-o", str(compact)],
+            check=True,
+        )
+        subprocess.run([str(compact), str(ir_path), str(compile_input)], check=True)
     clang_extra: list[str] = []
     # v5.6.13: self-hosted compiler functions allocate multi-megabyte stack
     # frames. Disable the red zone so the ABI does not place outgoing arguments
@@ -144,7 +155,7 @@ def build() -> pathlib.Path:
         # skipping them lets MinGW's ld link the IR object cleanly.
         clang_extra.append("-mno-stack-arg-probe")
     subprocess.run(
-        [clang_bin, "-c", opt_flag, *clang_extra, str(ir_path), "-o", str(obj_path)],
+        [clang_bin, "-c", opt_flag, *clang_extra, str(compile_input), "-o", str(obj_path)],
         check=True,
         capture_output=True,
     )

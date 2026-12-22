@@ -7,6 +7,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [5.60.0] - 2026-12-22
+
+### Changed
+
+- Both LLVM emitters share the operations that transfer lists in wide
+  records. Optimized Python and seed builds of the compiler copy large
+  records in bulk and preserve the original LLVM for verification.
+- [Stable integer sorting](docs/guides/reductions.md) uses one allocation
+  for large inputs with a range that fits in 32 bits. Full-width signed
+  keys still use the general radix path.
+- The packed grayscale filter shares pixel sums on AVX2 and SSE2. It still
+  allocates a fresh result and preserves the input and all border pixels.
+
+### Fixed
+
+- Both compilers release scalar list fields on return and replacement.
+  Indexed writes detach shared local copies and preserve borrowed writes.
+- Linux runtime builds request GNU C17 so the Docker builder can link the
+  runtime on Debian Bookworm with a newer build host.
+
 ## [5.59.0] - 2026-12-22
 
 ### Added

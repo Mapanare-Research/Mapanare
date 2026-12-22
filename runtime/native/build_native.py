@@ -91,6 +91,8 @@ def _build_gcc(out: Path, cc: str) -> None:
     if system != "Windows":
         flags.extend(["-fPIC", "-pthread"])
     if system == "Linux":
+        # Match build-rt so recent glibc headers keep Bookworm's strtoll ABI.
+        flags.append("-std=gnu17")
         # Catch missing runtime dependencies at link time instead of at CDLL load.
         flags.append("-Wl,-z,defs")
 

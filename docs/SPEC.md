@@ -1,7 +1,7 @@
 # Mapanare Language Specification
 
-**Version:** 5.59.0
-**Status:** Live. Both LLVM compilers support guarded loop reductions and native integer sorting.
+**Version:** 5.60.0
+**Status:** Live. Both LLVM compilers track scalar list fields in records and support stable signed integer sorting.
 
 > **v5.53.0 — Te.3.F — nested single-line stmt-block recursive
 > migration. Sf.\* split to v5.53.1.** Phase 0 audit produced two

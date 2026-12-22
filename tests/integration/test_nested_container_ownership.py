@@ -24,6 +24,127 @@ pytest_plugins = ["tests.integration.test_map_return_ownership"]
 ROOT = Path(__file__).resolve().parents[2]
 
 CASES = {
+    # A scalar list still owns its buffer. Both the returned field and the
+    # other local need a release, including early exits and loop overwrites.
+    "scalar-list-return": (
+        """
+struct Numbers:
+    values: List<Int>
+fn make(i: Int) -> Numbers:
+    return new Numbers { values: [i] }
+fn choose(i: Int) -> Numbers:
+    let first: Numbers = make(i)
+    if i == 0:
+        return first
+    let second: Numbers = make(i + 2)
+    return second
+fn main():
+    let mut total: Int = 0
+    for i in 0..100:
+        let selected: Numbers = choose(i)
+        total = total + selected.values[0]
+    print(total)
+""",
+        "5148\n",
+    ),
+    "scalar-list-field-alias": (
+        """
+struct Numbers:
+    values: List<Int>
+fn append(buf: Numbers) -> Numbers:
+    let mut saved: List<Int> = buf.values
+    saved.push(12)
+    buf.values = saved
+    return buf
+fn main():
+    let start: List<Int> = [11]
+    let original: Numbers = new Numbers { values: start }
+    let updated: Numbers = append(original)
+    print(len(start))
+    print(len(original.values))
+    print(updated.values[1])
+""",
+        "1\n1\n12\n",
+    ),
+    # A local copied from a field detaches on write. A borrowed parameter
+    # writes through to its caller's buffer without taking the caller's share.
+    "scalar-list-index-write": (
+        """
+struct Numbers:
+    values: List<Int>
+fn write(values: List<Int>, n: Int):
+    values[0] = n
+fn main():
+    let mut values: List<Int> = [1]
+    write(values, 2)
+    print(values[0])
+    let snapshot: Numbers = new Numbers { values: values }
+    let mut saved: List<Int> = snapshot.values
+    saved[0] = 3
+    print(snapshot.values[0])
+    print(saved[0])
+    write(values, 4)
+    print(values[0])
+    print(snapshot.values[0])
+    print(saved[0])
+""",
+        "2\n2\n3\n4\n4\n3\n",
+    ),
+    "scalar-list-loop-literal": (
+        """
+struct Numbers:
+    values: List<Int>
+fn main():
+    let mut total: Int = 0
+    for i in 0..100:
+        let mut buf: Numbers = new Numbers { values: [i] }
+        total = total + buf.values[0]
+        buf.values = [i + 1]
+        total = total + buf.values[0]
+    print(total)
+""",
+        "10000\n",
+    ),
+    # Each record has two direct list fields and two nested fields. Keep
+    # multiple records alive across a branch and use all four escaped lists.
+    "scalar-list-wide-fields": (
+        """
+struct Pair:
+    first: List<Int>
+    second: List<Int>
+struct Record:
+    left: List<Int>
+    pair: Pair
+    right: List<Int>
+fn make(n: Int) -> Record:
+    let pair: Pair = new Pair { first: [n + 1], second: [n + 2] }
+    return new Record { left: [n], pair: pair, right: [n + 3] }
+fn choose(i: Int) -> Record:
+    let a: Record = make(1)
+    let b: Record = make(5)
+    let c: Record = make(9)
+    let d: Record = make(13)
+    if i == 0:
+        return a
+    if i == 1:
+        return b
+    if i == 2:
+        return c
+    return d
+fn main():
+    for i in 0..4:
+        let original: Record = choose(i)
+        let mut item: Record = original
+        item.left.push(99)
+        print(len(original.left))
+        print(item.left[1])
+        print(item.left[0])
+        print(item.pair.first[0])
+        print(item.pair.second[0])
+        print(item.right[0])
+""",
+        "".join(f"1\n99\n{i}\n{i + 1}\n{i + 2}\n{i + 3}\n" for i in (1, 5, 9, 13)),
+    ),
     # A second list takes the parameter over the native by-reference limit.
     # Appending to either kind of parameter must preserve the caller's view.
     **{
