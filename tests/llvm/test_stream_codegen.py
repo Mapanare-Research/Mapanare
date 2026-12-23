@@ -13,6 +13,8 @@ Tests verify:
 
 from __future__ import annotations
 
+import pytest
+
 from mapanare.emit_llvm_text import LLVMTextEmitter
 from mapanare.mir import (
     BasicBlock,
@@ -21,6 +23,7 @@ from mapanare.mir import (
     ListInit,
     MIRFunction,
     MIRModule,
+    MIRParam,
     MIRType,
     Return,
     StreamInit,
@@ -251,17 +254,37 @@ class TestStreamOpEmission:
         ir_str = emitter.emit(module)
         assert "__mn_stream_collect" in ir_str
 
+    @staticmethod
+    def _with_callback(module, name, result_kind):
+        """Add ``fn name(x: Int) -> result_kind`` to ``module``."""
+        x = Value(name="%x", ty=_mir_type(TypeKind.INT))
+        r = Value(name="%r", ty=_mir_type(result_kind))
+        body = [Const(dest=r, ty=_mir_type(result_kind), value=True), Return(val=r)]
+        if result_kind == TypeKind.INT:
+            body = [Return(val=x)]
+        module.functions.append(
+            MIRFunction(
+                name=name,
+                params=[MIRParam(name="x", ty=_mir_type(TypeKind.INT))],
+                return_type=_mir_type(result_kind),
+                blocks=[BasicBlock(label="entry", instructions=body)],
+            )
+        )
+        return module
+
     def test_map_emits_runtime_call(self):
-        """Map with a function name emits __mn_stream_map."""
+        """Map calls the runtime with a wrapper that calls the function."""
         instructions = self._make_stream_pipeline(
             [
                 (StreamOpKind.MAP, [], "my_map_fn"),
             ]
         )
-        module = _make_mir_module(instructions)
+        module = self._with_callback(_make_mir_module(instructions), "my_map_fn", TypeKind.INT)
         emitter = LLVMTextEmitter(module_name="test_map")
         ir_str = emitter.emit(module)
-        assert "__mn_stream_map" in ir_str
+        assert "@__mn_stream_map(ptr %" in ir_str
+        assert 'define internal void @"__mn_stream_map.my_map_fn"(ptr %out, ptr %in' in ir_str
+        assert "call i64 @my_map_fn(i64 %x)" in ir_str
 
     def test_filter_emits_runtime_call(self):
         instructions = self._make_stream_pipeline(
@@ -269,10 +292,17 @@ class TestStreamOpEmission:
                 (StreamOpKind.FILTER, [], "my_filter_fn"),
             ]
         )
-        module = _make_mir_module(instructions)
+        module = self._with_callback(_make_mir_module(instructions), "my_filter_fn", TypeKind.BOOL)
         emitter = LLVMTextEmitter(module_name="test_filter")
         ir_str = emitter.emit(module)
         assert "__mn_stream_filter" in ir_str
+        assert 'define internal i64 @"__mn_stream_filter.my_filter_fn"(ptr %in' in ir_str
+        assert "zext i1 %r to i64" in ir_str
+
+    def test_unknown_callback_is_an_error(self):
+        instructions = self._make_stream_pipeline([(StreamOpKind.MAP, [], "missing")])
+        with pytest.raises(ValueError, match="unknown function 'missing'"):
+            LLVMTextEmitter(module_name="test_missing").emit(_make_mir_module(instructions))
 
     def test_chained_pipeline_emits_all(self):
         """filter |> take |> collect pipeline emits all three runtime calls."""
@@ -285,7 +315,7 @@ class TestStreamOpEmission:
             ]
         )
         instructions.insert(0, Const(dest=n_val, ty=_mir_type(TypeKind.INT), value=3))
-        module = _make_mir_module(instructions)
+        module = self._with_callback(_make_mir_module(instructions), "pred_fn", TypeKind.BOOL)
         emitter = LLVMTextEmitter(module_name="test_chain")
         ir_str = emitter.emit(module)
         assert "__mn_stream_filter" in ir_str

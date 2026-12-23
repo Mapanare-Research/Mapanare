@@ -1,0 +1,1133 @@
+// ownership.mn — decides who owns each managed value in a MIR function.
+//
+// Strings, lists, maps, Option/enum boxes and tensors are reference counted.
+// Copying one is a retain that leaves its bits unchanged, so an SSA name stays
+// valid whether or not a share was taken for it.
+//
+// Rules the emitter relies on:
+//   - A value read out of a variable, field, element or payload is a borrow.
+//     It stays valid because its source keeps its own share.
+//   - Results of calls and constructors are owned. An owned value is either
+//     moved into its final use, released after its last use, or (when it is
+//     used in another block) kept in a slot that is released at exit.
+//   - A local variable owns its contents. Parameters are borrowed from the
+//     caller; only a parameter that is modified gets its own copy.
+//   - If a variable changes while something read from it is still in use, the
+//     read takes its own share first.
+//
+// Structs, Results and lists are "memory values": the emitter passes their
+// address and never builds them as first-class LLVM aggregates.
+//
+// This module only computes the plan. emit_llvm.mn carries it out.
+
+import self::mir
+
+// ---------------------------------------------------------------------------
+// Types
+// ---------------------------------------------------------------------------
+
+// Module facts the analysis needs about named types and functions.
+struct OwnTypes:
+    structs: NameIndex
+    struct_infos: List<StructInfo>
+    struct_managed: List<Int>
+    enums: NameIndex
+    enum_slots: List<Int>
+    fns: NameIndex
+    fn_rets: List<MIRType>
+    // Function i has parameters fn_params[i] up to fn_params[i + 1].
+    fn_params: List<Int>
+    param_writes: List<Int>
+
+// How a type is managed. MN_NONE needs no retain or release.
+fn MN_NONE() -> Int: return 0
+fn MN_STRING() -> Int: return 1
+fn MN_LIST() -> Int: return 2
+fn MN_MAP() -> Int: return 3
+fn MN_OPTION() -> Int: return 4
+fn MN_ENUM() -> Int: return 5
+fn MN_TENSOR() -> Int: return 6
+fn MN_STRUCT() -> Int: return 7
+fn MN_RESULT() -> Int: return 8
+
+fn managed_kind(t: OwnTypes, ty: MIRType) -> Int:
+    let k: Int = ty.kind
+    if k == TK_STRING(): return MN_STRING()
+    if k == TK_LIST(): return MN_LIST()
+    if k == TK_MAP(): return MN_MAP()
+    if k == TK_OPTION(): return MN_OPTION()
+    if k == TK_TENSOR(): return MN_TENSOR()
+    if k == TK_RESULT():
+        if len(ty.args) < 2: return MN_NONE()
+        if managed_kind(t, ty.args[0]) != 0: return MN_RESULT()
+        if managed_kind(t, ty.args[1]) != 0: return MN_RESULT()
+        return MN_NONE()
+    if k == TK_STRUCT() || k == TK_ENUM():
+        let ei: Int = find_name(t.enums, ty.name)
+        if ei >= 0:
+            if t.enum_slots[ei] == 0: return MN_ENUM()
+            return MN_NONE()
+        let sx: Int = find_name(t.structs, ty.name)
+        if sx >= 0:
+            if t.struct_managed[sx] != 0: return MN_STRUCT()
+    return MN_NONE()
+
+// The lowerer can tag an enum as a struct; every later decision uses the
+// registered kind.
+fn normal_type(t: OwnTypes, ty: MIRType) -> MIRType:
+    if ty.kind == TK_STRUCT():
+        if find_name(t.enums, ty.name) >= 0:
+            return new_mir_type_with_args(ty.name, TK_ENUM(), normal_types(t, ty.args))
+    if len(ty.args) == 0: return ty
+    return new_mir_type_with_args(ty.name, ty.kind, normal_types(t, ty.args))
+
+// A type that mentions an enum declared further down spells it as a struct.
+fn normal_types(t: OwnTypes, types: List<MIRType>) -> List<MIRType>:
+    let mut out: List<MIRType> = []
+    for i in 0..len(types): out.push(normal_type(t, types[i]))
+    return out
+
+fn is_memory_type(t: OwnTypes, ty: MIRType) -> Bool:
+    if ty.kind == TK_LIST(): return true
+    if ty.kind == TK_RESULT(): return true
+    if ty.kind == TK_STRUCT(): return find_name(t.enums, ty.name) < 0
+    return false
+
+fn struct_field_type(t: OwnTypes, struct_name: String, field: String) -> MIRType:
+    let sx: Int = find_name(t.structs, struct_name)
+    if sx >= 0:
+        let n: Int = len(t.struct_infos[sx].fields)
+        for i in 0..n:
+            if t.struct_infos[sx].fields[i].name == field:
+                return normal_type(t, t.struct_infos[sx].fields[i].val.ty)
+    return mir_unknown()
+
+fn build_own_types(module: MIRModule, enum_slots: List<Int>) -> OwnTypes:
+    let mut struct_names: List<String> = []
+    let mut struct_managed: List<Int> = []
+    for i in 0..len(module.structs):
+        struct_names.push(module.structs[i].name)
+        struct_managed.push(0)
+    let mut enum_names: List<String> = []
+    for i in 0..len(module.enums):
+        enum_names.push(module.enums[i].name)
+    let mut fn_names: List<String> = []
+    let mut fn_rets: List<MIRType> = []
+    let mut fn_params: List<Int> = [0]
+    let no_writes: List<Int> = []
+    let structs: NameIndex = build_name_index(struct_names)
+    let enums: NameIndex = build_name_index(enum_names)
+    for i in 0..len(module.functions):
+        fn_names.push(module.functions[i].name)
+        fn_params.push(fn_params[i] + len(module.functions[i].params))
+        if fn_is_async(module.functions[i]):
+            // Calling an async function yields its future handle.
+            fn_rets.push(new_mir_type("Future", TK_PTR()))
+        else:
+            fn_rets.push(module.functions[i].return_type)
+    let fns: NameIndex = build_name_index(fn_names)
+    // A struct is managed when any field is. Nested structs can be declared
+    // in any order, so repeat until nothing changes.
+    let mut changed: Bool = true
+    while changed:
+        changed = false
+        let view: OwnTypes = new OwnTypes { structs: structs, struct_infos: module.structs, struct_managed: struct_managed, enums: enums, enum_slots: enum_slots, fns: fns, fn_rets: fn_rets, fn_params: fn_params, param_writes: no_writes }
+        let mut next: List<Int> = []
+        for i in 0..len(module.structs):
+            let mut managed: Int = view.struct_managed[i]
+            if managed == 0:
+                for j in 0..len(module.structs[i].fields):
+                    if managed_kind(view, module.structs[i].fields[j].val.ty) != 0:
+                        managed = 1
+                if managed != 0: changed = true
+            next.push(managed)
+        struct_managed = next
+    let mut types: OwnTypes = new OwnTypes { structs: structs, struct_infos: module.structs, struct_managed: struct_managed, enums: enums, enum_slots: enum_slots, fns: fns, fn_rets: fn_rets, fn_params: fn_params, param_writes: no_writes }
+    types.param_writes = find_param_writes(types, module.functions)
+    return types
+
+// ---------------------------------------------------------------------------
+// Instruction shape
+// ---------------------------------------------------------------------------
+
+fn kind_has_dest(kind: String) -> Bool:
+    if kind == "store" || kind == "field_set" || kind == "index_set": return false
+    if kind == "return" || kind == "jump" || kind == "branch" || kind == "switch": return false
+    if kind == "move": return false
+    return true
+
+// Operands in evaluation order, except loads (whose pointer is tracked
+// separately) and phis (whose operands are used in the predecessors).
+// Operands that the instruction keeps come first; see kept_operands.
+fn instr_operands(inst: Instruction, kind: String) -> List<Value>:
+    let mut ops: List<Value> = []
+    if kind == "call": return instr_call_args(inst)
+    if kind == "const" || kind == "load" || kind == "phi" || kind == "alloca": return ops
+    if kind == "store":
+        ops.push(instr_store_val(inst))
+        ops.push(instr_store_ptr(inst))
+        return ops
+    if kind == "field_get":
+        ops.push(instr_fieldget_obj(inst))
+        return ops
+    if kind == "field_set":
+        ops.push(instr_fieldset_val(inst))
+        ops.push(instr_fieldset_obj(inst))
+        return ops
+    if kind == "binop":
+        ops.push(instr_binop_lhs(inst))
+        ops.push(instr_binop_rhs(inst))
+        return ops
+    if kind == "index_get":
+        ops.push(instr_indexget_obj(inst))
+        ops.push(instr_indexget_idx(inst))
+        return ops
+    if kind == "index_set":
+        ops.push(instr_indexset_obj(inst))
+        ops.push(instr_indexset_idx(inst))
+        ops.push(instr_indexset_val(inst))
+        return ops
+    if kind == "struct_init":
+        let fields: List<FieldPair> = instr_struct_fields(inst)
+        for i in 0..len(fields):
+            ops.push(fields[i].val)
+        return ops
+    if kind == "return":
+        let returned: Option<Value> = instr_return_val(inst)
+        match returned:
+            Some(v) =>:
+                ops.push(v)
+            _ => {}
+        return ops
+    if kind == "branch":
+        ops.push(instr_branch_cond(inst))
+        return ops
+    if kind == "switch":
+        ops.push(instr_switch_tag(inst))
+        return ops
+    if kind == "enum_tag":
+        ops.push(instr_enumtag_val(inst))
+        return ops
+    if kind == "enum_payload":
+        ops.push(instr_enumpayload_val(inst))
+        return ops
+    if kind == "enum_init": return instr_enum_payload(inst)
+    if kind == "wrap_some" || kind == "wrap_ok" || kind == "wrap_err" || kind == "unwrap":
+        ops.push(instr_wrap_val(inst))
+        return ops
+    if kind == "list_init": return instr_list_elements(inst)
+    if kind == "interp_concat": return instr_concat_parts(inst)
+    if kind == "copy":
+        ops.push(instr_copy_src(inst))
+        return ops
+    if kind == "cast":
+        ops.push(instr_cast_src(inst))
+        return ops
+    if kind == "unaryop":
+        ops.push(instr_unaryop_operand(inst))
+        return ops
+    if kind == "map_init":
+        let pairs: List<KVPair> = instr_map_pairs(inst)
+        for i in 0..len(pairs):
+            ops.push(pairs[i].key)
+            ops.push(pairs[i].val)
+        return ops
+    if kind == "tensor_init": return instr_tensor_elements(inst)
+    if kind == "await_suspend":
+        ops.push(instr_await_suspend_future(inst))
+        return ops
+    if kind == "block_on":
+        ops.push(instr_block_on_future(inst))
+        return ops
+    return ops
+
+// How many leading operands the instruction stores somewhere that outlives
+// it. Those need their own share; all other operands are only read.
+fn kept_operands(inst: Instruction, kind: String, count: Int) -> Int:
+    if kind == "store" || kind == "field_set" || kind == "return": return 1
+    if kind == "wrap_some" || kind == "wrap_ok" || kind == "wrap_err": return 1
+    if kind == "struct_init" || kind == "enum_init": return count
+    if kind == "call":
+        if is_struct_constructor(instr_call_fn(inst)): return count
+    return 0
+
+fn is_struct_constructor(fn_name: String) -> Bool:
+    return fn_name.starts_with("__new_")
+
+// `a.b`, `a[i]` as an assignable location: the call yields the address.
+fn is_place_call(fn_name: String) -> Bool:
+    return fn_name == "__mn_place_field" || fn_name == "__mn_place_index"
+
+fn listed(names: String, name: String) -> Bool = (" " + names + " ").contains(" " + name + " ")
+
+// Result types of functions the compiler provides.
+fn builtin_result_type(fn_name: String) -> MIRType:
+    if is_string_returning_builtin(fn_name): return mir_string()
+    if listed("int len ord write_file append_file gpu_device_memory tensor_rank tensor_size tensor_get_i64 tensor_shape_dim", fn_name): return mir_int()
+    if listed("__mn_argc __mn_host_is_win64 __mn_host_is_windows __mn_host_arch_bits __mn_count_user_brace_block_openers __mn_dir_count_files __mn_dir_total_size __mn_dir_remove_recursive __mn_file_exists", fn_name): return mir_int()
+    if listed("print println tensor_print __mn_exit __mn_panic __mn_str_eprint __mn_str_eprintln __mn_sb_append __mn_emit_brace_deprecation_warning", fn_name): return mir_void()
+    if fn_name == "file_exists" || fn_name == "gpu_available": return mir_bool()
+    if fn_name == "float" || fn_name == "tensor_get_f64": return mir_float()
+    if fn_name == "split" || fn_name == "list_dir": return mir_list_of(mir_string())
+    if fn_name.starts_with("gpu_tensor_"): return mir_list_of(mir_float())
+    if is_tensor_allocating_fn(fn_name): return mir_tensor()
+    if fn_name.starts_with("__mn_agent_start."): return mir_option_of(mir_int())
+    if fn_name == "__mn_sb_new": return new_mir_type("Ptr", TK_PTR())
+    return mir_unknown()
+
+fn is_string_returning_builtin(fn_name: String) -> Bool:
+    if fn_name == "read_line": return true
+    if fn_name == "read_file": return true
+    if fn_name == "http_get": return true
+    if fn_name == "sha256": return true
+    if fn_name == "base64_encode": return true
+    if fn_name == "base64_decode": return true
+    if fn_name == "hmac_sha256": return true
+    if fn_name == "hex_encode": return true
+    if fn_name == "random_bytes": return true
+    if fn_name == "regex_replace": return true
+    if fn_name == "gpu_device_name": return true
+    if fn_name == "join": return true
+    if fn_name == "typeof": return true
+    if fn_name == "str" || fn_name == "toString" || fn_name == "chr": return true
+    if fn_name == "__mn_sb_finish": return true
+    if fn_name == "__mn_indent_to_braces": return true
+    if fn_name == "__mn_rewrite_arm_stmt_shorthand": return true
+    return listed("__mn_argv __mn_file_read_or_empty __mn_version_string __mn_dev_null_redirect __mn_clang_err_path __mn_temp_path __mn_executable_dir", fn_name)
+
+// Runtime functions that return a tensor the caller must release. Views
+// share data with their source but still carry their own count.
+fn is_tensor_allocating_fn(fn_name: String) -> Bool:
+    if !fn_name.starts_with("__mn_tensor_"): return false
+    if fn_name.contains("broadcast") || fn_name.contains("scalar"): return true
+    if fn_name == "__mn_tensor_reshape" || fn_name == "__mn_tensor_view": return true
+    if fn_name == "__mn_tensor_slice" || fn_name == "__mn_tensor_step_slice": return true
+    return false
+
+// ---------------------------------------------------------------------------
+// Writing through parameters
+// ---------------------------------------------------------------------------
+// Assigning an element of a list parameter changes the caller's list. A
+// function that also grows, reassigns or sets a field of the parameter works
+// on its own copy instead.
+//
+// A call to such a function passes the caller's variable (or the part of it
+// that the argument names) rather than a value read from it. The call then
+// counts as a change to that variable, so anything else read from the variable
+// takes its own share first.
+
+struct PlaceDefs:
+    names: NameIndex
+    defs: List<Instruction>
+
+// The variable a value is part of. `root` is empty when there is none.
+struct Origin:
+    root: String
+    indexed: Bool
+    in_map: Bool
+
+fn place_defs(f: MIRFunction) -> PlaceDefs:
+    let mut names: List<String> = []
+    let mut defs: List<Instruction> = []
+    for bi in 0..len(f.blocks):
+        for ii in 0..len(f.blocks[bi].instructions):
+            let inst: Instruction = f.blocks[bi].instructions[ii]
+            let kind: String = instr_kind(inst)
+            let mut wanted: Bool = kind == "load" || kind == "alloca" || kind == "field_get" || kind == "index_get" || kind == "copy"
+            if kind == "call": wanted = is_place_call(instr_call_fn(inst))
+            if wanted:
+                names.push(instr_dest(inst).name)
+                defs.push(inst)
+    return new PlaceDefs { names: build_name_index(names), defs: defs }
+
+// The value that `inst` reads a part of.
+fn place_base(inst: Instruction, kind: String) -> Value:
+    if kind == "load": return instr_load_ptr(inst)
+    if kind == "field_get": return instr_fieldget_obj(inst)
+    if kind == "index_get": return instr_indexget_obj(inst)
+    if kind == "copy": return instr_copy_src(inst)
+    return instr_call_args(inst)[0]
+
+fn origin_of(d: PlaceDefs, v: Value) -> Origin:
+    let mut o: Origin = new Origin { root: "", indexed: false, in_map: false }
+    let mut at: Int = find_name(d.names, v.name)
+    for _ in 0..len(d.defs):
+        if at < 0: return o
+        let kind: String = instr_kind(d.defs[at])
+        if kind == "alloca":
+            o.root = instr_dest(d.defs[at]).name
+            return o
+        let base: Value = place_base(d.defs[at], kind)
+        let mut indexes: Bool = kind == "index_get"
+        if kind == "call": indexes = instr_call_fn(d.defs[at]) == "__mn_place_index"
+        if indexes:
+            o.indexed = true
+            if base.ty.kind == TK_MAP(): o.in_map = true
+        at = find_name(d.names, base.name)
+    return o
+
+fn note_param_change(own: List<Int>, p: Int) -> List<Int>:
+    let mut out: List<Int> = own
+    if p >= 0: out[p] = 1
+    return out
+
+// For every parameter of every function, in order: whether a call can change
+// the caller's storage through it.
+fn find_param_writes(t: OwnTypes, functions: List<MIRFunction>) -> List<Int>:
+    let mut own: List<Int> = []
+    let mut writes: List<Int> = []
+    let mut from: List<Int> = []
+    let mut to: List<Int> = []
+    for fi in 0..len(functions):
+        let f: MIRFunction = functions[fi]
+        let mut any: Bool = false
+        for i in 0..len(f.params):
+            own.push(0)
+            writes.push(0)
+            if is_memory_type(t, normal_type(t, f.params[i].ty)) && !fn_is_async(f):
+                any = true
+            else:
+                own = note_param_change(own, t.fn_params[fi] + i)
+        if any:
+            let d: PlaceDefs = place_defs(f)
+            // The variable that holds each parameter.
+            let mut holders: List<String> = []
+            for i in 0..len(f.params):
+                holders.push("")
+            for bi in 0..len(f.blocks):
+                for ii in 0..len(f.blocks[bi].instructions):
+                    let inst: Instruction = f.blocks[bi].instructions[ii]
+                    let kind: String = instr_kind(inst)
+                    let mut target: Value = void_value()
+                    if kind == "field_set": target = instr_fieldset_obj(inst)
+                    if kind == "index_set": target = instr_indexset_obj(inst)
+                    if kind == "store":
+                        target = instr_store_ptr(inst)
+                        for i in 0..len(f.params):
+                            if instr_store_val(inst).name == "%" + f.params[i].name && holders[i] == "":
+                                holders[i] = target.name
+                                target = void_value()
+                    let mut callee: String = ""
+                    if kind == "call":
+                        callee = instr_call_fn(inst)
+                        if callee == "push": target = instr_call_args(inst)[0]
+                    if target.name != "":
+                        let o: Origin = origin_of(d, target)
+                        for i in 0..len(f.params):
+                            if holders[i] != "" && holders[i] == o.root:
+                                let p: Int = t.fn_params[fi] + i
+                                if o.indexed || kind == "index_set":
+                                    writes[p] = 1
+                                else:
+                                    own[p] = 1
+                    let g: Int = find_name(t.fns, callee)
+                    if g >= 0 || callee.starts_with("%"):
+                        let args: List<Value> = instr_call_args(inst)
+                        for k in 0..len(args):
+                            let o: Origin = origin_of(d, args[k])
+                            for i in 0..len(f.params):
+                                if holders[i] != "" && holders[i] == o.root:
+                                    let p: Int = t.fn_params[fi] + i
+                                    if g < 0:
+                                        // An unknown function may write.
+                                        writes[p] = 1
+                                    else if k < len(functions[g].params):
+                                        from.push(p)
+                                        to.push(t.fn_params[g] + k)
+    let mut changed: Bool = true
+    while changed:
+        changed = false
+        for e in 0..len(from):
+            if writes[from[e]] == 0 && writes[to[e]] != 0 && own[to[e]] == 0:
+                writes[from[e]] = 1
+                changed = true
+    for p in 0..len(own):
+        if own[p] != 0: writes[p] = 0
+    return writes
+
+struct BuiltPlace:
+    at: Value
+    code: List<Instruction>
+
+// Address of the storage `v` was read from, recomputed in front of a call.
+fn storage_of(d: PlaceDefs, v: Value, out: List<Instruction>, tag: String) -> BuiltPlace:
+    let inst: Instruction = d.defs[find_name(d.names, v.name)]
+    let kind: String = instr_kind(inst)
+    if kind == "alloca":
+        return new BuiltPlace { at: new_value(v.name, instr_alloca_type(inst)), code: out }
+    let mut base: BuiltPlace = storage_of(d, place_base(inst, kind), out, tag + "i")
+    if kind == "load" || kind == "copy": return base
+    let at: Value = new_value("%by." + tag, v.ty)
+    if kind == "field_get":
+        base.code.push(Instruction::Call(at, "__mn_place_field", [base.at, new_value(instr_fieldget_name(inst), mir_void())]))
+    else if kind == "index_get":
+        base.code.push(Instruction::Call(at, "__mn_place_index", [base.at, instr_indexget_idx(inst)]))
+    else:
+        base.code.push(Instruction::Call(at, instr_call_fn(inst), [base.at, instr_call_args(inst)[1]]))
+    return new BuiltPlace { at: at, code: base.code }
+
+// The parameters `callee` writes, as flags for `count` arguments.
+fn written_args(t: OwnTypes, callee: String, args: List<Value>) -> List<Bool>:
+    let mut out: List<Bool> = []
+    let g: Int = find_name(t.fns, callee)
+    for k in 0..len(args):
+        let mut w: Bool = false
+        if g >= 0:
+            if t.fn_params[g] + k < t.fn_params[g + 1]: w = t.param_writes[t.fn_params[g] + k] != 0
+        else if callee.starts_with("%"):
+            w = is_memory_type(t, normal_type(t, args[k].ty))
+        out.push(w)
+    return out
+
+// Make calls that write through a parameter name the caller's storage.
+fn pass_storage(t: OwnTypes, f: MIRFunction) -> MIRFunction:
+    let mut out: MIRFunction = f
+    let mut defs: List<PlaceDefs> = []
+    let mut serial: Int = 0
+    for bi in 0..len(f.blocks):
+        let mut code: List<Instruction> = []
+        let mut changed: Bool = false
+        for ii in 0..len(f.blocks[bi].instructions):
+            let inst: Instruction = f.blocks[bi].instructions[ii]
+            let mut rewritten: Bool = false
+            if instr_kind(inst) == "call":
+                let mut args: List<Value> = instr_call_args(inst)
+                let written: List<Bool> = written_args(t, instr_call_fn(inst), args)
+                let mut roots: List<String> = []
+                for k in 0..len(args):
+                    if written[k] && args[k].name.starts_with("%"):
+                        if len(defs) == 0: defs.push(place_defs(f))
+                        let o: Origin = origin_of(defs[0], args[k])
+                        serial = serial + 1
+                        if o.root != "" && !o.in_map && !is_in_list(o.root, roots):
+                            roots.push(o.root)
+                            let place: BuiltPlace = storage_of(defs[0], args[k], code, toString(serial))
+                            code = place.code
+                            args[k] = place.at
+                        else:
+                            // Not part of a variable: give the function one.
+                            let held: Value = new_value("%by." + toString(serial) + ".addr", args[k].ty)
+                            code.push(Instruction::Alloca(held, args[k].ty))
+                            code.push(Instruction::Store(held, args[k]))
+                            args[k] = held
+                        rewritten = true
+                if rewritten: code.push(Instruction::Call(instr_dest(inst), instr_call_fn(inst), args))
+            if rewritten:
+                changed = true
+            else:
+                code.push(inst)
+        if changed: out.blocks[bi].instructions = code
+    return out
+
+// Settle which calls write through their arguments. Returns the functions to
+// emit; `t` must describe the same functions.
+fn settle_writes(t: OwnTypes, functions: List<MIRFunction>) -> List<MIRFunction>:
+    let mut out: List<MIRFunction> = []
+    for fi in 0..len(functions):
+        out.push(pass_storage(t, functions[fi]))
+    return out
+
+// ---------------------------------------------------------------------------
+// Plan
+// ---------------------------------------------------------------------------
+
+// Modes of values.
+// nothing to manage
+fn OM_PLAIN() -> Int: return 0
+// literal; shares are free
+fn OM_STATIC() -> Int: return 1
+// keeping it takes a new share
+fn OM_BORROW() -> Int: return 2
+// owned; released after instruction `at`
+fn OM_DROP() -> Int: return 3
+// owned; instruction `at` takes it over
+fn OM_MOVE() -> Int: return 4
+// owned; released at function exit
+fn OM_HOLD() -> Int: return 5
+// `at` takes over the variable it was read from
+fn OM_MOVE_OUT() -> Int: return 6
+// Modes of variables.
+// owns its contents
+fn OM_VAR() -> Int: return 10
+// same, and its only store finds it empty
+fn OM_VAR_ONCE() -> Int: return 11
+// never owns: names a borrow that outlives it
+fn OM_VAR_ALIAS() -> Int: return 12
+// unmanaged contents
+fn OM_VAR_PLAIN() -> Int: return 13
+
+struct OwnPlan:
+    names: NameIndex
+    types: List<MIRType>
+    managed: List<Int>
+    mode: List<Int>
+    at: List<Int>
+    addrs: List<String>
+    snapshot: List<Int>
+    source_var: List<Int>
+    in_entry: List<Int>
+    drop_head: List<Int>
+    drop_next: List<Int>
+    owners: List<Int>
+    edge_head: List<Int>
+    edge_next: List<Int>
+    edge_phi: List<Int>
+    edge_vals: List<Value>
+
+fn empty_plan() -> OwnPlan:
+    let ints: List<Int> = []
+    let names: List<String> = []
+    let types: List<MIRType> = []
+    let vals: List<Value> = []
+    return new OwnPlan { names: build_name_index(names), types: types, managed: ints, mode: ints, at: ints, addrs: names, snapshot: ints, source_var: ints, in_entry: ints, drop_head: ints, drop_next: ints, owners: ints, edge_head: ints, edge_next: ints, edge_phi: ints, edge_vals: vals }
+
+// Definition kinds used while building the plan.
+fn VK_NONE() -> Int: return 0
+fn VK_STATIC() -> Int: return 1
+fn VK_ALIAS() -> Int: return 2
+fn VK_OWNED() -> Int: return 3
+fn VK_LOAD() -> Int: return 4
+fn VK_VAR() -> Int: return 5
+fn VK_PLACE() -> Int: return 6
+fn VK_PARAM() -> Int: return 7
+
+// Follow names for parts of other values back to the value they come from,
+// or -1 when the origin is an unnamed operand.
+fn chain_root(vk: List<Int>, par: List<Int>, start: Int, through_places: Bool) -> Int:
+    let mut r: Int = start
+    for _ in 0..len(vk):
+        if r < 0: return r
+        let follow: Bool = vk[r] == VK_ALIAS() || (through_places && vk[r] == VK_PLACE())
+        if !follow: return r
+        r = par[r]
+    return r
+
+fn plan_ownership(t: OwnTypes, f: MIRFunction) -> OwnPlan:
+    let is_async: Bool = fn_is_async(f)
+    let nblocks: Int = len(f.blocks)
+
+    // Collect every name first. Blocks are not listed in dominance order, so
+    // an operand can be defined further down.
+    let mut names: List<String> = []
+    let mut labels: List<String> = []
+    let mut total: Int = 0
+    for i in 0..len(f.params):
+        names.push("%" + f.params[i].name)
+    for bi in 0..nblocks:
+        labels.push(f.blocks[bi].label)
+        let ni: Int = len(f.blocks[bi].instructions)
+        for ii in 0..ni:
+            let kind: String = instr_kind(f.blocks[bi].instructions[ii])
+            if kind_has_dest(kind):
+                let dname: String = instr_dest(f.blocks[bi].instructions[ii]).name
+                names.push(dname)
+                if kind == "struct_init" || kind == "list_init" || kind == "call":
+                    let mut builds: Bool = kind != "call"
+                    if !builds: builds = is_struct_constructor(instr_call_fn(f.blocks[bi].instructions[ii]))
+                    if builds: names.push(dname + ".addr")
+        total = total + ni
+    let ix: NameIndex = build_name_index(names)
+    let label_ix: NameIndex = build_name_index(labels)
+    let n: Int = len(names)
+
+    let mut vk: List<Int> = []
+    let mut par: List<Int> = []
+    let mut types: List<MIRType> = []
+    let mut managed: List<Int> = []
+    let mut carries: List<Int> = []
+    let mut def_gi: List<Int> = []
+    let mut def_bb: List<Int> = []
+    let mut last: List<Int> = []
+    let mut last_n: List<Int> = []
+    let mut esc: List<Int> = []
+    let mut kept_at: List<Int> = []
+    let mut mode: List<Int> = []
+    let mut at: List<Int> = []
+    let mut addrs: List<String> = []
+    let mut snapshot: List<Int> = []
+    let mut source_var: List<Int> = []
+    let mut in_entry: List<Int> = []
+    let mut drop_next: List<Int> = []
+    let mut muts: List<Int> = []
+    let mut mut_head: List<Int> = []
+    let mut load_head: List<Int> = []
+    let mut load_next: List<Int> = []
+    let mut stored: List<Int> = []
+    let mut referenced: List<Int> = []
+    let mut alias_var: List<Int> = []
+    let unknown: MIRType = mir_unknown()
+    for i in 0..n:
+        vk.push(0)
+        par.push(-1)
+        types.push(unknown)
+        managed.push(0)
+        carries.push(0)
+        def_gi.push(-1)
+        def_bb.push(0)
+        last.push(-1)
+        last_n.push(0)
+        esc.push(0)
+        kept_at.push(-1)
+        mode.push(0)
+        at.push(-1)
+        addrs.push("")
+        snapshot.push(0)
+        source_var.push(-1)
+        in_entry.push(0)
+        drop_next.push(-1)
+        muts.push(0)
+        mut_head.push(-1)
+        load_head.push(-1)
+        load_next.push(-1)
+        stored.push(-1)
+        referenced.push(0)
+        alias_var.push(0)
+    let mut drop_head: List<Int> = []
+    for _ in 0..total + 1:
+        drop_head.push(-1)
+    let mut mut_gi: List<Int> = []
+    let mut mut_bb: List<Int> = []
+    let mut mut_call: List<Int> = []
+    let mut mut_next: List<Int> = []
+    let mut first_gi: List<Int> = []
+    let mut term_gi: List<Int> = []
+    let mut returns: List<Int> = []
+
+    for i in 0..len(f.params):
+        let p: Int = find_name(ix, "%" + f.params[i].name)
+        vk[p] = VK_PARAM()
+        types[p] = normal_type(t, f.params[i].ty)
+        in_entry[p] = 1
+
+    // Pass 1: what each name is, and its type.
+    let mut gi: Int = 0
+    for bi in 0..nblocks:
+        first_gi.push(gi)
+        let mut ends_in_return: Int = 0
+        let ni: Int = len(f.blocks[bi].instructions)
+        for ii in 0..ni:
+            let inst: Instruction = f.blocks[bi].instructions[ii]
+            let kind: String = instr_kind(inst)
+            if ii == ni - 1 && kind == "return": ends_in_return = 1
+            if kind_has_dest(kind):
+                let dest: Value = instr_dest(inst)
+                let d: Int = find_name(ix, dest.name)
+                def_gi[d] = gi
+                def_bb[d] = bi
+                if bi == 0: in_entry[d] = 1
+                let mut ty: MIRType = dest.ty
+                let mut k: Int = VK_NONE()
+                let mut from: Int = -1
+                if kind == "load":
+                    from = find_name(ix, instr_load_ptr(inst).name)
+                    k = VK_LOAD()
+                    if from >= 0:
+                        referenced[from] = 1
+                        if types[from].kind != TK_UNKNOWN(): ty = types[from]
+                    if ty.kind == TK_UNKNOWN(): ty = instr_load_ptr(inst).ty
+                else if kind == "alloca":
+                    k = VK_VAR()
+                    ty = instr_alloca_type(inst)
+                    if ty.kind == TK_UNKNOWN(): ty = dest.ty
+                else if kind == "call":
+                    let callee: String = instr_call_fn(inst)
+                    let args: List<Value> = instr_call_args(inst)
+                    k = VK_OWNED()
+                    let fi: Int = find_name(t.fns, callee)
+                    if fi >= 0:
+                        ty = t.fn_rets[fi]
+                    else if is_struct_constructor(callee):
+                        ty = mir_struct(callee.substr(6, len(callee) - 6))
+                    else if is_place_call(callee):
+                        k = VK_PLACE()
+                        from = find_name(ix, args[0].name)
+                    else if callee == "push":
+                        k = VK_NONE()
+                    else if callee == "__list_get_string":
+                        k = VK_ALIAS()
+                        from = find_name(ix, args[0].name)
+                    else:
+                        let known: MIRType = builtin_result_type(callee)
+                        if known.kind != TK_UNKNOWN():
+                            if ty.kind != known.kind: ty = known
+                        if callee == "str" || callee == "toString":
+                            if len(args) > 0:
+                                let ai: Int = find_name(ix, args[0].name)
+                                let mut arg_kind: Int = args[0].ty.kind
+                                if ai >= 0:
+                                    if types[ai].kind != TK_UNKNOWN(): arg_kind = types[ai].kind
+                                if arg_kind == TK_STRING():
+                                    k = VK_ALIAS()
+                                    from = ai
+                else if kind == "field_get":
+                    let obj: Value = instr_fieldget_obj(inst)
+                    k = VK_ALIAS()
+                    from = find_name(ix, obj.name)
+                    let mut owner: String = obj.ty.name
+                    if from >= 0:
+                        if types[from].kind != TK_UNKNOWN(): owner = types[from].name
+                    let field: MIRType = struct_field_type(t, owner, instr_fieldget_name(inst))
+                    if field.kind != TK_UNKNOWN(): ty = field
+                else if kind == "index_get":
+                    let obj: Value = instr_indexget_obj(inst)
+                    from = find_name(ix, obj.name)
+                    let mut oty: MIRType = obj.ty
+                    if from >= 0:
+                        if types[from].kind != TK_UNKNOWN(): oty = types[from]
+                    k = VK_ALIAS()
+                    if oty.kind == TK_STRING():
+                        k = VK_OWNED()
+                        ty = mir_string()
+                    if oty.kind == TK_MAP():
+                        // Another handle to the same map can replace the
+                        // entry, so a read from a map takes its own share.
+                        k = VK_OWNED()
+                        if len(oty.args) > 1:
+                            if oty.args[1].kind != TK_UNKNOWN(): ty = oty.args[1]
+                    if oty.kind == TK_LIST():
+                        if len(oty.args) > 0:
+                            if oty.args[0].kind != TK_UNKNOWN(): ty = oty.args[0]
+                else if kind == "const" || kind == "wrap_none":
+                    k = VK_STATIC()
+                else if kind == "struct_init":
+                    k = VK_OWNED()
+                    ty = instr_struct_type(inst)
+                else if kind == "list_init":
+                    k = VK_OWNED()
+                    if ty.kind != TK_LIST(): ty = mir_list_of(instr_list_type(inst))
+                else if kind == "enum_payload" || kind == "unwrap":
+                    let whole: Value = if kind == "unwrap" { instr_wrap_val(inst) } else { instr_enumpayload_val(inst) }
+                    k = VK_ALIAS()
+                    from = find_name(ix, whole.name)
+                    if ty.kind == TK_UNKNOWN():
+                        if whole.ty.kind == TK_OPTION():
+                            if len(whole.ty.args) > 0: ty = whole.ty.args[0]
+                        if whole.ty.kind == TK_RESULT():
+                            if len(whole.ty.args) > 1:
+                                ty = whole.ty.args[0]
+                                if kind == "enum_payload":
+                                    if instr_enumpayload_variant(inst).starts_with("Err"): ty = whole.ty.args[1]
+                else if kind == "copy":
+                    k = VK_ALIAS()
+                    from = find_name(ix, instr_copy_src(inst).name)
+                    if from >= 0:
+                        if types[from].kind != TK_UNKNOWN(): ty = types[from]
+                    if ty.kind == TK_UNKNOWN(): ty = instr_copy_src(inst).ty
+                else if kind == "cast":
+                    let src: Value = instr_cast_src(inst)
+                    k = VK_OWNED()
+                    if src.ty.kind == ty.kind:
+                        k = VK_ALIAS()
+                        from = find_name(ix, src.name)
+                else if kind == "interp_concat":
+                    let parts: List<Value> = instr_concat_parts(inst)
+                    k = VK_OWNED()
+                    ty = mir_string()
+                    if len(parts) == 0: k = VK_STATIC()
+                    if len(parts) == 1:
+                        k = VK_ALIAS()
+                        from = find_name(ix, parts[0].name)
+                else if kind == "enum_init":
+                    k = VK_OWNED()
+                    if len(instr_enum_payload(inst)) == 0: k = VK_STATIC()
+                else if kind == "phi":
+                    k = VK_OWNED()
+                    if ty.kind == TK_UNKNOWN():
+                        let entries: List<PhiEntry> = instr_phi_entries(inst)
+                        for ei in 0..len(entries):
+                            if ty.kind == TK_UNKNOWN():
+                                let inc: Int = find_name(ix, entries[ei].val.name)
+                                ty = entries[ei].val.ty
+                                if inc >= 0:
+                                    if types[inc].kind != TK_UNKNOWN(): ty = types[inc]
+                else if kind == "binop" || kind == "map_init" || kind == "tensor_init":
+                    k = VK_OWNED()
+                else if kind == "wrap_some" || kind == "wrap_ok" || kind == "wrap_err":
+                    k = VK_OWNED()
+                else if kind == "await_suspend" || kind == "block_on":
+                    k = VK_OWNED()
+                vk[d] = k
+                par[d] = from
+                types[d] = normal_type(t, ty)
+                if kind == "struct_init" || kind == "list_init" || (kind == "call" && is_struct_constructor(instr_call_fn(inst))):
+                    let home: Int = find_name(ix, dest.name + ".addr")
+                    vk[home] = VK_VAR()
+                    types[home] = types[d]
+                    def_gi[home] = gi
+                    def_bb[home] = bi
+                    in_entry[home] = in_entry[d]
+            else if kind == "store":
+                let sp: Int = find_name(ix, instr_store_ptr(inst).name)
+                if sp >= 0:
+                    if types[sp].kind == TK_UNKNOWN():
+                        let sv: Int = find_name(ix, instr_store_val(inst).name)
+                        let mut sty: MIRType = instr_store_val(inst).ty
+                        if sv >= 0:
+                            if types[sv].kind != TK_UNKNOWN(): sty = types[sv]
+                        types[sp] = normal_type(t, sty)
+            gi = gi + 1
+        term_gi.push(gi - 1)
+        returns.push(ends_in_return)
+    // A load can precede the store that settled its variable's type.
+    for i in 0..n:
+        if vk[i] == VK_LOAD() && types[i].kind == TK_UNKNOWN() && par[i] >= 0:
+            types[i] = types[par[i]]
+        managed[i] = managed_kind(t, types[i])
+        if managed[i] != 0 || is_memory_type(t, types[i]): carries[i] = 1
+
+    // Pass 2: collect uses. Phi operands are used at the end of the
+    // predecessor they come from.
+    let mut ev_val: List<Int> = []
+    let mut ev_gi: List<Int> = []
+    let mut ev_bb: List<Int> = []
+    let mut ev_kept: List<Int> = []
+    let mut ev_call: List<Int> = []
+    let mut edge_head: List<Int> = []
+    let mut edge_next: List<Int> = []
+    let mut edge_phi: List<Int> = []
+    let mut edge_vals: List<Value> = []
+    for _ in 0..nblocks:
+        edge_head.push(-1)
+    gi = 0
+    for bi in 0..nblocks:
+        for ii in 0..len(f.blocks[bi].instructions):
+            let inst: Instruction = f.blocks[bi].instructions[ii]
+            let kind: String = instr_kind(inst)
+            if kind == "phi":
+                let d: Int = find_name(ix, instr_dest(inst).name)
+                let entries: List<PhiEntry> = instr_phi_entries(inst)
+                for ei in 0..len(entries):
+                    let pb: Int = find_name(label_ix, entries[ei].block_label)
+                    if pb >= 0:
+                        edge_next.push(edge_head[pb])
+                        edge_head[pb] = len(edge_phi)
+                        edge_phi.push(d)
+                        edge_vals.push(entries[ei].val)
+                        if carries[d] != 0:
+                            ev_val.push(find_name(ix, entries[ei].val.name))
+                            ev_gi.push(term_gi[pb])
+                            ev_bb.push(pb)
+                            ev_kept.push(1)
+                            ev_call.push(0)
+            else if kind != "move":
+                let ops: List<Value> = instr_operands(inst, kind)
+                let keeps: Int = kept_operands(inst, kind, len(ops))
+                // Storage passed to a function can change at the call itself.
+                let mut calls: Int = 0
+                if kind == "call":
+                    let callee: String = instr_call_fn(inst)
+                    if callee != "push" && !is_place_call(callee): calls = 1
+                for oi in 0..len(ops):
+                    let v: Int = find_name(ix, ops[oi].name)
+                    if v >= 0:
+                        ev_val.push(v)
+                        ev_gi.push(gi)
+                        ev_bb.push(bi)
+                        if oi < keeps:
+                            ev_kept.push(1)
+                        else:
+                            ev_kept.push(0)
+                        ev_call.push(calls)
+                        if vk[v] == VK_VAR(): referenced[v] = 1
+                if kind == "store":
+                    let sp: Int = find_name(ix, instr_store_ptr(inst).name)
+                    if sp >= 0: stored[sp] = find_name(ix, instr_store_val(inst).name)
+            gi = gi + 1
+    // A constructor whose storage is itself a variable (`let p = new P {}`)
+    // initializes that variable; its result just names the contents.
+    gi = 0
+    for bi in 0..nblocks:
+        for ii in 0..len(f.blocks[bi].instructions):
+            let inst: Instruction = f.blocks[bi].instructions[ii]
+            let kind: String = instr_kind(inst)
+            if kind == "struct_init" || kind == "list_init" || kind == "call":
+                let mut builds: Bool = kind != "call"
+                if !builds: builds = is_struct_constructor(instr_call_fn(inst))
+                if builds:
+                    let d: Int = find_name(ix, instr_dest(inst).name)
+                    let home: Int = find_name(ix, instr_dest(inst).name + ".addr")
+                    if referenced[home] != 0:
+                        vk[d] = VK_LOAD()
+                        par[d] = home
+                        ev_val.push(home)
+                        ev_gi.push(gi)
+                        ev_bb.push(bi)
+                        ev_kept.push(0)
+                        ev_call.push(0)
+                    else:
+                        vk[home] = VK_NONE()
+                        addrs[d] = instr_dest(inst).name + ".addr"
+            gi = gi + 1
+    for i in 0..n:
+        if vk[i] == VK_LOAD() && par[i] >= 0:
+            load_next[i] = load_head[par[i]]
+            load_head[par[i]] = i
+
+    // Pass 3: push each use up to the value that keeps it alive.
+    for e in 0..len(ev_val):
+        let mut v: Int = ev_val[e]
+        let mut direct: Bool = true
+        let mut steps: Int = 0
+        while v >= 0 && steps < n:
+            steps = steps + 1
+            let k: Int = vk[v]
+            if k == VK_VAR():
+                muts[v] = muts[v] + 1
+                mut_next.push(mut_head[v])
+                mut_head[v] = len(mut_gi)
+                mut_gi.push(ev_gi[e])
+                mut_bb.push(ev_bb[e])
+                mut_call.push(ev_call[e])
+                v = -1
+            else if k == VK_ALIAS():
+                if carries[v] == 0:
+                    v = -1
+                else:
+                    v = par[v]
+                    direct = false
+            else if k == VK_PLACE():
+                v = par[v]
+                direct = false
+            else:
+                if ev_bb[e] != def_bb[v]:
+                    esc[v] = 1
+                else if ev_gi[e] > last[v]:
+                    last[v] = ev_gi[e]
+                    last_n[v] = 1
+                else if ev_gi[e] == last[v]:
+                    last_n[v] = last_n[v] + 1
+                if direct && ev_kept[e] != 0: kept_at[v] = ev_gi[e]
+                v = -1
+
+    // Pass 4: a variable written once from something that outlives the
+    // function body (a parameter, a literal, or a part of either) never needs
+    // a share of its own. Repeat so that chains of such variables resolve.
+    // A parameter that is written through is the caller's storage.
+    let fi: Int = find_name(t.fns, f.name)
+    for i in 0..n:
+        if fi >= 0 && vk[i] == VK_VAR() && stored[i] >= 0:
+            if vk[stored[i]] == VK_PARAM():
+                if t.param_writes[t.fn_params[fi] + stored[i]] != 0: alias_var[i] = 1
+    let mut changed: Bool = !is_async
+    while changed:
+        changed = false
+        for i in 0..n:
+            if vk[i] == VK_VAR() && muts[i] == 1 && stored[i] >= 0 && alias_var[i] == 0:
+                let r: Int = chain_root(vk, par, stored[i], false)
+                if r >= 0:
+                    let mut lasting: Bool = vk[r] == VK_PARAM() || vk[r] == VK_STATIC()
+                    if vk[r] == VK_LOAD() && par[r] >= 0: lasting = alias_var[par[r]] != 0 && muts[par[r]] == 1
+                    if lasting:
+                        alias_var[i] = 1
+                        changed = true
+
+    // Pass 5: loads whose variable changes while they are in use.
+    for i in 0..n:
+        if vk[i] == VK_LOAD() && carries[i] != 0 && par[i] >= 0:
+            let p: Int = par[i]
+            if alias_var[p] == 0 || muts[p] > 1:
+                if esc[i] != 0:
+                    if muts[p] > 1: snapshot[i] = 1
+                else:
+                    let mut m: Int = mut_head[p]
+                    while m >= 0:
+                        if mut_gi[m] > def_gi[i] && mut_gi[m] < last[i] + mut_call[m]: snapshot[i] = 1
+                        m = mut_next[m]
+
+    // Pass 6: settle modes.
+    let mut owners: List<Int> = []
+    for i in 0..n:
+        let k: Int = vk[i]
+        if k == VK_VAR():
+            if managed[i] == 0:
+                mode[i] = OM_VAR_PLAIN()
+                if alias_var[i] != 0 && is_memory_type(t, types[i]): mode[i] = OM_VAR_ALIAS()
+            else if alias_var[i] != 0:
+                mode[i] = OM_VAR_ALIAS()
+            else:
+                mode[i] = OM_VAR()
+                if muts[i] == 1:
+                    if mut_bb[mut_head[i]] == 0: mode[i] = OM_VAR_ONCE()
+                owners.push(i)
+        else if managed[i] != 0:
+            if k == VK_STATIC():
+                mode[i] = OM_STATIC()
+            else if k == VK_OWNED() || snapshot[i] != 0:
+                if esc[i] != 0:
+                    mode[i] = OM_HOLD()
+                else if last[i] < 0:
+                    mode[i] = OM_DROP()
+                    at[i] = def_gi[i]
+                else if kept_at[i] == last[i] && last_n[i] == 1:
+                    mode[i] = OM_MOVE()
+                    at[i] = last[i]
+                else:
+                    mode[i] = OM_DROP()
+                    at[i] = last[i]
+                // A suspended coroutine can be destroyed before the release.
+                if is_async && mode[i] == OM_DROP(): mode[i] = OM_HOLD()
+                if mode[i] == OM_HOLD(): owners.push(i)
+            else:
+                mode[i] = OM_BORROW()
+    // The last read of a variable on a returning path can take its contents.
+    for i in 0..n:
+        if vk[i] == VK_LOAD() && mode[i] == OM_BORROW() && par[i] >= 0 && esc[i] == 0:
+            let p: Int = par[i]
+            let owns: Bool = mode[p] == OM_VAR() || mode[p] == OM_VAR_ONCE()
+            if owns && returns[def_bb[i]] != 0 && kept_at[i] >= 0 && kept_at[i] == last[i] && last_n[i] == 1:
+                let mut ok: Bool = true
+                let mut m: Int = mut_head[p]
+                while m >= 0:
+                    if mut_bb[m] == def_bb[i] && mut_gi[m] > def_gi[i]: ok = false
+                    m = mut_next[m]
+                let mut other: Int = load_head[p]
+                while other >= 0:
+                    if other != i && snapshot[other] == 0:
+                        if esc[other] != 0: ok = false
+                        if def_bb[other] == def_bb[i]:
+                            if def_gi[other] > def_gi[i] || last[other] > last[i]: ok = false
+                    other = load_next[other]
+                if ok:
+                    mode[i] = OM_MOVE_OUT()
+                    at[i] = last[i]
+    for i in 0..n:
+        if mode[i] == OM_DROP() || mode[i] == OM_MOVE_OUT():
+            drop_next[i] = drop_head[at[i]]
+            drop_head[at[i]] = i
+
+    // Pass 7: addresses of memory values and variables.
+    for i in 0..n:
+        let k: Int = vk[i]
+        if k == VK_VAR():
+            if mode[i] != OM_VAR_ALIAS() || !is_memory_type(t, types[i]): addrs[i] = names[i]
+        else if k == VK_PLACE():
+            addrs[i] = names[i]
+        else if is_memory_type(t, types[i]) && addrs[i] == "":
+            if k == VK_PARAM(): addrs[i] = names[i] + ".byref"
+            if k == VK_OWNED() || k == VK_STATIC() || snapshot[i] != 0: addrs[i] = names[i] + ".home"
+    gi = 0
+    for bi in 0..nblocks:
+        for ii in 0..len(f.blocks[bi].instructions):
+            let kind: String = instr_kind(f.blocks[bi].instructions[ii])
+            if kind == "field_get" || kind == "index_get" || kind == "enum_payload" || kind == "unwrap":
+                let d: Int = find_name(ix, instr_dest(f.blocks[bi].instructions[ii]).name)
+                if addrs[d] == "" && is_memory_type(t, types[d]): addrs[d] = names[d] + ".at"
+            gi = gi + 1
+    changed = true
+    while changed:
+        changed = false
+        for i in 0..n:
+            if addrs[i] == "" && is_memory_type(t, types[i]):
+                let mut from: Int = par[i]
+                if vk[i] == VK_VAR(): from = stored[i]
+                if from >= 0:
+                    if addrs[from] != "":
+                        addrs[i] = addrs[from]
+                        changed = true
+    for i in 0..n:
+        let r: Int = chain_root(vk, par, i, true)
+        if r >= 0:
+            if vk[r] == VK_VAR(): source_var[i] = r
+            if vk[r] == VK_LOAD() && snapshot[r] == 0 && par[r] >= 0: source_var[i] = par[r]
+
+    return new OwnPlan { names: ix, types: types, managed: managed, mode: mode, at: at, addrs: addrs, snapshot: snapshot, source_var: source_var, in_entry: in_entry, drop_head: drop_head, drop_next: drop_next, owners: owners, edge_head: edge_head, edge_next: edge_next, edge_phi: edge_phi, edge_vals: edge_vals }

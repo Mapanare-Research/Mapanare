@@ -1,178 +1,132 @@
 #!/usr/bin/env bash
 # build_from_seed.sh — Build the Mapanare compiler from source, no Python.
 #
-# Two-stage bootstrap:
-#   1. Seed binary compiles source → stage1
-#   2. Stage1 compiles source → stage2 (final)
+#   1. The seed (checked-in LLVM IR of the compiler) is compiled and linked
+#      with the runtime in this tree.
+#   2. The seed compiles mapanare/self      → stage 1
+#   3. Stage 1 compiles the same source     → stage 2, installed as ./mnc
 #
-# Stage2 is the released binary. It has been verified to be a fixed point:
-# stage2 compiling itself produces identical output (stage3 == stage4).
+# See bootstrap/seed/README.md. scripts/verify_fixed_point.py is the stricter
+# check: it requires stage 2 to reproduce itself exactly.
 #
-# Requirements: clang, gcc, llvm-as (for --verify). No Python.
+# Requirements: clang, gcc (or CC), gzip; llvm-as for --verify. No Python.
 #
 # Usage:
 #   bash scripts/build_from_seed.sh              # build ./mnc
-#   bash scripts/build_from_seed.sh --verify     # build + verify golden tests
+#   bash scripts/build_from_seed.sh --verify     # build + check every golden
 #   bash scripts/build_from_seed.sh --keep       # keep intermediate files
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 SELF_DIR="${ROOT}/mapanare/self"
 NATIVE_DIR="${ROOT}/runtime/native"
+SEED_DIR="${ROOT}/bootstrap/seed"
+SEED="mnc-sysv.ll.gz"
+SOURCE="${SELF_DIR}/mnc_all.mn"
+OUTPUT="${ROOT}/mnc"
+CC="${CC:-gcc}"
+VERSION="$(tr -d '[:space:]' < "${ROOT}/VERSION")"
 KEEP="${KEEP:-}"
+VERIFY=""
+for arg in "$@"; do
+    case "${arg}" in
+        --keep) KEEP=1 ;;
+        --verify) VERIFY=1 ;;
+        *) echo "error: unknown option ${arg}" >&2; exit 2 ;;
+    esac
+done
 
-# --- Platform detection ---
-ARCH="$(uname -m)"
-OS="$(uname -s)"
-case "${OS}-${ARCH}" in
-    Linux-x86_64)    SEED_DIR="linux-x86_64" ;;
-    Darwin-arm64)    SEED_DIR="darwin-arm64" ;;
-    Darwin-x86_64)   SEED_DIR="darwin-x86_64" ;;
+case "$(uname -s)" in
+    Linux) LINK_FLAGS=(-no-pie -rdynamic -lm -lpthread -ldl) ;;
+    Darwin) LINK_FLAGS=(-lm -lpthread -Wl,-stack_size,0x4000000) ;;
     *)
-        echo "error: no bootstrap seed for ${OS}-${ARCH}" >&2
-        echo "Available seeds: linux-x86_64, darwin-arm64, darwin-x86_64"
-        echo "Use Python bootstrap instead: python scripts/build_stage1.py"
+        echo "error: this script supports Linux and macOS" >&2
+        echo "Use python scripts/build_stage1.py instead." >&2
         exit 1
         ;;
 esac
 
-SEED="${ROOT}/bootstrap/seed/${SEED_DIR}/mnc"
-SOURCE="${SELF_DIR}/mnc_all.mn"
-MNC_MAIN="${SELF_DIR}/mnc_main.c"
-CORE_C="${NATIVE_DIR}/mapanare_core.c"
-RT_C="${NATIVE_DIR}/mapanare_runtime.c"
-OUTPUT="${ROOT}/mnc"
-
-# Self-compilation needs large stack (recursive descent parser + deep lowering)
+# Self-compilation needs a large stack (recursive descent parser + lowering)
 ulimit -s unlimited 2>/dev/null || ulimit -s 262144 2>/dev/null || true
 
-echo "=== Mapanare: Two-stage bootstrap (no Python) ==="
+echo "=== Mapanare: bootstrap from seed (no Python) ==="
 
 # --- Validate seed ---
-[ -f "${SEED}" ] || { echo "error: seed not found: ${SEED}" >&2; exit 1; }
+[ -f "${SEED_DIR}/${SEED}" ] || { echo "error: seed not found: ${SEED_DIR}/${SEED}" >&2; exit 1; }
 [ -f "${SOURCE}" ] || { echo "error: source not found: ${SOURCE}" >&2; exit 1; }
-
-SHA_FILE="${ROOT}/bootstrap/seed/${SEED_DIR}/mnc.sha256"
-if [ -f "${SHA_FILE}" ] && command -v sha256sum >/dev/null 2>&1; then
-    if (cd "$(dirname "${SEED}")" && sha256sum -c mnc.sha256 >/dev/null 2>&1); then
-        echo "  Seed checksum: OK"
-    else
-        echo "  WARNING: seed checksum mismatch" >&2
-    fi
-fi
-
-# --- Stage 1: seed → stage1 ---
-# v5.9.1 DX.5: explicit `emit-llvm` subcommand. Pre-v5.9.1 the seed
-# treated bare ``mnc <file.mn>`` as emit-IR; v5.9.1+ seeds default to
-# run-program and would attempt to execute mnc_all.mn instead. The
-# v5.9.1 PLAN updated lines 95 / 122 below; this line was missed and
-# only surfaced when v5.10.0's Bb.4 refreshed the seed past v5.9.1
-# behavior. Both old and new seeds accept the explicit subcommand.
-echo ""
-echo "[1/4] Stage 1: seed compiles source → stage1 IR"
-STAGE1_LL="/tmp/mapanare_stage1.ll"
-"${SEED}" emit-llvm "${SOURCE}" > "${STAGE1_LL}" 2>/dev/null
-echo "  IR: $(wc -l < "${STAGE1_LL}") lines"
-
-# Remove 'internal' linkage (LLVM -O2 may strip needed functions)
-sed -i 's/define internal /define /g' "${STAGE1_LL}"
-
-echo "[2/4] Stage 1: compiling stage1 IR → stage1 binary"
-STAGE1_O="/tmp/mapanare_stage1.o"
-CORE_O="/tmp/mapanare_core.o"
-RT_O="/tmp/mapanare_runtime.o"
-MAIN_O="/tmp/mapanare_main.o"
-STAGE1_BIN="/tmp/mnc-stage1"
-
-clang -c -O2 "${STAGE1_LL}" -o "${STAGE1_O}" 2>/dev/null
-gcc -c -O2 -Wall -Wextra -I "${NATIVE_DIR}" "${CORE_C}" -o "${CORE_O}"
-gcc -c -O2 -Wall -Wextra -I "${NATIVE_DIR}" "${RT_C}" -o "${RT_O}"
-gcc -c -O2 -Wall -Wextra "${MNC_MAIN}" -o "${MAIN_O}"
-gcc "${MAIN_O}" "${STAGE1_O}" "${CORE_O}" "${RT_O}" -o "${STAGE1_BIN}" \
-    -no-pie -rdynamic -lm -lpthread
-echo "  Binary: ${STAGE1_BIN} ($(wc -c < "${STAGE1_BIN}") bytes)"
-
-# --- Stage 2: stage1 → stage2 (final) ---
-echo ""
-echo "[3/4] Stage 2: stage1 compiles source → stage2 IR"
-STAGE2_LL="/tmp/mapanare_stage2.ll"
-# v5.9.1 DX.5: explicit `emit-llvm` subcommand. The stage1 binary built
-# above is from v5.9.1+ source; default is now implicit-run.
-"${STAGE1_BIN}" emit-llvm "${SOURCE}" > "${STAGE2_LL}" 2>/dev/null
-echo "  IR: $(wc -l < "${STAGE2_LL}") lines"
-
-# Validate IR
-if command -v llvm-as >/dev/null 2>&1; then
-    llvm-as "${STAGE2_LL}" -o /dev/null
-    echo "  Validation: OK"
-fi
-
-echo "[4/4] Stage 2: compiling stage2 IR → final binary"
-STAGE2_O="/tmp/mapanare_stage2.o"
-clang -c -O2 "${STAGE2_LL}" -o "${STAGE2_O}" 2>/dev/null
-gcc "${MAIN_O}" "${STAGE2_O}" "${CORE_O}" "${RT_O}" -o "${OUTPUT}" \
-    -no-pie -rdynamic -lm -lpthread
-echo "  Binary: ${OUTPUT} ($(wc -c < "${OUTPUT}") bytes)"
-
-# --- Cleanup ---
-if [ "${1:-}" != "--keep" ] && [ -z "${KEEP}" ]; then
-    rm -f "${STAGE1_LL}" "${STAGE1_O}" "${STAGE2_LL}" "${STAGE2_O}" \
-          "${CORE_O}" "${RT_O}" "${MAIN_O}" "${STAGE1_BIN}"
-fi
-
-# --- Smoke test ---
-# v5.9.1 DX.5: explicit `emit-llvm` subcommand. The output binary is from
-# v5.9.1+ source; default is now implicit-run (which would compile + execute
-# the .mn file instead of printing IR), so the IR-emission grep needs the
-# explicit subcommand.
-if "${OUTPUT}" emit-llvm "${ROOT}/tests/golden/01_hello.mn" 2>/dev/null | grep -q "define"; then
-    echo "  Smoke test: OK"
+if command -v sha256sum >/dev/null 2>&1; then
+    SHA256=(sha256sum)
 else
-    echo "  WARNING: smoke test failed" >&2
+    SHA256=(shasum -a 256)
+fi
+EXPECTED="$(awk -v name="${SEED}" '$2 == name {print $1}' "${SEED_DIR}/SHA256SUMS")"
+ACTUAL="$("${SHA256[@]}" "${SEED_DIR}/${SEED}" | awk '{print $1}')"
+if [ -z "${EXPECTED}" ] || [ "${EXPECTED}" != "${ACTUAL}" ]; then
+    echo "error: ${SEED} does not match bootstrap/seed/SHA256SUMS" >&2
+    exit 1
+fi
+echo "  Seed checksum: OK"
+
+WORK="$(mktemp -d "${TMPDIR:-/tmp}/mapanare-seed.XXXXXXXX")"
+echo "  Intermediate files: ${WORK}"
+
+# link IR OUTPUT — compile a compiler's IR and link it with the runtime
+link() {
+    clang -c -O2 -Wno-override-module "$1" -o "$2.o"
+    "${CC}" "${WORK}/main.o" "$2.o" "${WORK}/core.o" "${WORK}/runtime.o" "${LINK_FLAGS[@]}" -o "$2"
+}
+
+echo ""
+echo "[1/4] Building the runtime and the seed compiler"
+CFLAGS=(-c -O2 -Wall -Wextra "-DMAPANARE_VERSION=\"${VERSION}\"" -I "${NATIVE_DIR}")
+"${CC}" "${CFLAGS[@]}" "${NATIVE_DIR}/mapanare_core.c" -o "${WORK}/core.o"
+"${CC}" "${CFLAGS[@]}" "${NATIVE_DIR}/mapanare_runtime.c" -o "${WORK}/runtime.o"
+"${CC}" "${CFLAGS[@]}" "${SELF_DIR}/mnc_main.c" -o "${WORK}/main.o"
+gzip -dc "${SEED_DIR}/${SEED}" > "${WORK}/seed.ll"
+link "${WORK}/seed.ll" "${WORK}/mnc-seed"
+
+echo "[2/4] Seed compiles mapanare/self → stage 1"
+"${WORK}/mnc-seed" emit-llvm "${SOURCE}" > "${WORK}/stage1.ll" || {
+    status=$?
+    echo "error: the seed could not compile ${SOURCE}" >&2
+    echo "Check the diagnostics above. If the source now needs a feature the seed lacks, land that" >&2
+    echo "feature first and refresh the seed: python scripts/verify_fixed_point.py --update-seed" >&2
+    exit "${status}"
+}
+test -s "${WORK}/stage1.ll" || { echo "error: seed emitted empty stage 1 IR" >&2; exit 1; }
+link "${WORK}/stage1.ll" "${WORK}/mnc-stage1"
+
+echo "[3/4] Stage 1 compiles mapanare/self → stage 2"
+"${WORK}/mnc-stage1" emit-llvm "${SOURCE}" > "${WORK}/stage2.ll"
+test -s "${WORK}/stage2.ll" || { echo "error: stage 1 emitted empty stage 2 IR" >&2; exit 1; }
+link "${WORK}/stage2.ll" "${WORK}/mnc"
+
+echo "[4/4] Checking the result"
+"${WORK}/mnc" emit-llvm "${ROOT}/tests/golden/01_hello.mn" > "${WORK}/hello.ll"
+grep -q "^define" "${WORK}/hello.ll" || { echo "error: the new compiler emits no code" >&2; exit 1; }
+if [ -n "${VERIFY}" ]; then
+    command -v llvm-as >/dev/null 2>&1 || { echo "error: --verify needs llvm-as" >&2; exit 1; }
+    PASS=0; FAIL=0
+    for mn in "${ROOT}"/tests/golden/*.mn; do
+        if "${WORK}/mnc" emit-llvm "${mn}" > "${WORK}/golden.ll" 2>"${WORK}/golden.err" \
+            && llvm-as "${WORK}/golden.ll" -o /dev/null 2>>"${WORK}/golden.err"; then
+            PASS=$((PASS + 1))
+        else
+            FAIL=$((FAIL + 1))
+            echo "  FAIL: $(basename "${mn}")" >&2
+            head -3 "${WORK}/golden.err" >&2
+        fi
+    done
+    echo "  Goldens: ${PASS} pass, ${FAIL} fail"
+    [ "${FAIL}" -eq 0 ] || exit 1
+fi
+
+mv "${WORK}/mnc" "${OUTPUT}"
+if [ -z "${KEEP}" ]; then
+    rm -rf "${WORK}"
 fi
 
 echo ""
 echo "=== Success: ${OUTPUT} ==="
 echo "  Usage: ./mnc <file.mn>           (compile and run, default)"
 echo "         ./mnc emit-llvm <file.mn> (compile to LLVM IR)"
-
-# --- Verify golden tests ---
-if [ "${1:-}" = "--verify" ]; then
-    echo ""
-    echo "=== Verifying golden tests ==="
-    if ! command -v llvm-as >/dev/null 2>&1; then
-        echo "  SKIP: llvm-as not found"
-        exit 0
-    fi
-    PASS=0; FAIL=0
-    # v5.9.1 DX.5: explicit `emit-llvm` subcommand. Pre-DX.5 ``mnc <file.mn>``
-    # printed IR; post-DX.5 it compiles + runs the program. Without the
-    # explicit subcommand the per-golden invocation here would attempt to
-    # execute each .mn file (most fail because they have no main, or write
-    # to /tmp paths the verify step never staged), and llvm-as would parse
-    # whatever bytes the run produced. The smoke check at line 128 was
-    # updated for DX.5; this loop was missed and stayed latent until
-    # v5.49.0 lifted the workflow_call guard so the seed-bootstrap job
-    # runs on every push.
-    for mn in "${ROOT}"/tests/golden/*.mn; do
-        if "${OUTPUT}" emit-llvm "$mn" 2>/dev/null | llvm-as -o /dev/null 2>/dev/null; then
-            PASS=$((PASS + 1))
-        else
-            FAIL=$((FAIL + 1))
-            echo "  FAIL: $(basename "$mn")"
-        fi
-    done
-    echo "  ${PASS} pass, ${FAIL} fail"
-    # v4.155.0 / v5.24.0 Hy.4 (Cobra 3rd-panel ask): seed-built compiler
-    # has known limitations — Te.5/Te.6/comprehensions/complex closures
-    # postdate the v5.10.0-vintage seed. Express the expected pass count
-    # as a self-evident formula instead of a magic threshold so future
-    # golden additions don't silently widen the acceptance window.
-    TOTAL_GOLDENS=$(ls "${ROOT}"/tests/golden/*.mn | wc -l)
-    EXPECTED_SEED_FAILS=20
-    EXPECTED_PASS=$((TOTAL_GOLDENS - EXPECTED_SEED_FAILS))
-    if [ "${PASS}" -lt "${EXPECTED_PASS}" ]; then
-        echo "  ERROR: expected >=${EXPECTED_PASS} pass (of ${TOTAL_GOLDENS} goldens, ${EXPECTED_SEED_FAILS} seed-incompatible), got ${PASS}"
-        exit 1
-    fi
-fi

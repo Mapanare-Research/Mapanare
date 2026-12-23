@@ -710,6 +710,41 @@ MN_EXPORT void __mn_coro_scheduler_destroy(void);
 /** Spawn a coroutine for multi-threaded execution (v4.93.0). */
 MN_EXPORT void __mn_coro_spawn(void *handle);
 
+/* -----------------------------------------------------------------------
+ * Agents as compiled code uses them
+ *
+ * An agent is a thread that handles one message at a time. Messages, replies,
+ * the agent's state and the agent itself are __mn_box_new boxes: whoever holds
+ * a share releases it. Releasing the last share of an agent waits until it has
+ * handled the messages already queued and has ended.
+ * ----------------------------------------------------------------------- */
+
+/** Handle one message. Borrows both boxes; returns an owned reply or NULL. */
+typedef void *(*MnAgentStepFn)(void *state, void *message);
+
+/** Runs on the agent's thread after its last message. Borrows the state. */
+typedef void (*MnAgentStopFn)(void *state);
+
+/** Start an agent. Takes a share of `state` (may be NULL). `on_stop` may be
+ *  NULL. Returns an owned agent box. */
+MN_EXPORT void *__mn_agent_start(const char *name, MnAgentStepFn step,
+                                 MnAgentStopFn on_stop, void *state);
+
+/** Queue a message; the agent takes its own share of it. If the queue is full,
+ *  wait for room when `wait` is set, otherwise return 0. Returns 1 if queued.
+ *  Once the agent has stopped, returns 0, or exits the program if `wait`. */
+MN_EXPORT int64_t __mn_agent_put(void *agent, void *message, int64_t wait);
+
+/** Take the oldest reply as an owned box. Waits up to `timeout_ms`, forever if
+ *  negative. Returns NULL on timeout or once the agent has stopped and has no
+ *  replies left; waiting forever on such an agent exits the program. */
+MN_EXPORT void *__mn_agent_take(void *agent, int64_t timeout_ms);
+
+/** Stop an agent early: it finishes the message in progress, queued messages
+ *  are dropped, and replies already produced can still be taken. Waits for the
+ *  thread to end, unless an agent stops itself. Safe to call more than once. */
+MN_EXPORT void __mn_agent_halt(void *agent);
+
 /** Async file read: returns a Future<String> immediately, reads on a thread. */
 MN_EXPORT void *__mn_file_read_async(MnString path);
 

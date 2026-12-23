@@ -195,11 +195,12 @@ class TypeInfo:
             if len(self.param_types) != len(other.param_types):
                 return False
             return all(a.is_compatible_with(b) for a, b in zip(self.param_types, other.param_types))
-        if self.kind != other.kind:
-            return False
-        if self.kind in _USER_DEFINED_KINDS:
+        if self.kind in _USER_DEFINED_KINDS and other.kind in _USER_DEFINED_KINDS:
+            # A type that was named before its definition is taken for a struct.
             if self.name != other.name:
                 return False
+        elif self.kind != other.kind:
+            return False
         if len(self.args) != len(other.args):
             return True  # partial generic matching ok for compatibility
         return all(a.is_compatible_with(b) for a, b in zip(self.args, other.args))
@@ -287,6 +288,7 @@ BUILTIN_GENERIC_KINDS = frozenset(
 BUILTIN_FUNCTIONS: dict[str, TypeInfo] = {
     "print": VOID_TYPE,
     "println": VOID_TYPE,  # deprecated: use print (both add newline)
+    "panic": VOID_TYPE,
     "len": INT_TYPE,
     "toString": STRING_TYPE,
     "str": STRING_TYPE,

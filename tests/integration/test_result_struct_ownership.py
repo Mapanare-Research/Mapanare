@@ -66,7 +66,7 @@ fn main() -> Int:
         Ok(_) => print("FAIL r2 was Ok")
         Err(e) => print("k=" + str(ne_kind(e)))
     da 0
-"""
+"""  # noqa: E501
 
 EXPECTED = "k=3\nk=5\n"
 

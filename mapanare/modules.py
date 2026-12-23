@@ -30,6 +30,7 @@ from typing import TYPE_CHECKING
 from mapanare.ast_nodes import (
     AgentDef,
     Definition,
+    DocComment,
     EnumDef,
     ExportDef,
     FnDef,
@@ -330,6 +331,8 @@ class ModuleResolver:
 
     def _collect_exports(self, defn: Definition, exports: dict[str, ModuleExport]) -> None:
         """Collect exported symbols from a definition."""
+        while isinstance(defn, DocComment) and defn.definition is not None:
+            defn = defn.definition
         if isinstance(defn, FnDef):
             exports[defn.name] = ModuleExport(name=defn.name, definition=defn, public=defn.public)
         elif isinstance(defn, AgentDef):

@@ -90,6 +90,7 @@ from mapanare.mir import (
     WrapNone,
     WrapOk,
     WrapSome,
+    is_defined_value,
 )
 from mapanare.types import TypeKind
 
@@ -302,6 +303,7 @@ class WasmEmitter:
         Returns the WebAssembly text format as a string.
         """
         self._reset_module_state()
+        _refuse_agents_and_streams(module)
         self._register_types(module)
         self._collect_strings(module)
         self._collect_function_signatures(module)
@@ -1536,6 +1538,10 @@ class WasmEmitter:
                 f" (local.get ${args[1]}))",
             ]
 
+        # Range iterators live in linear memory, which is never freed.
+        if fn == "__mn_range_free":
+            return ["      ;; __mn_range_free"]
+
         # __iter_has_next(iter) → current < end (returns i32 bool)
         if fn == "__iter_has_next" and args:
             return [
@@ -1768,7 +1774,7 @@ class WasmEmitter:
             if not isinstance(inst, Phi):
                 break
             for lbl, val in inst.incoming:
-                if lbl == from_label:
+                if lbl == from_label and is_defined_value(val):
                     dest = _sanitize_name(inst.dest.name)
                     src = _sanitize_name(val.name)
                     lines.append(f"      (local.set ${dest} (local.get ${src}))")
@@ -3015,6 +3021,25 @@ class WasmEmitter:
         if wasm_ty == _WASM_F64:
             return "f64.load"
         return "i32.load"
+
+
+def _refuse_agents_and_streams(module: MIRModule) -> None:
+    """This backend has no thread or queue for agents, and its stream code was
+    never run against the stream engine, so it refuses both rather than emit a
+    program that gives wrong answers."""
+    for fn in module.functions:
+        for block in fn.blocks:
+            for inst in block.instructions:
+                if isinstance(inst, (AgentSpawn, AgentSend, AgentSync)):
+                    what = "agents"
+                elif isinstance(inst, (StreamInit, StreamOp)):
+                    what = "streams"
+                else:
+                    continue
+                raise ValueError(
+                    f"{what} are not supported by the WebAssembly backend (in '{fn.name}'); "
+                    "build a native program with mnc or `mapanare build`"
+                )
 
 
 # ---------------------------------------------------------------------------

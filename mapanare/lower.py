@@ -13,6 +13,8 @@ from typing import Any
 
 from mapanare.ast_nodes import (
     AgentDef,
+    AgentInput,
+    AgentOutput,
     AssertStmt,
     AssignExpr,
     ASTNode,
@@ -55,6 +57,7 @@ from mapanare.ast_nodes import (
     ImplDef,
     ImportDef,
     IndexExpr,
+    IndexItem,
     InterpString,
     IntLiteral,
     LambdaExpr,
@@ -71,6 +74,7 @@ from mapanare.ast_nodes import (
     NamespaceAccessExpr,
     NoneLiteral,
     OkExpr,
+    Param,
     PassStmt,
     PipeDef,
     PipeExpr,
@@ -138,6 +142,7 @@ from mapanare.mir import (
     Move,
     Phi,
     Return,
+    SignalComputed,
     SignalGet,
     SignalInit,
     SignalSet,
@@ -163,6 +168,8 @@ from mapanare.mir import (
     mir_string,
     mir_unknown,
     mir_void,
+    operands,
+    successors,
 )
 from mapanare.types import TypeInfo, TypeKind, kind_from_name
 
@@ -374,10 +381,23 @@ class MIRLowerer:
         self._fn_decorators: dict[str, list[str]] = {}
         # Function parameter types: fn_name → [MIRType] for patching empty list args
         self._fn_param_types: dict[str, list[MIRType]] = {}
+        # Declared type of the lambda about to be lowered, if there is one.
+        self._lambda_type: TypeInfo | None = None
         # Current source span — set by _lower_expr/_lower_stmt for debug info
         self._current_span: SourceSpan | None = None
         # Module-level constants: name → (MIRType, literal value)
         self._module_consts: dict[str, tuple[MIRType, Any]] = {}
+        # Agent definitions by name, registered before any body is lowered.
+        self._agents: dict[str, AgentDef] = {}
+        # Names of non-generic top-level functions, which streams accept as callbacks.
+        self._top_fns: set[str] = set()
+        # Streams by (function, value): the loop depth each was made at, and
+        # the ones already consumed.
+        self._stream_depth: dict[tuple[str, str], int] = {}
+        self._streams_used: set[tuple[str, str]] = set()
+        # Streams over a list that may change, with the statement that made them.
+        self._stream_stmt: dict[tuple[str, str], int] = {}
+        self._stmt_id = 0
         # Loop exit label stack for break statements
         self._loop_exit_stack: list[str] = []
         self._loop_header_stack: list[str] = []
@@ -623,6 +643,13 @@ class MIRLowerer:
 
         return mangled
 
+    @staticmethod
+    def _annotate_self(method: FnDef | AsyncFnDef, target: str) -> None:
+        """Give a bare ``self`` parameter the type its impl block is for."""
+        for p in method.params:
+            if p.name == "self" and p.type_annotation is None:
+                p.type_annotation = NamedType(name=target)
+
     def _monomorphize_impl(
         self, base_name: str, mangled_name: str, subst: dict[str, MIRType]
     ) -> None:
@@ -630,13 +657,9 @@ class MIRLowerer:
         impl_def = self._generic_impl_defs.get(base_name)
         if impl_def is None:
             return
-        struct_ty = NamedType(name=mangled_name)
         for method in impl_def.methods:
             specialized = self._specialize_fn(method, subst)
-            # Inject struct type for bare `self` parameter
-            for p in specialized.params:
-                if p.name == "self" and p.type_annotation is None:
-                    p.type_annotation = struct_ty
+            self._annotate_self(specialized, mangled_name)
             mir_name = f"{mangled_name}_{method.name}"
             # Register the impl method for dispatch
             self._impl_methods[(mangled_name, method.name)] = mir_name
@@ -668,6 +691,8 @@ class MIRLowerer:
 
     def _emit(self, inst: Instruction) -> None:
         assert self._block is not None, "No current basic block"
+        if isinstance(inst, Copy) and inst.src.ty.kind == TypeKind.STREAM:
+            self._move_stream(inst.src, inst.dest)
         if inst.span is None and self._current_span is not None:
             inst.span = self._current_span
         self._block.instructions.append(inst)
@@ -692,6 +717,8 @@ class MIRLowerer:
 
     def _define_var(self, name: str, val: Value, mutable: bool = False) -> None:
         self._vars[name] = _VarInfo(current=val, mutable=mutable)
+        if val.ty.kind == TypeKind.STREAM:
+            self._stream_depth.setdefault(self._stream_key(val), len(self._loop_exit_stack))
 
     def _lookup_var(self, name: str) -> Value | None:
         info = self._vars.get(name)
@@ -886,6 +913,7 @@ class MIRLowerer:
                     for method in actual.methods:
                         mir_name = f"{actual.target}_{method.name}"
                         self._impl_methods[(actual.target, method.name)] = mir_name
+                        self._annotate_self(method, actual.target)
 
             elif isinstance(actual, ImportDef):
                 self._module.imports.append((actual.path, actual.items))
@@ -940,6 +968,9 @@ class MIRLowerer:
             elif isinstance(actual, TraitDef):
                 self._module.trait_names.append(actual.name)
 
+            elif isinstance(actual, AgentDef):
+                self._agents[actual.name] = actual
+
             elif isinstance(actual, PipeDef):
                 stages = []
                 for s in actual.stages:
@@ -959,6 +990,9 @@ class MIRLowerer:
                 and self._type_params_used_in_signature(actual)
             ):
                 self._generic_fn_defs[actual.name] = actual
+
+            if isinstance(actual, FnDef) and not actual.type_params:
+                self._top_fns.add(actual.name)
 
             # Collect function return/param types for call-site type propagation
             if isinstance(actual, (FnDef, AsyncFnDef)):
@@ -1039,15 +1073,27 @@ class MIRLowerer:
             )
             for p in fn_def.params
         ]
+        declared, self._lambda_type = self._lambda_type, None
+        types: dict[str, MIRType] = {}
+        if declared is not None and declared.kind == TypeKind.FN:
+            # `args` holds the parameter types and then the result type. The
+            # function's own first parameter is the environment.
+            for param, info in zip(params[1:], declared.args[:-1]):
+                if param.ty.kind == TypeKind.UNKNOWN:
+                    param.ty = types[param.name] = MIRType(info)
         # Fix enum parameter types: _resolve_type_expr defaults unknown names
         # to STRUCT, but if the name matches a registered enum, correct the kind.
         for param in params:
             if param.ty.kind == TypeKind.STRUCT and param.ty.type_info.name in self._enum_variants:
                 param.ty = MIRType(TypeInfo(kind=TypeKind.ENUM, name=param.ty.type_info.name))
+            param.ty = self._with_agent_kinds(param.ty)
         ret_type = _resolve_type_expr(fn_def.return_type) if fn_def.return_type else mir_void()
+        if declared is not None and declared.kind == TypeKind.FN and declared.args:
+            ret_type = MIRType(declared.args[-1])
         # Fix enum return type too
         if ret_type.kind == TypeKind.STRUCT and ret_type.type_info.name in self._enum_variants:
             ret_type = MIRType(TypeInfo(kind=TypeKind.ENUM, name=ret_type.type_info.name))
+        ret_type = self._with_agent_kinds(ret_type)
         decorators = [d.name for d in fn_def.decorators]
 
         source_line = fn_def.span.line if fn_def.span else 0
@@ -1082,11 +1128,10 @@ class MIRLowerer:
 
         # Bind params as variables
         for p in fn_def.params:
-            param_val = Value(
-                name=f"%{p.name}",
-                ty=_resolve_type_expr(p.type_annotation) if p.type_annotation else mir_unknown(),
-            )
-            self._define_var(p.name, param_val)
+            param_ty = types.get(p.name, mir_unknown())
+            if p.type_annotation:
+                param_ty = self._with_agent_kinds(_resolve_type_expr(p.type_annotation))
+            self._define_var(p.name, Value(name=f"%{p.name}", ty=param_ty))
 
         # If this is a closure lambda, inject env loads for captured variables
         if self._pending_captures is not None:
@@ -1185,6 +1230,8 @@ class MIRLowerer:
         # not a source-level decorator. The decorators are now rejected at
         # parse-time via the ``decorated_def`` rule, so this loop is removed.
 
+        self._check_stream_uses(mir_fn)
+
         # Restore state
         self._fn = prev_fn
         self._block = prev_block
@@ -1194,34 +1241,248 @@ class MIRLowerer:
 
         return mir_fn
 
+    # -- agents --------------------------------------------------------------
+    #
+    # This compiler supports a subset of agents: one input, at most one output,
+    # a single ``handle`` method without ``self``, no state, and messages and
+    # replies of type Int, Float, Bool or String. The native compiler (mnc)
+    # supports the rest; anything outside the subset is refused here instead
+    # of being compiled wrongly.
+
+    _AGENT_MESSAGE_KINDS = (TypeKind.INT, TypeKind.FLOAT, TypeKind.BOOL, TypeKind.STRING)
+
+    def _agent_unsupported(self, agent: str, what: str) -> ValueError:
+        return ValueError(
+            f"agent '{agent}': {what} is not supported by the Python compiler; build with mnc"
+        )
+
+    def _with_agent_kinds(self, ty: MIRType) -> MIRType:
+        """Mark agent names, which the type resolver takes for structs, as agents."""
+        info = self._agent_kinds_info(ty.type_info)
+        return ty if info is ty.type_info else MIRType(info)
+
+    def _agent_kinds_info(self, info: TypeInfo) -> TypeInfo:
+        if info.kind == TypeKind.STRUCT and info.name in self._agents:
+            return TypeInfo(kind=TypeKind.AGENT, name=info.name)
+        args = [self._agent_kinds_info(arg) for arg in info.args]
+        if all(new is old for new, old in zip(args, info.args)):
+            return info
+        return replace(info, args=args)
+
+    def _agent_of(self, value: Value) -> AgentDef | None:
+        """The agent definition that ``value`` is an instance of, if any."""
+        if value.ty.kind in (TypeKind.AGENT, TypeKind.STRUCT):
+            return self._agents.get(value.ty.type_info.name)
+        return None
+
+    def _agent_channel_type(self, agent: AgentDef, te: TypeExpr) -> MIRType:
+        ty = _resolve_type_expr(te)
+        if ty.kind not in self._AGENT_MESSAGE_KINDS:
+            raise self._agent_unsupported(agent.name, f"a message of type {ty.type_info}")
+        return ty
+
+    def _check_agent(self, agent: AgentDef) -> FnDef:
+        """Refuse what this compiler cannot run; return the ``handle`` method."""
+        if agent.state:
+            raise self._agent_unsupported(agent.name, "state")
+        if len(agent.inputs) != 1:
+            raise self._agent_unsupported(agent.name, "an agent without exactly one input")
+        if len(agent.outputs) > 1:
+            raise self._agent_unsupported(agent.name, "more than one output")
+        channels: list[AgentInput | AgentOutput] = [*agent.inputs, *agent.outputs]
+        for channel in channels:
+            self._agent_channel_type(agent, channel.type_annotation)
+        for method in agent.methods:
+            if method.name != "handle":
+                raise self._agent_unsupported(agent.name, f"the method '{method.name}'")
+        handles = [m for m in agent.methods if m.name == "handle"]
+        if len(handles) != 1:
+            raise ValueError(f"agent '{agent.name}' needs one handle method")
+        handle = handles[0]
+        if len(handle.params) != 1 or handle.params[0].name == "self":
+            raise self._agent_unsupported(agent.name, "a handle method without one message")
+        return handle
+
     def _lower_agent(self, agent_def: AgentDef) -> None:
-        """Lower an agent definition — each method becomes a standalone function."""
-        method_names = []
-        for method in agent_def.methods:
-            fn = self._lower_fn(method, name_prefix=f"{agent_def.name}_")
-            method_names.append(fn.name)
-
-        # Store agent metadata for emitters
-        state_info: list[tuple[str, Any]] = []
-        for s in agent_def.state:
-            val: Any = None
-            if isinstance(s.value, IntLiteral):
-                val = s.value.value
-            elif isinstance(s.value, FloatLiteral):
-                val = s.value.value
-            elif isinstance(s.value, StringLiteral):
-                val = s.value.value
-            elif isinstance(s.value, BoolLiteral):
-                val = s.value.value
-            state_info.append((s.name, val))
-
+        """Lower an agent: its ``handle`` method becomes ``<Agent>_handle``."""
+        handle = self._check_agent(agent_def)
+        fn = self._lower_fn(handle, name_prefix=f"{agent_def.name}_")
         self._module.agents[agent_def.name] = MIRAgentInfo(
             name=agent_def.name,
             inputs=[inp.name for inp in agent_def.inputs],
             outputs=[out.name for out in agent_def.outputs],
-            state=state_info,
-            method_names=method_names,
+            state=[],
+            method_names=[fn.name],
         )
+
+    # -- streams -------------------------------------------------------------
+    #
+    # This compiler runs finite streams of Int, Float or Bool through the
+    # runtime's single-pass stream engine. A stream is used once, in the loop
+    # it was made in, and is never stored, passed to a function or returned.
+    # Its callbacks are named functions or lambdas that capture nothing. A
+    # stream reads its list as it runs, so a stream over a list variable that
+    # may change (`let mut`, or a field of one) must be used up in the
+    # statement that made it. The native compiler (mnc) supports the rest.
+
+    _STREAM_ELEMENT_KINDS = (TypeKind.INT, TypeKind.FLOAT, TypeKind.BOOL)
+
+    def _stream_unsupported(self, what: str) -> ValueError:
+        return ValueError(f"{what} is not supported by the Python compiler; build with mnc")
+
+    def _stream_key(self, value: Value) -> tuple[str, str]:
+        return (self._fn.name if self._fn else "", value.name)
+
+    def _stream_type(self, element: TypeInfo) -> MIRType:
+        if element.kind not in self._STREAM_ELEMENT_KINDS:
+            raise self._stream_unsupported(f"a stream of {element}")
+        return MIRType(TypeInfo(kind=TypeKind.STREAM, args=[element]))
+
+    def _new_stream(self, element: TypeInfo, made: int | None = None) -> Value:
+        dest = self._make_value(ty=self._stream_type(element))
+        self._stream_depth[self._stream_key(dest)] = len(self._loop_exit_stack)
+        if made is not None:
+            self._stream_stmt[self._stream_key(dest)] = made
+        return dest
+
+    def _consume_stream(self, stream: Value) -> None:
+        """Refuse a second use of a stream, or a use in a loop it was not made in."""
+        key = self._stream_key(stream)
+        if key in self._streams_used:
+            raise self._stream_unsupported("using a stream more than once")
+        depth = self._stream_depth.get(key)
+        if depth is None:
+            raise self._stream_unsupported("a stream chosen by an if or match")
+        if depth != len(self._loop_exit_stack):
+            raise self._stream_unsupported("using a stream inside a loop it was not made in")
+        self._streams_used.add(key)
+
+    def _move_stream(self, source: Value, dest: Value) -> None:
+        """``dest`` takes over ``source``, which cannot be used again."""
+        self._consume_stream(source)
+        key = self._stream_key(dest)
+        self._stream_depth[key] = len(self._loop_exit_stack)
+        made = self._stream_stmt.get(self._stream_key(source))
+        if made is not None:
+            self._stream_stmt[key] = made
+
+    def _mutable_root(self, expr: Expr) -> bool:
+        """Whether ``expr`` names a mutable variable or a part of one."""
+        while isinstance(expr, (FieldAccessExpr, IndexExpr)):
+            expr = expr.object
+        if isinstance(expr, Identifier):
+            info = self._vars.get(expr.name)
+            return info is not None and info.mutable
+        return False
+
+    def _lower_stream_init(self, source: Value, source_expr: Expr) -> Value:
+        if source.ty.kind != TypeKind.LIST:
+            raise self._stream_unsupported(f"a stream over {source.ty.type_info}")
+        args = source.ty.type_info.args
+        dest = self._new_stream(args[0] if args else TypeInfo(kind=TypeKind.UNKNOWN))
+        self._emit(StreamInit(dest=dest, source=source, elem_type=MIRType(source.ty.type_info)))
+        if self._mutable_root(source_expr):
+            self._stream_stmt[self._stream_key(dest)] = self._stmt_id
+        return dest
+
+    def _check_stream_uses(self, fn: MIRFunction) -> None:
+        """Refuse streams that are stored, passed, returned or merged."""
+        if any(p.ty.kind == TypeKind.STREAM for p in fn.params):
+            raise self._stream_unsupported(f"a stream parameter (in '{fn.name}')")
+        if fn.return_type.kind == TypeKind.STREAM:
+            raise self._stream_unsupported(f"returning a stream (from '{fn.name}')")
+        loop_calls = ("__iter_has_next", "__iter_next", "__mn_stream_free_chain")
+        for block in fn.blocks:
+            for inst in block.instructions:
+                if isinstance(inst, (StreamOp, Copy)):
+                    continue
+                if isinstance(inst, Call) and inst.fn_name in loop_calls:
+                    continue
+                if any(v.ty.kind == TypeKind.STREAM for v in operands(inst)):
+                    raise self._stream_unsupported(
+                        f"storing, passing or returning a stream (in '{fn.name}')"
+                    )
+
+    def _stream_callback(
+        self, method: str, expr: Expr, params: list[TypeInfo]
+    ) -> tuple[str, TypeInfo]:
+        """The function a stream operation calls, and its result type."""
+        if isinstance(expr, Identifier) and self._lookup_var(expr.name) is None:
+            if expr.name in self._top_fns:
+                if len(self._fn_param_types.get(expr.name, [])) != len(params):
+                    raise ValueError(f"'{method}' needs a function of {len(params)} argument(s)")
+                result = self._fn_return_types.get(expr.name, mir_void())
+                return expr.name, result.type_info
+        if isinstance(expr, LambdaExpr):
+            if len(expr.params) != len(params):
+                raise ValueError(f"'{method}' needs a function of {len(params)} argument(s)")
+            self._lambda_type = TypeInfo(
+                kind=TypeKind.FN, args=[*params, TypeInfo(kind=TypeKind.UNKNOWN)]
+            )
+            value = self._lower_lambda(expr)
+            self._lambda_type = None
+            create = self._block.instructions[-1] if self._block else None
+            if not isinstance(create, ClosureCreate) or create.dest.name != value.name:
+                raise self._stream_unsupported(f"this function in '{method}'")
+            assert self._block is not None
+            if create.captures:
+                raise self._stream_unsupported(f"a function that captures variables in '{method}'")
+            # The stream calls the function directly, so the closure is not needed.
+            self._block.instructions.pop()
+            target = next(f for f in self._module.functions if f.name == create.fn_name)
+            if target.return_type.kind in (TypeKind.UNKNOWN, TypeKind.VOID):
+                for block in target.blocks:
+                    for inst in block.instructions:
+                        if isinstance(inst, Return) and inst.val is not None:
+                            target.return_type = inst.val.ty
+            return create.fn_name, target.return_type.type_info
+        raise self._stream_unsupported(f"passing a function value to '{method}'")
+
+    def _lower_stream_op(self, source: Value, method: str, exprs: list[Expr]) -> Value:
+        """Lower ``source.method(exprs)`` for a stream ``source``."""
+        op = _STREAM_OP_MAP[method]
+        self._consume_stream(source)
+        made = self._stream_stmt.get(self._stream_key(source))
+        if made is not None and made != self._stmt_id:
+            raise self._stream_unsupported(
+                "keeping a stream of a list that may change past the statement that made it"
+            )
+        element = source.ty.type_info.args[0]
+        if op in (StreamOpKind.TAKE, StreamOpKind.SKIP):
+            if len(exprs) != 1:
+                raise ValueError(f"'{method}' takes one count")
+            count = self._lower_expr(exprs[0])
+            dest = self._new_stream(element, made)
+            self._emit(StreamOp(dest=dest, op_kind=op, source=source, args=[count]))
+            return dest
+        if op == StreamOpKind.COLLECT:
+            if exprs:
+                raise ValueError("'collect' takes no arguments")
+            dest = self._make_value(ty=MIRType(TypeInfo(kind=TypeKind.LIST, args=[element])))
+            self._emit(StreamOp(dest=dest, op_kind=op, source=source, args=[]))
+            return dest
+        if op == StreamOpKind.FOLD:
+            if len(exprs) != 2:
+                raise ValueError("'fold' takes a starting value and a function")
+            start = self._lower_expr(exprs[0])
+            if start.ty.kind not in self._STREAM_ELEMENT_KINDS:
+                raise self._stream_unsupported(f"folding into {start.ty.type_info}")
+            fn_name, result = self._stream_callback(method, exprs[1], [start.ty.type_info, element])
+            if result.kind != start.ty.kind:
+                raise ValueError("the 'fold' function must return the starting value's type")
+            dest = self._make_value(ty=MIRType(start.ty.type_info))
+            self._emit(
+                StreamOp(dest=dest, op_kind=op, source=source, args=[start], fn_name=fn_name)
+            )
+            return dest
+        if len(exprs) != 1:
+            raise ValueError(f"'{method}' takes one function")
+        fn_name, result = self._stream_callback(method, exprs[0], [element])
+        if op == StreamOpKind.FILTER and result.kind != TypeKind.BOOL:
+            raise ValueError("the 'filter' function must return Bool")
+        dest = self._new_stream(element if op == StreamOpKind.FILTER else result, made)
+        self._emit(StreamOp(dest=dest, op_kind=op, source=source, args=[], fn_name=fn_name))
+        return dest
 
     def _lower_impl(self, impl_def: ImplDef) -> None:
         """Lower an impl block — each method becomes a standalone function."""
@@ -1245,6 +1506,13 @@ class MIRLowerer:
 
     def _lower_stmt(self, stmt: Stmt) -> Value | None:
         """Lower a single statement. Returns a value for expression-statements."""
+        outer, self._stmt_id = self._stmt_id, id(stmt)
+        try:
+            return self._lower_stmt_body(stmt)
+        finally:
+            self._stmt_id = outer
+
+    def _lower_stmt_body(self, stmt: Stmt) -> Value | None:
         # Track source span for debug info
         span = _ast_span_to_mir(stmt)
         if span is not None:
@@ -1355,6 +1623,8 @@ class MIRLowerer:
 
         # Track lambda bindings so calls can resolve the function name
         if isinstance(let.value, LambdaExpr):
+            if let.type_annotation is not None:
+                self._lambda_type = _resolve_type_expr(let.type_annotation).type_info
             val = self._lower_expr(let.value)
             named = Value(name=f"%{let.name}", ty=val.ty)
             self._emit(Copy(dest=named, src=val))
@@ -1685,6 +1955,13 @@ class MIRLowerer:
         """
         # Lower the iterable
         iterable = self._lower_expr(loop.iterable)
+        if iterable.ty.kind == TypeKind.STREAM:
+            self._consume_stream(iterable)
+            if self._stream_key(iterable) in self._stream_stmt:
+                raise self._stream_unsupported("a loop over a stream of a list that may change")
+        if iterable.ty.kind in (TypeKind.LIST, TypeKind.STRING):
+            self._lower_for_items(loop, iterable)
+            return
         elem_ty = self._infer_iterable_elem_type(iterable.ty)
         is_map = iterable.ty.kind == TypeKind.MAP
         if is_map:
@@ -1754,6 +2031,40 @@ class MIRLowerer:
         elif iterable.ty.kind == TypeKind.RANGE:
             free_dest = self._make_value(ty=mir_bool(), prefix="range_free")
             self._emit(Call(dest=free_dest, fn_name="__mn_range_free", args=[iterable]))
+        elif iterable.ty.kind == TypeKind.STREAM:
+            free_dest = self._make_value(ty=mir_void(), prefix="stream_free")
+            self._emit(Call(dest=free_dest, fn_name="__mn_stream_free_chain", args=[iterable]))
+
+    def _lower_for_items(self, loop: ForLoop, items: Value) -> None:
+        """Lower ``for x in items`` over a list or string as an indexed loop.
+
+        ``items`` is bound once, so the loop visits the elements it had when
+        the loop started.
+        """
+        span = loop.span
+        loop_n = self._tmp_counter
+        self._tmp_counter += 1
+        items_ref = Identifier(name=f"__for_items_{loop_n}", span=span)
+        index_ref = Identifier(name=f"__for_i_{loop_n}", span=span)
+        item: Expr
+        if items.ty.kind == TypeKind.STRING:
+            item = MethodCallExpr(object=items_ref, method="char_at", args=[index_ref], span=span)
+        else:
+            index = IndexItem(kind="scalar", expr=index_ref, span=span)
+            item = IndexExpr(object=items_ref, indices=[index], span=span)
+        count = CallExpr(callee=Identifier(name="len", span=span), args=[items_ref], span=span)
+        bind_item = LetBinding(name=loop.var_name, value=item, span=span)
+        self._push_scope()
+        self._define_var(items_ref.name, items)
+        self._lower_for(
+            ForLoop(
+                var_name=index_ref.name,
+                iterable=RangeExpr(start=IntLiteral(value=0, span=span), end=count, span=span),
+                body=Block(stmts=[bind_item, *loop.body.stmts], span=loop.body.span),
+                span=span,
+            )
+        )
+        self._pop_scope()
 
     def _lower_for_await(self, loop: ForAwaitLoop) -> None:
         """Lower a for-await loop: `for await x in stream { body }`.
@@ -1842,7 +2153,12 @@ class MIRLowerer:
         """Lower a signal declaration."""
         init_val = self._lower_expr(decl.value)
         sig_type = _resolve_type_expr(decl.type_annotation)
-        dest = self._make_value(ty=MIRType(TypeInfo(kind=TypeKind.SIGNAL)), prefix="sig")
+        if sig_type.kind == TypeKind.UNKNOWN:
+            sig_type = init_val.ty
+        elif sig_type.kind != init_val.ty.kind:
+            raise ValueError("signal initializer does not match its payload type")
+        sig_ty = MIRType(TypeInfo(kind=TypeKind.SIGNAL, args=[sig_type.type_info]))
+        dest = self._make_value(ty=sig_ty, prefix="sig")
         self._emit(SignalInit(dest=dest, signal_type=sig_type, initial_val=init_val))
         self._define_var(decl.name, dest, mutable=decl.mutable)
 
@@ -2068,11 +2384,55 @@ class MIRLowerer:
         self._emit(Const(dest=dest, ty=mir_unknown(), value=None))
         return dest
 
+    @classmethod
+    def _is_eager_operand(cls, e: Expr) -> bool:
+        """Whether evaluating `e` is as cheap as branching around it.
+
+        Such an operand can neither trap nor have an effect.
+        """
+        if isinstance(e, (Identifier, IntLiteral, FloatLiteral, BoolLiteral, CharLiteral)):
+            return True
+        if isinstance(e, FieldAccessExpr):
+            return cls._is_eager_operand(e.object)
+        if isinstance(e, UnaryExpr):
+            return e.op == "!" and cls._is_eager_operand(e.operand)
+        if isinstance(e, BinaryExpr):
+            return (
+                e.op in ("==", "!=", "<", ">", "<=", ">=", "&&", "||")
+                and not e.trait_dispatch
+                and cls._is_eager_operand(e.left)
+                and cls._is_eager_operand(e.right)
+            )
+        return False
+
+    def _lower_short_circuit(self, expr: BinaryExpr) -> Value:
+        """Lower `a && b` / `a || b`, evaluating `b` only when `a` leaves it open."""
+        lhs = self._lower_expr(expr.left)
+        lhs_exit = self._block
+        rhs_bb = self._new_block(self._fresh_block("logic_rhs"))
+        done_bb = self._new_block(self._fresh_block("logic_done"))
+        if expr.op == "&&":
+            branch = Branch(cond=lhs, true_block=rhs_bb.label, false_block=done_bb.label)
+        else:
+            branch = Branch(cond=lhs, true_block=done_bb.label, false_block=rhs_bb.label)
+        self._emit(branch)
+        self._set_block(rhs_bb)
+        rhs = self._lower_expr(expr.right)
+        rhs_exit = self._block
+        self._emit(Jump(target=done_bb.label))
+        self._set_block(done_bb)
+        assert lhs_exit is not None and rhs_exit is not None
+        dest = self._make_value(ty=mir_bool())
+        self._emit(Phi(dest=dest, incoming=[(lhs_exit.label, lhs), (rhs_exit.label, rhs)]))
+        return dest
+
     def _lower_binary(self, expr: BinaryExpr) -> Value:
         """Lower a binary expression."""
         # Handle pipe operator specially
         if expr.op == "|>":
             return self._lower_pipe_binary(expr)
+        if expr.op in ("&&", "||") and not self._is_eager_operand(expr.right):
+            return self._lower_short_circuit(expr)
 
         lhs = self._lower_expr(expr.left)
         rhs = self._lower_expr(expr.right)
@@ -2211,38 +2571,11 @@ class MIRLowerer:
 
             # `list |> stream()` → StreamInit
             if fn_name == "stream" and not expr.right.args:
-                dest = self._make_value(ty=MIRType(TypeInfo(kind=TypeKind.STREAM)))
-                elem_type = arg.ty
-                self._emit(
-                    StreamInit(dest=dest, source=arg, elem_type=MIRType(elem_type.type_info))
-                )
-                return dest
+                return self._lower_stream_init(arg, expr.left)
 
             # Stream operator via pipe: `stream |> filter(fn)`, `stream |> map(fn)`, etc.
-            stream_op = _STREAM_OP_MAP.get(fn_name)
-            if stream_op is not None:
-                extra_args = [self._lower_expr(a) for a in expr.right.args]
-                dest = self._make_value(ty=MIRType(TypeInfo(kind=TypeKind.STREAM)))
-                if stream_op == StreamOpKind.COLLECT:
-                    dest = self._make_value(ty=MIRType(TypeInfo(kind=TypeKind.LIST)))
-                # Resolve lambda function name
-                fn_arg_name = ""
-                if expr.right.args and isinstance(expr.right.args[0], LambdaExpr):
-                    fn_arg_name = extra_args[0].name if extra_args else ""
-                    for var_name, lambda_fn in self._lambda_vars.items():
-                        if var_name == fn_arg_name.lstrip("%"):
-                            fn_arg_name = lambda_fn
-                            break
-                self._emit(
-                    StreamOp(
-                        dest=dest,
-                        op_kind=stream_op,
-                        source=arg,
-                        args=extra_args,
-                        fn_name=fn_arg_name,
-                    )
-                )
-                return dest
+            if fn_name in _STREAM_OP_MAP and arg.ty.kind == TypeKind.STREAM:
+                return self._lower_stream_op(arg, fn_name, expr.right.args)
 
             # Regular pipe: `a |> f(b)` → `f(a, b)`
             extra_args = [self._lower_expr(a) for a in expr.right.args]
@@ -2253,13 +2586,8 @@ class MIRLowerer:
         # The right side should be a callable
         if isinstance(expr.right, Identifier):
             # Check for bare stream op names: `x |> collect`
-            stream_op = _STREAM_OP_MAP.get(expr.right.name)
-            if stream_op is not None:
-                dest = self._make_value(ty=MIRType(TypeInfo(kind=TypeKind.STREAM)))
-                if stream_op == StreamOpKind.COLLECT:
-                    dest = self._make_value(ty=MIRType(TypeInfo(kind=TypeKind.LIST)))
-                self._emit(StreamOp(dest=dest, op_kind=stream_op, source=arg, args=[]))
-                return dest
+            if expr.right.name in _STREAM_OP_MAP and arg.ty.kind == TypeKind.STREAM:
+                return self._lower_stream_op(arg, expr.right.name, [])
             dest = self._make_value()
             self._emit(Call(dest=dest, fn_name=expr.right.name, args=[arg]))
             return dest
@@ -2290,7 +2618,7 @@ class MIRLowerer:
 
     def _lower_call(self, expr: CallExpr) -> Value:
         """Lower a function call."""
-        args = [self._lower_expr(a) for a in expr.args]
+        args = [self._lower_arg(a, expr.callee, i) for i, a in enumerate(expr.args)]
 
         # Handle generic call intrinsics (turbofish syntax)
         if isinstance(expr.callee, Identifier) and expr.type_args:
@@ -2353,7 +2681,7 @@ class MIRLowerer:
             if len(args) >= 2:
                 dest = self._make_value(prefix="sb_app")
                 self._emit(Call(dest=dest, fn_name="__mn_sb_append", args=args[:2]))
-            return self._make_value()
+            return Value(name="%void", ty=mir_void())
         if isinstance(expr.callee, Identifier) and expr.callee.name == "sb_to_string":
             if len(args) >= 1:
                 dest = self._make_value(prefix="sb_str", ty=mir_string())
@@ -2374,6 +2702,13 @@ class MIRLowerer:
                 self._emit(Call(dest=dest, fn_name=mangled, args=args))
                 return dest
 
+        if (
+            isinstance(expr.callee, Identifier)
+            and expr.callee.name == "panic"
+            and "panic" not in self._fn_return_types
+        ):
+            expr = replace(expr, callee=replace(expr.callee, name="__mn_panic"))
+
         # Infer return type from function declaration or builtins
         _BUILTIN_RET: dict[str, MIRType] = {
             "str": mir_string(),
@@ -2390,6 +2725,7 @@ class MIRLowerer:
             "__mn_exit": mir_void(),
             "__mn_str_eprint": mir_void(),
             "__mn_str_eprintln": mir_void(),
+            "__mn_panic": mir_void(),
             # v5.8.4 Wb.2: host-detect for self-hosted ABI classifier.
             "__mn_host_is_win64": mir_int(),
             # v5.8.6 We.1: refined (is_windows, arch_bits) pair.
@@ -2486,12 +2822,7 @@ class MIRLowerer:
 
             # Handle stream() builtin: create stream from list
             if fn_name == "stream" and len(args) == 1:
-                dest = self._make_value(ty=MIRType(TypeInfo(kind=TypeKind.STREAM)))
-                elem_type = args[0].ty  # inherit element type info from source
-                self._emit(
-                    StreamInit(dest=dest, source=args[0], elem_type=MIRType(elem_type.type_info))
-                )
-                return dest
+                return self._lower_stream_init(args[0], expr.args[0])
 
             # Handle typeof() builtin: compile-time type name for concrete types,
             # runtime __mn_any_tag for dynamic `any` values
@@ -2601,6 +2932,8 @@ class MIRLowerer:
             # reference to `f`.
             var_val = self._lookup_var(fn_name)
             if var_val is not None and var_val.ty.kind == TypeKind.FN:
+                if var_val.ty.type_info.args:
+                    dest = self._make_value(ty=MIRType(var_val.ty.type_info.args[-1]))
                 self._emit(ClosureCall(dest=dest, closure=var_val, args=args))
                 return dest
 
@@ -2618,6 +2951,8 @@ class MIRLowerer:
             ns = expr.callee.namespace
             member = expr.callee.member
             fn_name = f"{ns}_{member}"
+            if ns == "Stream" and member == "from" and len(args) == 1:
+                return self._lower_stream_init(args[0], expr.args[0])
             # Check if this is a namespace-qualified enum constructor
             if ns in self._enum_variants and member in self._enum_variants[ns]:
                 enum_ty = MIRType(TypeInfo(kind=TypeKind.ENUM, name=ns))
@@ -4081,41 +4416,40 @@ class MIRLowerer:
 
     def _lower_method_call(self, expr: MethodCallExpr) -> Value:
         """Lower a method call: `obj.method(args)`."""
-        obj = self._lower_expr(expr.object)
+        levels: list[Value] = []
+        steps: list[str | Value] = []
+        if isinstance(expr.object, FieldAccessExpr) and isinstance(expr.object.object, Identifier):
+            owner = self._lookup_var(expr.object.object.name)
+            agent_def = self._agent_of(owner) if owner is not None else None
+            if agent_def is not None:
+                raise self._agent_unsupported(agent_def.name, f"'{expr.method}' on a channel")
+        if expr.method == "push":
+            levels, steps = self._open_place(expr.object)
+            obj = levels[-1]
+        else:
+            obj = self._lower_expr(expr.object)
+        if obj.ty.kind == TypeKind.STREAM:
+            if expr.method not in _STREAM_OP_MAP:
+                raise self._stream_unsupported(f"the stream method '{expr.method}'")
+            return self._lower_stream_op(obj, expr.method, expr.args)
         args = [self._lower_expr(a) for a in expr.args]
+
+        agent_def = self._agent_of(obj)
+        if agent_def is not None:
+            if expr.method != "stop" or args:
+                raise self._agent_unsupported(agent_def.name, f"the method '{expr.method}'")
+            dest = self._make_value(ty=mir_void())
+            self._emit(Call(dest=dest, fn_name="__mn_agent_halt", args=[obj]))
+            return dest
 
         if obj.ty.kind == TypeKind.MAP and expr.method == "remove" and len(args) == 1:
             dest = self._make_value(ty=mir_int())
             self._emit(Call(dest=dest, fn_name="__mn_map_del", args=[obj, args[0]]))
             return dest
 
-        # Check if this is a stream operation
-        stream_op = _STREAM_OP_MAP.get(expr.method)
-        if stream_op is not None:
-            dest = self._make_value(ty=MIRType(TypeInfo(kind=TypeKind.STREAM)))
-            # For collect, the result is a list, not a stream
-            if stream_op == StreamOpKind.COLLECT:
-                dest = self._make_value(ty=MIRType(TypeInfo(kind=TypeKind.LIST)))
-            # Resolve lambda function name from args if the first arg is a lambda
-            fn_name = ""
-            if expr.args and isinstance(expr.args[0], LambdaExpr):
-                # The lambda was lowered and its function name is stored
-                fn_name = args[0].name if args else ""
-                # Look up the actual MIR function name from lambda vars
-                for var_name, lambda_fn in self._lambda_vars.items():
-                    if var_name == fn_name.lstrip("%"):
-                        fn_name = lambda_fn
-                        break
-            self._emit(
-                StreamOp(dest=dest, op_kind=stream_op, source=obj, args=args, fn_name=fn_name)
-            )
-            return dest
-
         # Check if this is a signal .value access
         if expr.method == "value" and not args:
-            dest = self._make_value()
-            self._emit(SignalGet(dest=dest, signal=obj))
-            return dest
+            return self._lower_signal_get(obj)
 
         # Tensor reshape (v5.41.0 Ts.1 → v5.45.0 Ts.2.B) and tensor view
         # (v5.45.0 Ts.2.B). Both route to refcount-aliased shared-data
@@ -4171,15 +4505,8 @@ class MIRLowerer:
             # Update the variable so subsequent reads see the modified list
             if isinstance(expr.object, Identifier):
                 self._update_var(expr.object.name, dest)
-            elif isinstance(expr.object, FieldAccessExpr):
-                # s.field.push(x) → need to write updated list back to struct field
-                self._emit(
-                    FieldSet(
-                        obj=self._lower_expr(expr.object.object),
-                        field_name=expr.object.field_name,
-                        val=dest,
-                    )
-                )
+            else:
+                self._write_back(levels, steps)
             return dest
 
         # General method call → Call with self as first arg
@@ -4200,9 +4527,17 @@ class MIRLowerer:
             "replace": TypeKind.STRING,
             "split": TypeKind.LIST,
         }
+        if expr.method == "keys" and obj.ty.kind == TypeKind.MAP and not args:
+            dest = self._make_value(
+                ty=MIRType(TypeInfo(kind=TypeKind.LIST, args=obj.ty.type_info.args[:1]))
+            )
+            self._emit(Call(dest=dest, fn_name="__mn_map_keys", args=[obj]))
+            return dest
+
         ret_kind = _str_method_ret.get(expr.method)
         if ret_kind is not None and obj.ty.kind == TypeKind.STRING:
-            dest = self._make_value(ty=MIRType(TypeInfo(kind=ret_kind)))
+            elements = [TypeInfo(kind=TypeKind.STRING)] if ret_kind == TypeKind.LIST else []
+            dest = self._make_value(ty=MIRType(TypeInfo(kind=ret_kind, args=elements)))
         else:
             dest = self._make_value()
 
@@ -4283,6 +4618,8 @@ class MIRLowerer:
             return mir_string()  # iterating over chars → strings
         if iter_ty.kind == TypeKind.RANGE:
             return mir_int()  # range produces integers
+        if iter_ty.kind == TypeKind.STREAM and args:
+            return MIRType(args[0])
         return mir_unknown()
 
     def _infer_field_type(self, obj_ty: MIRType, field_name: str) -> MIRType:
@@ -4315,9 +4652,7 @@ class MIRLowerer:
 
         # Check for signal .value — only if the object is actually a signal type
         if expr.field_name == "value" and obj.ty.kind == TypeKind.SIGNAL:
-            dest = self._make_value()
-            self._emit(SignalGet(dest=dest, signal=obj))
-            return dest
+            return self._lower_signal_get(obj)
 
         # Infer field type from struct definition
         field_ty = self._infer_field_type(obj.ty, expr.field_name)
@@ -4346,7 +4681,6 @@ class MIRLowerer:
 
     def _lower_index(self, expr: IndexExpr) -> Value:
         """Lower index access: `arr[i]`, `tensor[i, j]`, or `tensor[0..2, :]` (v4.43–v4.45)."""
-        from mapanare.ast_nodes import IndexItem
 
         obj = self._lower_expr(expr.object)
         obj_kind = obj.ty.kind
@@ -4432,7 +4766,7 @@ class MIRLowerer:
         Non-literal step is backstopped by a runtime check in the C
         runtime — see __mn_tensor_step_slice.
         """
-        from mapanare.ast_nodes import IndexItem, IntLiteral, UnaryExpr
+        from mapanare.ast_nodes import IntLiteral, UnaryExpr
 
         def _literal_step_value(step_expr: Any) -> int | None:
             """Extract a literal int from `N` or `-N`. None means non-literal."""
@@ -4598,6 +4932,14 @@ class MIRLowerer:
         self._emit(Call(dest=dest, fn_name=fn_name, args=[start, end]))
         return dest
 
+    def _lower_arg(self, arg: Expr, callee: Expr, index: int) -> Value:
+        """Lower a call argument; a lambda takes its types from the parameter."""
+        if isinstance(arg, LambdaExpr) and isinstance(callee, Identifier):
+            declared = self._fn_param_types.get(callee.name, [])
+            if index < len(declared):
+                self._lambda_type = declared[index].type_info
+        return self._lower_expr(arg)
+
     def _lower_lambda(self, expr: LambdaExpr) -> Value:
         """Lower a lambda expression.
 
@@ -4694,15 +5036,6 @@ class MIRLowerer:
         """Lower a list/map comprehension by synthesizing the equivalent
         let + nested-for + push (or insert) AST and recursing through the
         existing statement lowerers (v5.15.0 Te.2.B/C).
-
-        For range iterables (``for x in 0..n``) we emit a direct ForLoop
-        which lowers to the regular range-iter calls. For non-range
-        iterables (lists, etc.) we synthesize an index-based loop —
-        ``for __i in 0..len(xs) { let x = xs[__i]; ... }`` — because
-        ``for x in some_list`` is not yet supported by the generic
-        ForLoop lowering (the runtime ``__iter_*`` shims only know about
-        ranges). The result IR is identical to a hand-written loop in
-        the same style modulo SSA naming.
         """
         span: Span = expr.span if expr.span is not None else Span()
         comp_n = self._tmp_counter
@@ -4719,7 +5052,6 @@ class MIRLowerer:
             )
         else:
             from mapanare.ast_nodes import AssignExpr as _AssignExpr
-            from mapanare.ast_nodes import IndexItem as _IndexItem
 
             init = MapLiteral(entries=[], span=span)
             # Map insertion uses ``m[k] = v`` rather than a method call —
@@ -4729,7 +5061,7 @@ class MIRLowerer:
                 target=IndexExpr(
                     object=Identifier(name=result_name, span=span),
                     indices=[
-                        _IndexItem(
+                        IndexItem(
                             kind="scalar",
                             expr=expr.key if expr.key is not None else Expr(),
                             span=span,
@@ -4789,121 +5121,53 @@ class MIRLowerer:
         return result_val
 
     def _wrap_comp_for(self, clause: CompClause, inner: Block, span: Span) -> Block:
-        """Wrap ``inner`` in a for-loop that iterates ``clause.iter`` and
-        binds ``clause.target`` (v5.15.0 Te.2.B/C helper).
-
-        Range iterables get a direct ForLoop; everything else gets the
-        index-based pattern with a hoisted source binding so the iterable
-        expression is evaluated exactly once per clause.
-        """
-        if isinstance(clause.iter, RangeExpr):
-            return Block(
-                stmts=[
-                    ForLoop(
-                        var_name=clause.target,
-                        iterable=clause.iter,
-                        body=inner,
-                        span=span,
-                    )
-                ],
-                span=span,
-            )
-
-        idx_n = self._tmp_counter
-        self._tmp_counter += 1
-        src_name = f"__mn_comp_src_{idx_n}"
-        idx_name = f"__mn_comp_i_{idx_n}"
-
-        let_src = LetBinding(
-            name=src_name,
-            mutable=False,
-            type_annotation=None,
-            value=clause.iter,
-            span=span,
-        )
-        len_call = CallExpr(
-            callee=Identifier(name="len", span=span),
-            args=[Identifier(name=src_name, span=span)],
-            span=span,
-        )
-        range_expr = RangeExpr(
-            start=IntLiteral(value=0, span=span),
-            end=len_call,
-            inclusive=False,
-            span=span,
-        )
-        from mapanare.ast_nodes import (
-            IndexItem,
-        )  # local import — already used elsewhere in this file
-
-        get_elem = IndexExpr(
-            object=Identifier(name=src_name, span=span),
-            indices=[
-                IndexItem(
-                    kind="scalar",
-                    expr=Identifier(name=idx_name, span=span),
-                    span=span,
-                )
-            ],
-            span=span,
-        )
-        bind_target = LetBinding(
-            name=clause.target,
-            mutable=False,
-            type_annotation=None,
-            value=get_elem,
-            span=span,
-        )
-        new_body = Block(stmts=[bind_target] + list(inner.stmts), span=span)
-        return Block(
-            stmts=[
-                let_src,
-                ForLoop(
-                    var_name=idx_name,
-                    iterable=range_expr,
-                    body=new_body,
-                    span=span,
-                ),
-            ],
-            span=span,
-        )
+        """Wrap ``inner`` in ``for clause.target in clause.iter``."""
+        loop = ForLoop(var_name=clause.target, iterable=clause.iter, body=inner, span=span)
+        return Block(stmts=[loop], span=span)
 
     def _lower_spawn(self, expr: SpawnExpr) -> Value:
-        """Lower spawn expression: `spawn Agent(args)`."""
-        args = [self._lower_expr(a) for a in expr.args]
-        agent_name = ""
-        if isinstance(expr.callee, Identifier):
-            agent_name = expr.callee.name
-
-        agent_ty = MIRType(TypeInfo(kind=TypeKind.AGENT, name=agent_name))
+        """Lower spawn expression: `spawn Agent()`."""
+        name = expr.callee.name if isinstance(expr.callee, Identifier) else ""
+        if name in self._module.pipes:
+            raise ValueError(f"spawning the pipe '{name}' is not supported yet")
+        if name not in self._agents:
+            raise ValueError(f"'spawn' requires an agent, got '{name}'")
+        if expr.args:
+            raise self._agent_unsupported(name, "spawn arguments")
+        agent_ty = MIRType(TypeInfo(kind=TypeKind.AGENT, name=name))
         dest = self._make_value(ty=agent_ty)
-        self._emit(AgentSpawn(dest=dest, agent_type=agent_ty, args=args))
+        self._emit(AgentSpawn(dest=dest, agent_type=agent_ty, args=[]))
         return dest
+
+    def _agent_channel(
+        self, expr: Expr, outputs: bool
+    ) -> tuple[Value, AgentDef, AgentInput | AgentOutput]:
+        """Lower ``agent.channel`` and find the channel among inputs or outputs."""
+        kind = "output" if outputs else "input"
+        if not isinstance(expr, FieldAccessExpr):
+            raise ValueError(f"expected an agent {kind} such as 'worker.{kind}'")
+        agent = self._lower_expr(expr.object)
+        agent_def = self._agent_of(agent)
+        if agent_def is None:
+            raise ValueError(f"'{expr.field_name}' is not a channel of an agent")
+        channels = agent_def.outputs if outputs else agent_def.inputs
+        for channel in channels:
+            if channel.name == expr.field_name:
+                return agent, agent_def, channel
+        raise ValueError(f"agent '{agent_def.name}' has no {kind} '{expr.field_name}'")
 
     def _lower_sync(self, expr: SyncExpr) -> Value:
         """Lower sync expression: `sync agent.output`."""
-        if isinstance(expr.expr, FieldAccessExpr):
-            agent = self._lower_expr(expr.expr.object)
-            channel = expr.expr.field_name
-            dest = self._make_value()
-            self._emit(AgentSync(dest=dest, agent=agent, channel=channel))
-            return dest
-        # Generic sync
-        val = self._lower_expr(expr.expr)
-        dest = self._make_value()
-        self._emit(AgentSync(dest=dest, agent=val, channel=""))
+        agent, agent_def, channel = self._agent_channel(expr.expr, outputs=True)
+        dest = self._make_value(ty=self._agent_channel_type(agent_def, channel.type_annotation))
+        self._emit(AgentSync(dest=dest, agent=agent, channel=channel.name))
         return dest
 
     def _lower_send(self, expr: SendExpr) -> Value:
         """Lower send expression: `agent.input <- value`."""
         val = self._lower_expr(expr.value)
-        if isinstance(expr.target, FieldAccessExpr):
-            agent = self._lower_expr(expr.target.object)
-            channel = expr.target.field_name
-            self._emit(AgentSend(agent=agent, channel=channel, val=val))
-        else:
-            target = self._lower_expr(expr.target)
-            self._emit(AgentSend(agent=target, channel="", val=val))
+        agent, _, channel = self._agent_channel(expr.target, outputs=False)
+        self._emit(AgentSend(agent=agent, channel=channel.name, val=val))
         dest = self._make_value(ty=mir_void())
         self._emit(Const(dest=dest, ty=mir_void(), value=None))
         return dest
@@ -5199,12 +5463,98 @@ class MIRLowerer:
         synthetic = ConstructExpr(name=struct_name, fields=full_fields)
         return self._lower_construct(synthetic)
 
+    def _lower_signal_get(self, signal: Value) -> Value:
+        args = signal.ty.type_info.args if signal.ty.kind == TypeKind.SIGNAL else []
+        dest = self._make_value(ty=MIRType(args[0]) if args else mir_unknown())
+        self._emit(SignalGet(dest=dest, signal=signal))
+        return dest
+
     def _lower_signal_expr(self, expr: SignalExpr) -> Value:
-        """Lower signal expression: `signal(value)`."""
+        """A signal handle carries the type of its separately stored payload."""
+        if expr.is_computed:
+            return self._lower_computed_signal(expr.value)
         init_val = self._lower_expr(expr.value)
-        sig_ty = MIRType(TypeInfo(kind=TypeKind.SIGNAL))
+        sig_ty = MIRType(TypeInfo(kind=TypeKind.SIGNAL, args=[init_val.ty.type_info]))
         dest = self._make_value(ty=sig_ty)
-        self._emit(SignalInit(dest=dest, signal_type=sig_ty, initial_val=init_val))
+        self._emit(SignalInit(dest=dest, signal_type=init_val.ty, initial_val=init_val))
+        return dest
+
+    def _lower_computed_signal(self, body: Block | Expr) -> Value:
+        """Lower a pure scalar expression to a typed helper over signal handles."""
+        if isinstance(body, Block):
+            if len(body.stmts) != 1 or not isinstance(body.stmts[0], ExprStmt):
+                raise ValueError("computed signals require one scalar expression")
+            body = body.stmts[0].expr
+
+        # The callback context is local to the enclosing stack frame. One
+        # creation site must own one context until the signal is dropped.
+        scalar = {TypeKind.INT: "Int", TypeKind.FLOAT: "Float", TypeKind.BOOL: "Bool"}
+        if self._loop_header_stack or (
+            self._fn and self._fn.return_type.kind not in (*scalar, TypeKind.VOID)
+        ):
+            raise ValueError("computed signals require a local, non-loop scalar or void function")
+
+        captures: dict[str, Value] = {}
+
+        def collect(node: Expr) -> None:
+            if isinstance(node, (IntLiteral, FloatLiteral, BoolLiteral)):
+                return
+            if isinstance(node, BinaryExpr):
+                collect(node.left)
+                collect(node.right)
+                return
+            if isinstance(node, UnaryExpr):
+                collect(node.operand)
+                return
+            if isinstance(node, FieldAccessExpr) and node.field_name == "value":
+                source = node.object
+            elif isinstance(node, MethodCallExpr) and node.method == "value" and not node.args:
+                source = node.object
+            else:
+                raise ValueError("computed signals support scalar operations on signal.value")
+            if isinstance(source, Identifier):
+                value = self._lookup_var(source.name)
+                if value is not None and value.ty.kind == TypeKind.SIGNAL:
+                    args = value.ty.type_info.args
+                    if args and args[0].kind in scalar:
+                        captures[source.name] = value
+                        return
+            raise ValueError("computed signals require Int, Float or Bool signal dependencies")
+
+        collect(body)
+        params = [
+            Param(
+                name=name,
+                type_annotation=GenericType(
+                    name="Signal", args=[NamedType(name=scalar[val.ty.type_info.args[0].kind])]
+                ),
+            )
+            for name, val in captures.items()
+        ]
+        helper_name = f"__mn_signal_expr_{len(self._module.functions)}"
+        while helper_name in self._fn_return_types:
+            helper_name += "_"
+        helper = self._lower_fn(
+            FnDef(
+                name=helper_name,
+                params=params,
+                body=Block(stmts=[ReturnStmt(value=body)]),
+            )
+        )
+        result = helper.blocks[-1].instructions[-1]
+        if not isinstance(result, Return) or not result.val or result.val.ty.kind not in scalar:
+            raise ValueError("computed signal result must be Int, Float or Bool")
+        helper.return_type = result.val.ty
+        sig_ty = MIRType(TypeInfo(kind=TypeKind.SIGNAL, args=[helper.return_type.type_info]))
+        dest = self._make_value(ty=sig_ty)
+        self._emit(
+            SignalComputed(
+                dest=dest,
+                compute_fn=helper.name,
+                deps=list(captures.values()),
+                val_size=1 if helper.return_type.kind == TypeKind.BOOL else 8,
+            )
+        )
         return dest
 
     def _lower_assign(self, expr: AssignExpr) -> Value:
@@ -5213,14 +5563,7 @@ class MIRLowerer:
 
         if isinstance(expr.target, Identifier):
             if expr.op != "=":
-                # Compound assignment: x += 1 → x = x + 1
-                old_val = self._lower_identifier(expr.target)
-                op_str = expr.op[:-1]  # "+=" → "+"
-                binop = _BINOP_MAP.get(op_str)
-                if binop is not None:
-                    result = self._make_value(ty=old_val.ty)
-                    self._emit(BinOp(dest=result, op=binop, lhs=old_val, rhs=val))
-                    val = result
+                val = self._lower_compound(expr.op, self._lower_identifier(expr.target), val)
 
             # Reuse the same variable name for mutable reassignment so that
             # the Python emitter produces correct code for loops. This breaks
@@ -5230,53 +5573,137 @@ class MIRLowerer:
             self._update_var(expr.target.name, new_val)
             return new_val
 
-        if isinstance(expr.target, FieldAccessExpr):
-            obj = self._lower_expr(expr.target.object)
-            # Signal .value assignment → emit SignalSet for reactivity
-            if expr.target.field_name == "value" and obj.ty.kind == TypeKind.SIGNAL:
-                self._emit(SignalSet(signal=obj, val=val))
-                return val
-            self._emit(FieldSet(obj=obj, field_name=expr.target.field_name, val=val))
+        if not isinstance(expr.target, (FieldAccessExpr, IndexExpr)):
+            return val
+        levels, steps = self._open_place(expr.target.object)
+        obj = levels[-1]
+
+        # Signal .value assignment → emit SignalSet for reactivity
+        if (
+            isinstance(expr.target, FieldAccessExpr)
+            and expr.target.field_name == "value"
+            and obj.ty.kind == TypeKind.SIGNAL
+        ):
+            # The runtime copies the original slot width. Do not pass an
+            # incompatible value, even when semantic checks are disabled.
+            args = obj.ty.type_info.args
+            if args and args[0].kind != val.ty.kind:
+                raise ValueError("signal assignment does not match its payload type")
+            if expr.op != "=" and val.ty.kind not in (TypeKind.INT, TypeKind.FLOAT):
+                raise ValueError("unsupported compound signal assignment")
+            if expr.op != "=":
+                val = self._lower_compound(expr.op, self._lower_signal_get(obj), val)
+            self._emit(SignalSet(signal=obj, val=val))
             return val
 
-        if isinstance(expr.target, IndexExpr):
-            from mapanare.ast_nodes import IndexItem as _II
-
-            obj = self._lower_expr(expr.target.object)
-            indices = []
-            for it in expr.target.indices:
-                if isinstance(it, _II) and it.kind == "scalar" and it.expr:
-                    indices.append(self._lower_expr(it.expr))
-                elif isinstance(it, Expr):
-                    indices.append(self._lower_expr(it))
+        if isinstance(expr.target, IndexExpr) and obj.ty.kind == TypeKind.TENSOR:
             # Tensor assignment: emit Call to __mn_tensor_set_*_nd (v4.43.0)
-            if obj.ty.kind == TypeKind.TENSOR:
-                self._lower_tensor_set(obj, indices, val)
-                return val
-            index = indices[0] if indices else self._make_value()
-            self._emit(IndexSet(obj=obj, index=index, val=val))
-            # Copy-in maps and owned lists keep caller ownership of inputs.
-            types = obj.ty.type_info.args
-            copying = (
-                obj.ty.kind == TypeKind.MAP
-                and len(types) == 2
-                and map_copies_inputs(types[0].kind, types[1].kind)
-            ) or (
-                obj.ty.kind == TypeKind.LIST
-                and len(types) >= 1
-                and list_copies_inputs(types[0].kind)
-            )
-            if not copying:
-                self._emit(Move(value=index))
-                self._emit(Move(value=val))
-            # Write back: if the list came from a struct field, the IndexSet
-            # only modifies a local copy.  Emit FieldSet to persist the change.
-            if isinstance(expr.target.object, FieldAccessExpr):
-                base = self._lower_expr(expr.target.object.object)
-                self._emit(FieldSet(obj=base, field_name=expr.target.object.field_name, val=obj))
+            indices = self._lower_scalar_indices(expr.target)
+            if expr.op != "=":
+                val = self._lower_compound(expr.op, self._lower_tensor_get(obj, indices), val)
+            self._lower_tensor_set(obj, indices, val)
             return val
 
+        step = self._lower_place_step(expr.target)
+        if expr.op != "=":
+            val = self._lower_compound(expr.op, self._load_place_step(obj, step), val)
+        self._store_place_step(obj, step, val)
+        self._write_back(levels, steps)
         return val
+
+    def _lower_compound(self, op: str, old: Value, val: Value) -> Value:
+        """The value that ``old op= val`` assigns."""
+        binop = _BINOP_MAP.get(op[:-1])
+        if binop is None:
+            raise ValueError(f"unsupported assignment operator {op!r}")
+        result = self._make_value(ty=old.ty)
+        self._emit(BinOp(dest=result, op=binop, lhs=old, rhs=val))
+        return result
+
+    # --- places ---
+    # `a.b[i].c = v` changes storage inside `a`. Containers are values here, so
+    # each level is read into a temporary, the innermost one is changed, and
+    # the levels are stored back outward. A step is a field name or an index.
+
+    def _lower_scalar_indices(self, expr: IndexExpr) -> list[Value]:
+        indices: list[Value] = []
+        for it in expr.indices:
+            if isinstance(it, IndexItem) and it.kind == "scalar" and it.expr:
+                indices.append(self._lower_expr(it.expr))
+            elif isinstance(it, Expr):
+                indices.append(self._lower_expr(it))
+        return indices
+
+    def _lower_place_step(self, expr: FieldAccessExpr | IndexExpr) -> str | Value:
+        if isinstance(expr, FieldAccessExpr):
+            return expr.field_name
+        indices = self._lower_scalar_indices(expr)
+        return indices[0] if indices else self._make_value()
+
+    def _open_place(self, expr: Expr) -> tuple[list[Value], list[str | Value]]:
+        """Read ``expr`` level by level; the last level is its own value."""
+        if isinstance(expr, FieldAccessExpr) or (
+            isinstance(expr, IndexExpr) and len(expr.indices) == 1
+        ):
+            levels, steps = self._open_place(expr.object)
+            kind = levels[-1].ty.kind
+            readable = kind != TypeKind.SIGNAL
+            if isinstance(expr, IndexExpr):
+                readable = kind in (TypeKind.LIST, TypeKind.MAP)
+            if readable:
+                step = self._lower_place_step(expr)
+                level = self._load_place_step(levels[-1], step)
+                if level.ty.kind == TypeKind.STRUCT:
+                    # The level is changed before it is stored back. It needs
+                    # references of its own until then.
+                    own = self._make_value(ty=level.ty)
+                    self._emit(Copy(dest=own, src=level))
+                    level = own
+                levels.append(level)
+                return levels, [*steps, step]
+        return [self._lower_expr(expr)], []
+
+    def _load_place_step(self, obj: Value, step: str | Value) -> Value:
+        if isinstance(step, str):
+            dest = self._make_value(ty=self._infer_field_type(obj.ty, step))
+            self._emit(FieldGet(dest=dest, obj=obj, field_name=step))
+            return dest
+        args = obj.ty.type_info.args
+        elem_ty = mir_unknown()
+        if obj.ty.kind == TypeKind.LIST and args:
+            elem_ty = MIRType(args[0])
+        elif obj.ty.kind == TypeKind.MAP and len(args) >= 2:
+            elem_ty = MIRType(args[1])
+        dest = self._make_value(ty=elem_ty)
+        self._emit(IndexGet(dest=dest, obj=obj, index=step))
+        return dest
+
+    def _store_place_step(self, obj: Value, step: str | Value, val: Value) -> None:
+        if isinstance(step, str):
+            self._emit(FieldSet(obj=obj, field_name=step, val=val))
+            return
+        self._emit(IndexSet(obj=obj, index=step, val=val))
+        # Copy-in maps and owned lists keep caller ownership of inputs.
+        types = obj.ty.type_info.args
+        copying = (
+            obj.ty.kind == TypeKind.MAP
+            and len(types) == 2
+            and map_copies_inputs(types[0].kind, types[1].kind)
+        ) or (
+            obj.ty.kind == TypeKind.LIST and len(types) >= 1 and list_copies_inputs(types[0].kind)
+        )
+        if not copying:
+            self._emit(Move(value=step))
+            self._emit(Move(value=val))
+
+    def _write_back(self, levels: list[Value], steps: list[str | Value]) -> None:
+        """Store changed inner levels into the levels they were read from."""
+        for k in reversed(range(len(steps))):
+            step, inner = steps[k], levels[k + 1]
+            if isinstance(step, str) and inner.ty.kind != TypeKind.STRUCT:
+                self._emit(FieldSet(obj=levels[k], field_name=step, val=inner, writeback=True))
+            else:
+                self._store_place_step(levels[k], step, inner)
 
     def _lower_if(self, expr: IfExpr) -> Value:
         """Lower if/else to basic blocks with Branch terminator.
@@ -5305,7 +5732,8 @@ class MIRLowerer:
         self._set_block(then_bb)
         then_val = self._lower_block(expr.then_block)
         then_exit_bb = self._block  # may have changed due to nested control flow
-        if not self._block_terminated():
+        then_continues = not self._block_terminated()
+        if then_continues:
             self._emit(Jump(target=merge_bb.label))
 
         # Else block
@@ -5316,7 +5744,8 @@ class MIRLowerer:
         elif isinstance(expr.else_block, IfExpr):
             else_val = self._lower_if(expr.else_block)
         else_exit_bb = self._block
-        if not self._block_terminated():
+        else_continues = not self._block_terminated()
+        if else_continues:
             self._emit(Jump(target=merge_bb.label))
 
         # Merge block with phi
@@ -5339,15 +5768,12 @@ class MIRLowerer:
             ):
                 phi_ty = self._fn.return_type
             result = self._make_value(ty=phi_ty, prefix="if_result")
-            self._emit(
-                Phi(
-                    dest=result,
-                    incoming=[
-                        (then_exit_bb.label, tv),
-                        (else_exit_bb.label, ev),
-                    ],
-                )
-            )
+            incoming = []
+            if then_continues:
+                incoming.append((then_exit_bb.label, tv))
+            if else_continues:
+                incoming.append((else_exit_bb.label, ev))
+            self._emit(Phi(dest=result, incoming=incoming))
             return result
 
         # Neither branch produced a value — this is a void if-statement.
@@ -5462,6 +5888,13 @@ class MIRLowerer:
             phi_ty = arm_results[0][1].ty
             if self._fn and self._fn.return_type.kind != TypeKind.VOID:
                 phi_ty = self._fn.return_type
+            # A path that no arm handles also gives a value.
+            given = {label for label, _ in arm_results}
+            assert self._fn is not None
+            for bb in self._fn.blocks:
+                if bb.instructions and bb.label not in given:
+                    if merge_bb.label in successors(bb.instructions[-1]):
+                        arm_results.append((bb.label, Value(name="zeroinitializer", ty=phi_ty)))
             result = self._make_value(ty=phi_ty, prefix="match_result")
             self._emit(Phi(dest=result, incoming=arm_results))
             return result

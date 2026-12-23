@@ -24,6 +24,73 @@ pytest_plugins = ["tests.integration.test_map_return_ownership"]
 ROOT = Path(__file__).resolve().parents[2]
 
 CASES = {
+    # A second list takes the parameter over the native by-reference limit.
+    # Appending to either kind of parameter must preserve the caller's view.
+    **{
+        f"parameter-push-{mode}": (
+            f"""
+struct Buffer:
+    lines: List<String>
+    {field}
+
+fn append(buf: Buffer, text: String) -> Buffer:
+    buf.lines.push(text)
+    return buf
+
+fn main():
+    let lines: List<String> = ["start"]
+    let initial: Buffer = new Buffer {{ lines: lines{initializer} }}
+    let one: Buffer = append(initial, "first")
+    let two: Buffer = append(one, "second")
+    print(len(initial.lines))
+    print(one.lines[1])
+    print(two.lines[2])
+""",
+            "1\nfirst\nsecond\n",
+        )
+        for mode, field, initializer in [
+            ("value", "", ""),
+            ("reference", "other: List<String>", ", other: lines"),
+        ]
+    },
+    # Same extract, mutate, replace, writeback sequence used by emit_instr.
+    "block-writeback": (
+        """
+struct Block:
+    label: String
+    steps: List<String>
+
+struct State:
+    blocks: List<Block>
+
+fn append_step(input: State, text: String) -> State:
+    let mut updated: State = input
+    let block: Block = input.blocks[0]
+    let mut steps: List<String> = block.steps
+    steps.push(text)
+    let changed: Block = new Block { label: block.label, steps: steps }
+    let mut blocks: List<Block> = updated.blocks
+    blocks[0] = changed
+    updated.blocks = blocks
+    return updated
+
+fn main():
+    let steps: List<String> = []
+    let first: Block = new Block { label: "entry", steps: steps }
+    let mut items: List<Block> = []
+    items.push(first)
+    let initial: State = new State { blocks: items }
+    let one: State = append_step(initial, "first")
+    let two: State = append_step(one, "second")
+    let a: Block = initial.blocks[0]
+    let b: Block = one.blocks[0]
+    let c: Block = two.blocks[0]
+    print(len(a.steps))
+    print(len(b.steps))
+    print(len(c.steps))
+""",
+        "0\n1\n2\n",
+    ),
     "string-loop": (
         """
 fn score() -> Int:
@@ -527,19 +594,344 @@ fn main():
 """,
         "4890\n",
     ),
+    # Assigning or appending to a part of a part, with and without an operator.
+    "nested-places": (
+        """
+struct Item:
+    n: Int
+    name: String
+    tags: List<String>
+
+struct Box:
+    item: Item
+    items: List<Item>
+
+fn make(i: Int) -> Item = new Item { n: i, name: "p" + str(i), tags: ["t" + str(i)] }
+
+fn main():
+    let mut p = make(1)
+    p.n += 4
+    p.n *= 2
+    p.name += "x"
+    print(str(p.n) + " " + p.name)
+    let mut xs: List<Int> = [1, 2, 3]
+    xs[1] += 10
+    xs[2] -= 1
+    print(str(xs[0]) + " " + str(xs[1]) + " " + str(xs[2]))
+    let mut m: Map<String, Int> = #{"a": 1}
+    m["a"] += 5
+    print(m["a"])
+    let mut b = new Box { item: make(2), items: [make(3), make(4)] }
+    b.item.n = 20
+    b.item.n += 1
+    b.items[1].n = 40
+    b.items[1].n += 2
+    print(str(b.item.n) + " " + str(b.items[1].n) + " " + str(b.items[0].n))
+    b.item.name = "new" + str(b.item.n)
+    b.items[0].name = "first" + str(b.item.n)
+    print(b.item.name + " " + b.items[0].name)
+    for i in 0..20:
+        b.items[1].tags.push("pushed" + str(i))
+        b.item.tags.push("more" + str(i))
+    print(str(len(b.items[1].tags)) + " " + b.items[1].tags[20])
+    print(str(len(b.item.tags)) + " " + b.item.tags[20])
+    let mut g: List<List<Int>> = [[1], [2]]
+    g[0].push(5)
+    g[1][0] = 9
+    g[1][0] += 1
+    print(str(len(g[0])) + " " + str(g[0][1]) + " " + str(g[1][0]))
+    let mut names: List<List<String>> = [["a" + str(1)], ["b" + str(2)]]
+    names[0].push("c" + str(3))
+    names[1][0] = "d" + str(4)
+    names[1][0] += "!"
+    print(names[0][1] + " " + names[1][0])
+""",
+        "10 p1x\n1 12 2\n6\n21 42 3\nnew21 first21\n21 pushed19\n21 more19\n2 5 10\nc3 d4!\n",
+    ),
 }
+
+# Assigning an element of a list parameter changes the caller's list. Growing,
+# reassigning or setting a field of the parameter changes only the copy.
+WRITES_THROUGH_PARAMETERS = (
+    """
+struct Bag:
+    items: List<String>
+    rows: List<List<String>>
+    n: Int
+
+impl Bag:
+    fn rename(self, i: Int, to: String):
+        self.items[i] = to
+    fn bumped(self) -> Bag:
+        self.n = self.n + 1
+        self.items[0] = "own"
+        return self
+
+fn s(n: Int) -> String = "s" + str(n)
+
+fn put(xs: List<String>, i: Int, v: String):
+    xs[i] = v
+
+// The second argument is read from the list being written.
+fn put_then_show(xs: List<String>, v: String, n: Int) -> String:
+    xs[0] = s(n)
+    xs[1] = s(n + 1)
+    return v
+
+// Both parameters can be the same list.
+fn cross(a: List<String>, b: List<String>) -> String:
+    let first = b[0]
+    a[0] = s(50)
+    return first + b[0]
+
+fn both(a: List<String>, b: List<String>):
+    a[0] = "a" + s(1)
+    b[0] = "b" + s(2)
+
+fn swap(xs: List<String>, i: Int, j: Int):
+    let t = xs[i]
+    xs[i] = xs[j]
+    xs[j] = t
+
+fn reverse(xs: List<String>):
+    for i in 0..len(xs) / 2:
+        swap(xs, i, len(xs) - 1 - i)
+
+fn sort_down(xs: List<String>, lo: Int, hi: Int):
+    if lo >= hi: return
+    let pivot = xs[hi]
+    let mut at = lo
+    for i in lo..hi:
+        if xs[i] > pivot:
+            swap(xs, i, at)
+            at = at + 1
+    swap(xs, at, hi)
+    sort_down(xs, lo, at - 1)
+    sort_down(xs, at + 1, hi)
+
+fn grow(xs: List<String>) -> List<String>:
+    xs[0] = "grown"
+    xs.push("more")
+    return xs
+
+fn set_row(rows: List<List<String>>, i: Int):
+    rows[i][0] = s(i + 70)
+
+fn into_bag(b: Bag, rows: List<List<String>>):
+    b.rows[0] = rows[1]
+    put(b.items, 1, b.items[0])
+
+fn over(xs: List<String>) -> Int:
+    let mut seen = 0
+    for x in xs:
+        xs[len(xs) - 1] = "late" + str(seen)
+        seen = seen + len(x)
+    return seen
+
+fn show(label: String, xs: List<String>):
+    let mut out = label + ":"
+    for x in xs:
+        out = out + " " + x
+    print(out)
+
+fn count_down(xs: List<Int>, n: Int):
+    if n == 0: return
+    xs[0] = xs[0] + n
+    count_down(xs, n - 1)
+
+fn opt(o: Option<List<String>>) -> Int:
+    match o:
+        Some(xs) =>:
+            put(xs, 0, s(9))
+            return len(xs[0])
+        None => return 0
+    return 0
+
+fn main():
+    for round in 0..3:
+        let mut a: List<String> = [s(1), s(2), s(3)]
+        let keep = a
+        put(a, 1, s(20))
+        show("put", a)
+        show("keep", keep)
+        print(put_then_show(a, a[0], 30) + " " + put_then_show(a, a[1], 40))
+        show("after", a)
+        print("cross " + cross(a, a))
+        both(a, a)
+        show("both", a)
+        reverse(a)
+        show("reverse", a)
+        let mut big: List<String> = []
+        for i in 0..20:
+            big.push(s((i * 7) % 20 + 10))
+        let before = big
+        sort_down(big, 0, len(big) - 1)
+        show("sorted", big)
+        show("before", before)
+        let g = grow(a)
+        show("grow", g)
+        show("a", a)
+        let mut rows: List<List<String>> = [[s(1)], [s(2)], [s(3)]]
+        let old = rows
+        set_row(rows, 1)
+        show("row", rows[1])
+        show("old row", old[1])
+        put(rows[2], 0, "deep")
+        show("deep", rows[2])
+        show("old deep", old[2])
+        let mut bag = new Bag { items: a, rows: rows, n: 0 }
+        bag.rename(0, "renamed")
+        into_bag(bag, bag.rows)
+        show("bag", bag.items)
+        show("bag rows", bag.rows[0])
+        show("a", a)
+        let other = bag.bumped()
+        print(str(bag.n) + " " + str(other.n) + " " + bag.items[0] + " " + other.items[0])
+        print("over " + str(over(a)))
+        show("a", a)
+        put([s(5), s(6)], 0, s(7))
+        let mut nums: List<Int> = [0]
+        count_down(nums, 100)
+        print(str(nums[0]))
+        let o: Option<List<String>> = Some(a)
+        print(str(opt(o)))
+        show("a", a)
+        let mut table: Map<String, List<String>> = #{"k": a}
+        put(table["k"], 0, "in map")
+        show("map", table["k"])
+""",
+    """
+put: s1 s20 s3
+keep: s1 s2 s3
+s1 s31
+after: s40 s41 s3
+cross s40s40
+both: as1 s41 s3
+reverse: s3 s41 as1
+sorted: s29 s28 s27 s26 s25 s24 s23 s22 s21 s20 s19 s18 s17 s16 s15 s14 s13 s12 s11 s10
+before: s10 s17 s24 s11 s18 s25 s12 s19 s26 s13 s20 s27 s14 s21 s28 s15 s22 s29 s16 s23
+grow: grown s41 as1 more
+a: s3 s41 as1
+row: s71
+old row: s2
+deep: deep
+old deep: s3
+bag: renamed renamed as1
+bag rows: s71
+a: s3 s41 as1
+0 1 renamed own
+over 8
+a: s3 s41 late5
+5050
+2
+a: s3 s41 late5
+map: s3 s41 late5
+put: s1 s20 s3
+keep: s1 s2 s3
+s1 s31
+after: s40 s41 s3
+cross s40s40
+both: as1 s41 s3
+reverse: s3 s41 as1
+sorted: s29 s28 s27 s26 s25 s24 s23 s22 s21 s20 s19 s18 s17 s16 s15 s14 s13 s12 s11 s10
+before: s10 s17 s24 s11 s18 s25 s12 s19 s26 s13 s20 s27 s14 s21 s28 s15 s22 s29 s16 s23
+grow: grown s41 as1 more
+a: s3 s41 as1
+row: s71
+old row: s2
+deep: deep
+old deep: s3
+bag: renamed renamed as1
+bag rows: s71
+a: s3 s41 as1
+0 1 renamed own
+over 8
+a: s3 s41 late5
+5050
+2
+a: s3 s41 late5
+map: s3 s41 late5
+put: s1 s20 s3
+keep: s1 s2 s3
+s1 s31
+after: s40 s41 s3
+cross s40s40
+both: as1 s41 s3
+reverse: s3 s41 as1
+sorted: s29 s28 s27 s26 s25 s24 s23 s22 s21 s20 s19 s18 s17 s16 s15 s14 s13 s12 s11 s10
+before: s10 s17 s24 s11 s18 s25 s12 s19 s26 s13 s20 s27 s14 s21 s28 s15 s22 s29 s16 s23
+grow: grown s41 as1 more
+a: s3 s41 as1
+row: s71
+old row: s2
+deep: deep
+old deep: s3
+bag: renamed renamed as1
+bag rows: s71
+a: s3 s41 as1
+0 1 renamed own
+over 8
+a: s3 s41 late5
+5050
+2
+a: s3 s41 late5
+map: s3 s41 late5
+""".lstrip(),
+)
+
+# The Python backend gives a struct argument's references away at each call and
+# never releases them when it cannot prove that the callee only reads them.
+BOOTSTRAP_LEAKS = {"parameter-push-value", "parameter-push-reference", "block-writeback"}
 
 
 @pytest.mark.parametrize("case", CASES)
 @pytest.mark.parametrize("backend", ["bootstrap", "native"])
 @pytest.mark.parametrize("opt", ["-O0", "-O2"])
 def test_nested_containers(
-    case: str, backend: str, opt: str, instrumented_core: Path, tmp_path: Path
+    case: str,
+    backend: str,
+    opt: str,
+    instrumented_core: Path,
+    tmp_path: Path,
+    request: pytest.FixtureRequest,
 ) -> None:
-    clang = shutil.which("clang")
-    if sys.platform != "linux" or not clang:
+    if sys.platform != "linux" or not shutil.which("clang"):
         pytest.skip("requires Linux/WSL and clang")
     source, expected = CASES[case]
+    if backend == "bootstrap" and case in BOOTSTRAP_LEAKS:
+        request.applymarker(
+            pytest.mark.xfail(strict=True, reason="v5.54.2: unproven arguments leak")
+        )
+    _check(source, expected, backend, opt, instrumented_core, tmp_path)
+
+
+@pytest.mark.parametrize(
+    "backend",
+    [
+        "native",
+        # The Python backend keeps a parameter write inside the callee at -O0,
+        # and at -O2 copy propagation lets it reach an earlier `let` copy too.
+        pytest.param(
+            "bootstrap",
+            marks=pytest.mark.xfail(strict=True, reason="v5.54.2: Python list parameters diverge"),
+        ),
+    ],
+)
+@pytest.mark.parametrize("opt", ["-O0", "-O2"])
+def test_writes_through_parameters(
+    opt: str, backend: str, instrumented_core: Path, tmp_path: Path
+) -> None:
+    if sys.platform != "linux" or not shutil.which("clang"):
+        pytest.skip("requires Linux/WSL and clang")
+    source, expected = WRITES_THROUGH_PARAMETERS
+    _check(source, expected, backend, opt, instrumented_core, tmp_path)
+
+
+def _check(
+    source: str, expected: str, backend: str, opt: str, instrumented_core: Path, tmp_path: Path
+) -> None:
+    clang = shutil.which("clang")
+    assert clang
     path = tmp_path / "nested.mn"
     path.write_text(source)
     if backend == "native":

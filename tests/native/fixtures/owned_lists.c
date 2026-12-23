@@ -155,11 +155,48 @@ static void nested(int reverse) {
     drop_row(&popped);
 }
 
+static void shared_prefix_case(int reverse) {
+    MnList a = strings();
+    while (a.len < 10) __mn_list_push(&a, __mn_list_get(&a, 0));
+    MnList b = __mn_list_clone(&a);
+    __mn_list_push(&b, __mn_list_get(&b, 2));
+    assert(a.len == 10 && b.len == 11 && a.data == b.data);
+    MnList c = __mn_list_clone(&a);
+    __mn_list_push(&c, __mn_list_get(&c, 0));
+    assert(c.data != b.data);
+    expect(&c, 10, "owned");
+    expect(&b, 10, "literal");
+    __mn_list_set(&c, 0, __mn_list_get(&c, 2));
+    expect(&a, 0, "owned");
+    __mn_list_clear(&c);
+    __mn_list_free(&c);
+    if (reverse) {
+        __mn_list_free(&b);
+        /* A shorter final owner can reclaim and reuse the old suffix. */
+        __mn_list_push(&a, __mn_list_get(&a, 0));
+        expect(&a, 10, "owned");
+        MnString popped;
+        assert(__mn_list_pop(&a, &popped) == 0);
+        __mn_str_free_v(popped);
+        b = __mn_list_clone(&a);
+        __mn_list_push(&b, __mn_list_get(&b, 2));
+        __mn_list_free(&b);
+        __mn_list_free(&a);
+    } else {
+        __mn_list_free(&a);
+        while (b.len < 33) __mn_list_push(&b, __mn_list_get(&b, 10));
+        expect(&b, 32, "literal");
+        __mn_list_free(&b);
+    }
+}
+
 int main(int argc, char **argv) {
     if (argc != 3) return 2;
     int mode = atoi(argv[1]), reverse = atoi(argv[2]);
     if (mode == 11) {
         MnList a = strings(), b = __mn_list_str_new();
+        MnString raw = {.data = "raw", .len = 3, .is_heap = 0};
+        __mn_list_push(&b, &raw); /* an allocated raw list has no policy */
         (void)__mn_list_concat(&a, &b); /* incompatible policies must abort */
         return 3;
     }
@@ -167,6 +204,7 @@ int main(int argc, char **argv) {
         if (mode <= 8) string_case(mode, reverse);
         else if (mode == 9) callbacks();
         else if (mode == 10) nested(reverse);
+        else if (mode == 12) shared_prefix_case(reverse);
         else return 2;
     }
     puts("ok");

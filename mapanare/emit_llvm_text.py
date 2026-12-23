@@ -11,6 +11,7 @@ import struct as pystruct
 from typing import Any
 
 from mapanare.abi import classify_return  # v4.149.0 E5
+from mapanare.agent_ownership import agent_borrowing_params, local_agents
 from mapanare.borrow import function_borrows_arguments
 from mapanare.container_policy import list_copies_inputs, list_owned_constructor, map_copies_inputs
 from mapanare.list_ownership import owned_list_factories
@@ -50,7 +51,6 @@ from mapanare.mir import (
     MapInit,
     MIRFunction,
     MIRModule,
-    MIRPipeInfo,
     MIRType,
     Move,
     Phi,
@@ -75,6 +75,7 @@ from mapanare.mir import (
     WrapNone,
     WrapOk,
     WrapSome,
+    successors,
 )
 from mapanare.range_ownership import private_range_results
 from mapanare.types import TypeInfo, TypeKind
@@ -150,7 +151,60 @@ def _talign(ty: str) -> int:
     return 8
 
 
-def _list_copy_in(ty) -> bool:
+def _loop_blocks(fn: MIRFunction) -> set[str]:
+    """Labels of the blocks that can run more than once in one call.
+
+    These are the blocks in a cycle of the control-flow graph (a strongly
+    connected component with an edge back into itself), found with an
+    iterative Tarjan walk.
+    """
+    succ: dict[str, list[str]] = {}
+    for bb in fn.blocks:
+        succ[bb.label] = [s for inst in bb.instructions for s in successors(inst)]
+    index: dict[str, int] = {}
+    low: dict[str, int] = {}
+    stack: list[str] = []
+    on_stack: set[str] = set()
+    result: set[str] = set()
+    for root in succ:
+        if root in index:
+            continue
+        index[root] = low[root] = len(index)
+        stack.append(root)
+        on_stack.add(root)
+        work = [(root, iter(succ[root]))]
+        while work:
+            node, edges = work[-1]
+            for nxt in edges:
+                if nxt not in succ:
+                    continue
+                if nxt not in index:
+                    index[nxt] = low[nxt] = len(index)
+                    stack.append(nxt)
+                    on_stack.add(nxt)
+                    work.append((nxt, iter(succ[nxt])))
+                    break
+                if nxt in on_stack:
+                    low[node] = min(low[node], index[nxt])
+            else:
+                work.pop()
+                if work:
+                    parent = work[-1][0]
+                    low[parent] = min(low[parent], low[node])
+                if low[node] == index[node]:
+                    component = []
+                    while True:
+                        member = stack.pop()
+                        on_stack.discard(member)
+                        component.append(member)
+                        if member == node:
+                            break
+                    if len(component) > 1 or node in succ[node]:
+                        result.update(component)
+    return result
+
+
+def _list_copy_in(ty: MIRType) -> bool:
     """Whether lists of this MIR type copy pushed elements (owned policy)."""
     args = getattr(getattr(ty, "type_info", None), "args", None) or []
     return len(args) > 0 and list_copies_inputs(args[0].kind)
@@ -548,6 +602,7 @@ _RUNTIME_FN_SIGS: dict[str, tuple[str, list[str]]] = {
     "__mn_tmpfile_path": (STR, [STR]),
     "__mn_temp_path": (STR, [STR]),
     # String I/O.
+    "__mn_panic": (VOID, [STR]),
     "__mn_str_eprint": (VOID, [STR]),
     "__mn_str_eprintln": (VOID, [STR]),
     "__mn_str_print": (VOID, [STR]),
@@ -617,6 +672,9 @@ class LLVMTextEmitter:
         self._declared: set[str] = set()
         # globals
         self._globals: list[str] = []
+        self._agent_labels: set[str] = set()
+        # Stream callback wrappers: wrapper name -> (operation, function).
+        self._stream_thunks: dict[str, tuple[str, str]] = {}
         self._strc = 0
         self._fmts: dict[str, str] = {}
         # per-function (reset each time)
@@ -981,6 +1039,8 @@ class LLVMTextEmitter:
                 [self._rty(p.ty) for p in f.params],
                 False,
             )
+        for aname in mir.agents:
+            self._sigs[f"__mn_step_{aname}"] = (PTR, [PTR, PTR], False)
         # 4) DWARF metadata (v4.63.0) — emit compile unit + subprograms BEFORE bodies
         if self._debug_enabled:
             source_file = getattr(mir, "source_file", self._name + ".mn")
@@ -999,17 +1059,18 @@ class LLVMTextEmitter:
         self._borrowing_fns = {f.name for f in mir.functions if function_borrows_arguments(f)}
         self._owned_map_factories = owned_map_factories(mir.functions)
         self._owned_list_factories = owned_list_factories(mir.functions)
+        self._agent_borrowing = agent_borrowing_params(mir.functions)
         # 5) emit bodies
         fns: list[str] = []
         for f in mir.functions:
             if f.blocks:
                 fns.append(self._emit_fn(f))
-        # 6) agent wrappers
-        for aname, ainfo in mir.agents.items():
-            fns.append(self._emit_agent_wrap(aname, ainfo))
-        # 7) pipe defs
-        for pname, pinfo in mir.pipes.items():
-            fns.append(self._emit_pipe(pname, pinfo))
+        # 6) agent step functions (pipes cannot be spawned yet, so they emit nothing)
+        for aname in mir.agents:
+            fns.append(self._emit_agent_step(aname))
+        # 7) wrappers that let the stream engine call stream callbacks
+        for thunk, (op, target) in self._stream_thunks.items():
+            fns.append(self._emit_stream_thunk(thunk, op, target))
         # 8a) coroutine intrinsic declarations (v4.70.0)
         self._module_has_async = any(f.is_async for f in mir.functions if f.blocks)
         if self._module_has_async:
@@ -1129,7 +1190,9 @@ class LLVMTextEmitter:
             return MN_VALUE
         if k == TypeKind.TENSOR:
             return PTR  # opaque pointer to mapanare_tensor_t
-        if k in (TypeKind.AGENT, TypeKind.SIGNAL, TypeKind.STREAM, TypeKind.CHANNEL, TypeKind.FN):
+        if k == TypeKind.FN:
+            return CLOS  # code and environment
+        if k in (TypeKind.AGENT, TypeKind.SIGNAL, TypeKind.STREAM, TypeKind.CHANNEL):
             return PTR
         nm = mt.type_info.name
         if nm:
@@ -1851,6 +1914,7 @@ class LLVMTextEmitter:
         self._ent.append(f"  store {{ptr, i64}} zeroinitializer, ptr {slot}")
         # v5.4.3 — Rt.03: free-before-store inside loop bodies.
         if self._loop_depth > 0:
+            self._ensure("__mn_str_free", VOID, [STR])
             prev = self._f("prev_str")
             self._L(f"{prev} = load {{ptr, i64}}, ptr {slot}")
             self._L(f"call void @__mn_str_free({{ptr, i64}} {prev})")
@@ -1888,6 +1952,7 @@ class LLVMTextEmitter:
         self._ent.append(f"  store {{ptr, ptr}} zeroinitializer, ptr {slot}")
         # v5.4.3 — free the env ptr only; fn ptr is code, no free.
         if self._loop_depth > 0:
+            self._ensure("free", VOID, [PTR])
             prev = self._f("prev_clos")
             env_prev = self._f("prev_clos_env")
             self._L(f"{prev} = load {{ptr, ptr}}, ptr {slot}")
@@ -1903,6 +1968,7 @@ class LLVMTextEmitter:
         self._ent.append(f"  store ptr null, ptr {slot}")
         # v5.4.3 — free-before-store inside loop bodies. @free(null) no-ops.
         if self._loop_depth > 0:
+            self._ensure("free", VOID, [PTR])
             prev = self._f("prev_box")
             self._L(f"{prev} = load ptr, ptr {slot}")
             self._L(f"call void @free(ptr {prev})")
@@ -1978,7 +2044,7 @@ class LLVMTextEmitter:
             TypeKind.LIST: self._owned_struct_list_fields,
             TypeKind.MAP: self._owned_struct_map_fields,
         }[kind](name)
-        paths = [(index,) for index in direct]
+        paths: list[tuple[int, ...]] = [(index,) for index in direct]
         llvm_fields = self._structs.get(name, ())
         for index, field_type in self._struct_mir_types.get(name, {}).items():
             if field_type.kind == TypeKind.STRUCT and field_type.type_info.name:
@@ -2093,6 +2159,60 @@ class LLVMTextEmitter:
             self._L(f"call void @__mn_list_free(ptr {slot})")
             self._L(f"store {LIST} {field}, ptr {slot}")
 
+    def _has_nested_owners(self, name: str, index: int) -> bool:
+        """Whether variable ``name`` owns anything inside struct field ``index``."""
+        return any(
+            len(path) > 1 and path[0] == index
+            for owners in (
+                self._struct_string_owners,
+                self._struct_list_owners,
+                self._struct_map_owners,
+            )
+            for path, _ in owners.get(name, ())
+        )
+
+    def _own_struct_field(self, name: str, index: int, value: str, ty: str) -> str:
+        """Give ``name`` references to everything inside its new field value."""
+        for path, slot in self._struct_string_owners.get(name, ()):
+            if len(path) < 2 or path[0] != index or self._llvm_path_type(ty, path[1:]) != STR:
+                continue
+            leaf = self._f("field.string")
+            self._L(f"{leaf} = extractvalue {ty} {value}, {self._struct_path(path[1:])}")
+            copied = self._rt("__mn_str_copy", STR, [STR], [(leaf, STR)])
+            updated = self._f("field.string.copy")
+            self._L(
+                f"{updated} = insertvalue {ty} {value}, {STR} {copied}, "
+                f"{self._struct_path(path[1:])}"
+            )
+            value = updated
+            previous = self._f("field.string.previous")
+            self._L(f"{previous} = load {STR}, ptr {slot}")
+            self._rt("__mn_str_free", VOID, [STR], [(previous, STR)])
+            self._L(f"store {STR} {copied}, ptr {slot}")
+        for path, slot in self._struct_list_owners.get(name, ()):
+            if len(path) < 2 or path[0] != index or self._llvm_path_type(ty, path[1:]) != LIST:
+                continue
+            leaf = self._f("field.list")
+            self._L(f"{leaf} = extractvalue {ty} {value}, {self._struct_path(path[1:])}")
+            held = self._alloca(LIST, "field.list.keep")
+            self._L(f"store {LIST} {leaf}, ptr {held}")
+            self._ensure("__mn_list_retain", VOID, [PTR])
+            self._L(f"call void @__mn_list_retain(ptr {held})")
+            self._ensure("__mn_list_free", VOID, [PTR])
+            self._L(f"call void @__mn_list_free(ptr {slot})")
+            self._L(f"store {LIST} {leaf}, ptr {slot}")
+        for path, slot in self._struct_map_owners.get(name, ()):
+            if len(path) < 2 or path[0] != index or self._llvm_path_type(ty, path[1:]) != PTR:
+                continue
+            leaf = self._f("field.map")
+            self._L(f"{leaf} = extractvalue {ty} {value}, {self._struct_path(path[1:])}")
+            self._rt("__mn_map_retain", PTR, [PTR], [(leaf, PTR)])
+            previous = self._f("field.map.previous")
+            self._L(f"{previous} = load ptr, ptr {slot}")
+            self._rt("__mn_map_free_deep", VOID, [PTR], [(previous, PTR)])
+            self._L(f"store ptr {leaf}, ptr {slot}")
+        return value
+
     def _copy_struct_resource_fields(self, ty: MIRType, value: str, llvm_type: str) -> str:
         """Give a boxed enum payload independent owners for struct leaves."""
         name = self._res_struct(ty.type_info.name)
@@ -2131,6 +2251,7 @@ class LLVMTextEmitter:
         # them even when the function owns no other tracked resource.
         self._emit_drop_glue_map_iterators()
         self._emit_drop_glue_ranges()
+        self._emit_drop_glue_agents()
         has_any = (
             (self._local_strings)
             or (self._local_closures)
@@ -2181,6 +2302,7 @@ class LLVMTextEmitter:
                 self._rt("__mn_map_free_deep", VOID, [PTR], [(previous, PTR)])
         if self._map_vars:
             self._ensure("__mn_map_free_deep", VOID, [PTR])
+        assert self._fn is not None
         self._emit_drop_glue_maps(ret_val if self._fn.return_type.kind == TypeKind.MAP else None)
         if self._signal_vars:
             self._ensure("__mn_signal_free", VOID, [PTR])
@@ -2536,7 +2658,8 @@ class LLVMTextEmitter:
         For each signal_var, resolves the alloca, loads the ptr, and
         calls __mn_signal_free.
         """
-        for var_name in self._signal_vars:
+        # A computed signal unsubscribes through its dependencies on drop.
+        for var_name in reversed(self._signal_vars):
             alloc_info = None
             for k in (var_name, var_name.lstrip("%"), "%" + var_name.lstrip("%")):
                 if k in self._alloc:
@@ -2760,7 +2883,9 @@ class LLVMTextEmitter:
                         # consequence of the bogus memory(none) attribute never
                         # surfaced. Per-test main wrappers (At.1) call test
                         # functions directly, exposing the gap.
-                        if isinstance(inst, Assert):
+                        if isinstance(inst, Assert) or (
+                            isinstance(inst, BinOp) and inst.has_side_effects
+                        ):
                             is_pure = False
                             break
                     if not is_pure:
@@ -2816,7 +2941,7 @@ class LLVMTextEmitter:
             self._ent.append(f"  store ptr null, ptr {slot}")
             self._range_owners[name] = slot
         self._loop_map_owners: dict[str, str] = {}
-        factories = getattr(self, "_owned_map_factories", set())
+        factories: set[str] = getattr(self, "_owned_map_factories", set())
         recycled = recyclable_map_results(fn, factories)
         self._shared_map_owners: dict[str, str] = {}
         for name in sorted(shared_map_aliases(fn, factories, recycled)):
@@ -2861,6 +2986,8 @@ class LLVMTextEmitter:
                     callee = inst.fn_name.lstrip("%")
                     if callee == "__map_iter_next" or callee in self._owned_string_returns:
                         dest_name = inst.dest.name
+                elif isinstance(inst, AgentSync) and inst.dest.ty.kind == TypeKind.STRING:
+                    dest_name = inst.dest.name
                 if dest_name and dest_name not in self._map_view_owners:
                     copied.add(dest_name)
         for name in sorted(copied):
@@ -2880,6 +3007,13 @@ class LLVMTextEmitter:
         self._signal_vars = []
         self._stream_vars = []
         self._tensor_vars = []
+        # Agents spawned here that cannot outlive the call. Each is released
+        # when the function returns, or when its spawn runs again in a loop.
+        self._agent_slots: dict[str, str] = {}
+        for name in sorted(local_agents(fn, getattr(self, "_agent_borrowing", {}))):
+            slot = self._alloca(PTR, "agent")
+            self._ent.append(f"  store ptr null, ptr {slot}")
+            self._agent_slots[name] = slot
         self._loop_depth = 0
         self._struct_list_owners: dict[str, list[tuple[tuple[int, ...], str]]] = {}
         self._struct_string_owners: dict[str, list[tuple[tuple[int, ...], str]]] = {}
@@ -3126,13 +3260,17 @@ class LLVMTextEmitter:
 
         # emit blocks
         block_tails: dict[str, str] = {}
+        in_loop = _loop_blocks(fn)
         for bb in fn.blocks:
             self._cb = bb.label
             self._blk[bb.label] = []
             # v5.4.3 — track loop-body nesting so _track_string /
             # _track_boxed / _track_closure prepend a free-before-store
-            # when their call site is inside a for/while body.
-            bumped = bb.label.startswith(("for_body", "while_body", "mapfor_body"))
+            # when their call site can run again in the same call. Labels
+            # alone missed blocks after an if or match inside a loop body.
+            bumped = bb.label in in_loop or bb.label.startswith(
+                ("for_body", "while_body", "mapfor_body")
+            )
             if bumped:
                 self._loop_depth += 1
             for inst in bb.instructions:
@@ -3156,9 +3294,11 @@ class LLVMTextEmitter:
                     shared_edges.setdefault((tail, target), []).append((name, addr, value))
                 continue
             for plbl, val in incoming:
-                if plbl not in self._blk:
+                if plbl not in block_tails:
                     continue
-                lines = self._blk[plbl]
+                # An instruction may have split the block (an inline bounds
+                # check does), so the edge leaves from its last piece.
+                lines = self._blk[block_tails[plbl]]
                 ins: list[str] = []
                 done = False
                 for k in (val.name, val.name.lstrip("%"), "%" + val.name.lstrip("%")):
@@ -3264,16 +3404,15 @@ class LLVMTextEmitter:
         lk = "internal " if (not fn.is_public and fn.name != "main") else ""
         # v4.83.0: nounwind on all user-defined functions — Mapanare has no
         # exception mechanism, so LLVM can assume no unwind paths.
-        # v4.84.0: willreturn — all Mapanare functions terminate (infinite
-        # recursion/loops are UB). This enables LICM to hoist calls out
-        # of loops and DSE to eliminate dead stores before calls.
+        # A scalar signature and purity do not prove termination. Loops,
+        # recursive calls and checked arithmetic can all prevent a return.
         # v4.146.0 E2: pure functions additionally get `memory(none) nofree
         # nosync` — tells LLVM no externally-visible memory effects, enabling
         # earlier interprocedural optimizations.  Purity is precomputed via
         # fixed-point iteration in ``_compute_pure_fns``.
-        fn_attrs = " nounwind willreturn"
+        fn_attrs = " nounwind"
         if fn.name in self._pure_fns:
-            fn_attrs = " nofree nosync nounwind willreturn memory(none)"
+            fn_attrs = " nofree nosync nounwind memory(none)"
         # v4.70.0: presplitcoroutine attribute for async functions
         coro_attr = " presplitcoroutine" if fn.is_async else ""
         dbg_ref = ""
@@ -3565,7 +3704,10 @@ class LLVMTextEmitter:
             # owner's cleanup invalidate the other.
             v = self._rt("__mn_str_copy", STR, [STR], [(v, t)])
             self._track_copied_string(i.dest.name, v)
-        copied_list = t == LIST and i.src.name in self._lroots
+        # A list read out of a struct or a parameter belongs to that value. A
+        # binding of it can be changed, so it takes a reference too.
+        borrowed_list = t == LIST and _list_copy_in(i.src.ty) and i.src.name not in self._list_vars
+        copied_list = t == LIST and (i.src.name in self._lroots or borrowed_list)
         if copied_list:
             # A second binding owns its own COW reference. The initial
             # ListInit temporary -> user variable copy is a transfer; a
@@ -3644,7 +3786,10 @@ class LLVMTextEmitter:
                 # src is an alias; untrack dest if it was previously an owner
                 if i.dest.name in self._str_slots:
                     self._str_slots.pop(i.dest.name)
-        # v4.140.0 SE.1: mirror Sh.2 ownership-transfer for MAP/SIGNAL/STREAM.
+        # Signals keep ownership at their creation sites. A copy is only a
+        # handle alias and must not move a dependency after its subscribers
+        # in the drop list.
+        # v4.140.0 SE.1: mirror Sh.2 ownership-transfer for MAP/STREAM.
         # Same shape as LIST (v4.131.0): only track dest as owner when src was
         # already tracked; if src is an alias, untrack dest to prevent UAF.
         sk = i.src.ty.kind if i.src.ty else TypeKind.UNKNOWN
@@ -3655,20 +3800,15 @@ class LLVMTextEmitter:
             else:
                 if i.dest.name in self._map_vars:
                     self._map_vars.remove(i.dest.name)
-        elif sk == TypeKind.SIGNAL:
-            if i.src.name in self._signal_vars:
-                self._signal_vars.remove(i.src.name)
-                self._track_container(i.dest.name, "signal")
-            else:
-                if i.dest.name in self._signal_vars:
-                    self._signal_vars.remove(i.dest.name)
         elif sk == TypeKind.STREAM:
+            # The copy takes the stream over, so the source slot lets it go.
             if i.src.name in self._stream_vars:
                 self._stream_vars.remove(i.src.name)
                 self._track_container(i.dest.name, "stream")
             else:
                 if i.dest.name in self._stream_vars:
                     self._stream_vars.remove(i.dest.name)
+            self._L(f"store ptr null, ptr {self._stream_slot(i.src)}")
         # List fields in struct copies share the same buffer (bitwise copy,
         # no refcount increment).  This is safe because mn_list_grow always
         # allocates a new buffer (never reallocs), so the shared old buffer
@@ -3911,7 +4051,7 @@ class LLVMTextEmitter:
             ):
                 cm = {
                     BinOpKind.EQ: "oeq",
-                    BinOpKind.NE: "one",
+                    BinOpKind.NE: "une",
                     BinOpKind.LT: "olt",
                     BinOpKind.GT: "ogt",
                     BinOpKind.LE: "ole",
@@ -3936,6 +4076,8 @@ class LLVMTextEmitter:
         # Integer (default)
         lv = self._coerce(lv, lt, I64) if lt != I64 else lv
         rv = self._coerce(rv, rt_, I64) if rt_ != I64 else rv
+        if op in (BinOpKind.DIV, BinOpKind.MOD):
+            self._check_divisor(lv, rv)
         r = self._f("i")
         im = {
             BinOpKind.ADD: "add nsw",
@@ -3970,6 +4112,42 @@ class LLVMTextEmitter:
         else:
             self._put(i.dest, "0", I64)
 
+    def _check_divisor(self, lhs: str, rhs: str) -> None:
+        """Use a private helper to keep MIR predecessor labels valid for PHIs."""
+        if ".mn.check.div" not in self._declared:
+            self._declared.add(".mn.check.div")
+            self._ensure("__mn_panic", VOID, [STR])
+            errors: list[str] = []
+            for suffix, message in (
+                ("zero", "MN-R0003: integer division by zero"),
+                ("overflow", "integer division overflow"),
+            ):
+                label = f"@.mn.div.{suffix}"
+                self._globals.append(
+                    f'{label} = private constant [{len(message)} x i8] c"{message}", align 8'
+                )
+                argument = f"{STR} {{ptr {label}, i64 {len(message)}}}"
+                if self._use_win64_abi or self._use_i686_abi:
+                    self._globals.append(f"{label}.msg = private constant {argument}, align 8")
+                    attr = f" byval({STR}) align 4" if self._use_i686_abi else ""
+                    argument = f"ptr{attr} {label}.msg"
+                errors.append(
+                    f"panic.{suffix}:\n  call void @__mn_panic({argument})\n  unreachable"
+                )
+            self._decls.append("""define private void @.mn.check.div(i64 %a, i64 %b) nounwind {
+entry:
+  %zero = icmp eq i64 %b, 0
+  %minimum = icmp eq i64 %a, -9223372036854775808
+  %negative_one = icmp eq i64 %b, -1
+  %overflow = and i1 %minimum, %negative_one
+  br i1 %zero, label %panic.zero, label %check.overflow
+check.overflow:
+  br i1 %overflow, label %panic.overflow, label %ok
+ok:
+  ret void
+""" + "\n".join(errors) + "\n}")
+        self._L(f"call void @.mn.check.div(i64 {lhs}, i64 {rhs})")
+
     # --- UnaryOp ---
     def _do_unary(self, i: UnaryOp) -> None:
         ov, ot = self._get(i.operand)
@@ -3977,7 +4155,7 @@ class LLVMTextEmitter:
         if i.op == UnaryOpKind.NEG:
             if k == TypeKind.FLOAT:
                 r = self._f("neg")
-                self._L(f"{r} = fsub double 0.000000e+00, {ov}")
+                self._L(f"{r} = fneg double {ov}")
                 self._put(i.dest, r, DBL)
             else:
                 ov = self._coerce(ov, ot, I64) if ot != I64 else ov
@@ -5030,6 +5208,9 @@ class LLVMTextEmitter:
             return
 
         # Stream iteration
+        if fn == "__mn_stream_free_chain" and i.args and i.args[0].ty.kind == TypeKind.STREAM:
+            self._stream_release(i.args[0])
+            return
         if fn == "__iter_has_next" and i.args and i.args[0].ty.kind == TypeKind.STREAM:
             sv, st = args[0]
             itn = f"_stream_iter_{i.args[0].name}"
@@ -5306,7 +5487,12 @@ class LLVMTextEmitter:
     def _do_ret(self, i: Return) -> None:
         if i.val is not None:
             v, t = self._get(i.val)
-            if self._fn is not None and self._fn.return_type.kind == TypeKind.STRING:
+            # A copied String can share its buffer with a local. The local's own
+            # reference still has to be released, so do not match by address.
+            string_return = (
+                self._fn is not None and self._fn.return_type.kind == TypeKind.STRING and t == STR
+            )
+            if string_return:
                 # Internal String results have independent ownership, including
                 # borrowed fields/parameters. Cleanup releases the original locals.
                 v = self._rt("__mn_str_copy", STR, [STR], [(v, STR)])
@@ -5363,9 +5549,7 @@ class LLVMTextEmitter:
                 self._L(f"{payload} = extractvalue {t} {v}, 1")
                 copied = payload
                 if inner.kind == TypeKind.STRUCT:
-                    copied = self._copy_struct_resource_fields(
-                        MIRType(inner), payload, inner_ty
-                    )
+                    copied = self._copy_struct_resource_fields(MIRType(inner), payload, inner_ty)
                 elif inner.kind == TypeKind.STRING:
                     copied = self._rt("__mn_str_copy", STR, [STR], [(payload, STR)])
                 elif inner.kind == TypeKind.LIST:
@@ -5385,7 +5569,9 @@ class LLVMTextEmitter:
                     self._L(f"{wrapped} = insertvalue {t} {v}, {inner_ty} {copied}, 1")
                     v = wrapped
                     owned_option_return = True
-            independently_owned_return = list_return or owned_struct_return or owned_option_return
+            independently_owned_return = (
+                string_return or list_return or owned_struct_return or owned_option_return
+            )
             rt = self._rty(self._fn.return_type)
             if rt == VOID:
                 self._emit_drop_glue(None, VOID)
@@ -5644,11 +5830,8 @@ class LLVMTextEmitter:
             fp = self._f("fs")
             self._L(f"{fp} = getelementptr inbounds {sty}, ptr {addr}, i32 0, i32 {idx}")
             ft = self._structs[sn][idx][1]
-            copy_list_field = (
-                ft == LIST
-                and _list_copy_in(i.val.ty)
-                and i.val.name not in self._mutated_list_values
-            )
+            changed_in_place = i.writeback or i.val.name in self._mutated_list_values
+            copy_list_field = ft == LIST and _list_copy_in(i.val.ty) and not changed_in_place
             boxed = self._boxed_struct.get(sn, set())
             if idx in boxed:
                 sz = _tsz(vt)
@@ -5659,7 +5842,12 @@ class LLVMTextEmitter:
             else:
                 if vt != ft:
                     vv = self._coerce(vv, vt, ft)
+                nested_owners = self._has_nested_owners(i.obj.name, idx)
+                if nested_owners:
+                    vv = self._own_struct_field(i.obj.name, idx, vv, ft)
                 self._L(f"store {ft} {vv}, ptr {fp}")
+                if nested_owners:
+                    return  # the field has references of its own
                 owner_slot = dict(self._struct_list_owners.get(i.obj.name, ())).get((idx,))
                 if owner_slot is not None and ft == LIST:
                     if copy_list_field:
@@ -5667,7 +5855,7 @@ class LLVMTextEmitter:
                         self._L(f"store {LIST} {vv}, ptr {held}")
                         self._ensure("__mn_list_retain", VOID, [PTR])
                         self._L(f"call void @__mn_list_retain(ptr {held})")
-                    if i.val.name not in self._mutated_list_values:
+                    if not changed_in_place:
                         self._ensure("__mn_list_free", VOID, [PTR])
                         self._L(f"call void @__mn_list_free(ptr {owner_slot})")
                     self._L(f"store {LIST} {vv}, ptr {owner_slot}")
@@ -5705,6 +5893,7 @@ class LLVMTextEmitter:
             copy_list_field = (
                 ft == LIST
                 and _list_copy_in(i.val.ty)
+                and not i.writeback
                 and i.val.name not in self._mutated_list_values
             )
             if copy_list_field:
@@ -6623,50 +6812,77 @@ class LLVMTextEmitter:
         self._put(i.dest, r, ft)
 
     # --- Agent ---
+    #
+    # Agents use the runtime's boxed agent API: messages and replies are
+    # __mn_box_new boxes, so no stack address crosses threads; a send waits
+    # while the queue is full, and a send to or sync on a stopped agent ends
+    # the program with a message instead of losing the value.
+    def _agent_label(self, name: str) -> str:
+        """A NUL-terminated global holding the agent's name."""
+        label = f"@.mn.agent.{name}"
+        if label not in self._agent_labels:
+            self._agent_labels.add(label)
+            data = name.encode("utf-8") + b"\0"
+            text = "".join(f"\\{b:02X}" for b in data)
+            self._globals.append(
+                f'{label} = private unnamed_addr constant [{len(data)} x i8] c"{text}"'
+            )
+        return label
+
     def _do_agent_spawn(self, i: AgentSpawn) -> None:
-        atn = i.agent_type.type_info.name or "agent"
-        ns, _ = self._mkstr(atn)
-        np = self._f("anp")
-        self._L(f"{np} = extractvalue {{ptr, i64}} {ns}, 0")
-        hn = f"__mn_handler_{atn}"
-        hp = "null"
-        if hn in self._sigs:
-            hp = f"@{hn}"  # function is already ptr
-        self._ensure("mapanare_agent_new", PTR, [PTR, PTR, PTR, I32, I32])
-        self._ensure("mapanare_agent_spawn", I32, [PTR])
-        ap = self._rt(
-            "mapanare_agent_new",
+        name = i.agent_type.type_info.name
+        step = f"__mn_step_{name}"
+        self._ensure(step, PTR, [PTR, PTR])
+        agent = self._rt(
+            "__mn_agent_start",
             PTR,
-            [PTR, PTR, PTR, I32, I32],
-            [(np, PTR), (hp, PTR), ("null", PTR), ("256", I32), ("256", I32)],
+            [PTR, PTR, PTR, PTR],
+            [(self._agent_label(name), PTR), (f"@{step}", PTR), ("null", PTR), ("null", PTR)],
         )
-        self._rt("mapanare_agent_spawn", I32, [PTR], [(ap, PTR)])
-        self._put(i.dest, ap, PTR)
+        slot = self._agent_slots.get(i.dest.name)
+        if slot is not None:
+            previous = self._f("agent.prev")
+            self._L(f"{previous} = load ptr, ptr {slot}")
+            self._rt("__mn_box_release", VOID, [PTR], [(previous, PTR)])
+            self._L(f"store ptr {agent}, ptr {slot}")
+        self._put(i.dest, agent, PTR)
 
     def _do_agent_send(self, i: AgentSend) -> None:
-        av, at = self._get(i.agent)
-        vv, vt = self._get(i.val)
-        va = self._alloca(vt, "as")
-        self._L(f"store {vt} {vv}, ptr {va}")
-        vp = va  # opaque ptr, no bitcast
-        self._ensure("mapanare_agent_send", I32, [PTR, PTR])
-        self._rt("mapanare_agent_send", I32, [PTR, PTR], [(av, at), (vp, PTR)])
+        agent, _ = self._get(i.agent)
+        value, value_ty = self._get(i.val)
+        if value_ty == STR:
+            # The box holds its own copy, so the sender may free its string.
+            held = self._alloca(STR, "msg")
+            self._L(f"store {STR} {value}, ptr {held}")
+            box = self._rt("__mn_str_box", PTR, [PTR], [(held, PTR)])
+        else:
+            size = str(max(_tsz(value_ty), 1))
+            box = self._rt("__mn_box_new", PTR, [I64, PTR], [(size, I64), ("null", PTR)])
+            self._L(f"store {value_ty} {value}, ptr {box}")
+        self._rt("__mn_agent_put", I64, [PTR, PTR, I64], [(agent, PTR), (box, PTR), ("1", I64)])
+        self._rt("__mn_box_release", VOID, [PTR], [(box, PTR)])
 
     def _do_agent_sync(self, i: AgentSync) -> None:
-        av, at = self._get(i.agent)
-        op = self._alloca(PTR, "ao")
-        self._ensure("mapanare_agent_recv_blocking", I32, [PTR, "ptr"])
-        self._rt("mapanare_agent_recv_blocking", I32, [PTR, "ptr"], [(av, at), (op, "ptr")])
-        raw = self._f("ar")
-        self._L(f"{raw} = load ptr, ptr {op}")
-        tt = self._rty(i.dest.ty)
-        if tt == VOID:
-            self._put(i.dest, "0", I1)
-        else:
-            tp = raw  # opaque ptr, no bitcast
-            r = self._f("arv")
-            self._L(f"{r} = load {tt}, ptr {tp}")
-            self._put(i.dest, r, tt)
+        agent, _ = self._get(i.agent)
+        box = self._rt("__mn_agent_take", PTR, [PTR, I64], [(agent, PTR), ("-1", I64)])
+        ty = self._rty(i.dest.ty)
+        value = self._f("reply")
+        self._L(f"{value} = load {ty}, ptr {box}")
+        if ty == STR:
+            # Move the string out; the emptied box then frees nothing.
+            self._L(f"store {STR} zeroinitializer, ptr {box}")
+        self._rt("__mn_box_release", VOID, [PTR], [(box, PTR)])
+        if ty == STR:
+            self._track_copied_string(i.dest.name, value)
+        self._put(i.dest, value, ty)
+
+    def _emit_drop_glue_agents(self) -> None:
+        """Release this function's local agents; each first handles its queue."""
+        for slot in getattr(self, "_agent_slots", {}).values():
+            agent = self._f("drop.agent")
+            self._L(f"{agent} = load ptr, ptr {slot}")
+            self._rt("__mn_box_release", VOID, [PTR], [(agent, PTR)])
+            self._L(f"store ptr null, ptr {slot}")
 
     # --- Signal ---
     def _do_sig_init(self, i: SignalInit) -> None:
@@ -6701,6 +6917,7 @@ class LLVMTextEmitter:
 
     def _do_sig_comp(self, i: SignalComputed) -> None:
         fp = "null"
+        context = "null"
         if i.compute_fn in self._sigs:
             fp = f"@{i.compute_fn}"  # function is already ptr
         nd = len(i.deps)
@@ -6716,12 +6933,29 @@ class LLVMTextEmitter:
             dp = da  # opaque ptr, no bitcast
         else:
             dp = "null"
+        if i.compute_fn in self._sigs and self._sigs[i.compute_fn][0] != VOID:
+            # Adapt the typed MIR helper to void (*)(void *out, void *context).
+            # The dependency array lives in the enclosing function's frame.
+            ty = self._sigs[i.compute_fn][0]
+            adapter = f"{fp}.apply.{len(self._globals)}"
+            lines = [f"define internal void {adapter}(ptr %out, ptr %ctx) {{", "entry:"]
+            args = []
+            for j in range(nd):
+                lines.append(f"  %p{j} = getelementptr ptr, ptr %ctx, i64 {j}")
+                lines.append(f"  %d{j} = load ptr, ptr %p{j}")
+                args.append(f"ptr %d{j}")
+            lines.append(f"  %result = call {ty} {fp}({', '.join(args)})")
+            lines.extend([f"  store {ty} %result, ptr %out", "  ret void", "}"])
+            self._globals.append("\n".join(lines))
+            fp = adapter
+            context = dp
         r = self._rt(
             "__mn_signal_computed",
             PTR,
             [PTR, PTR, PTR, I64, I64],
-            [(fp, PTR), ("null", PTR), (dp, PTR), (str(nd), I64), (str(i.val_size), I64)],
+            [(fp, PTR), (context, PTR), (dp, PTR), (str(nd), I64), (str(i.val_size), I64)],
         )
+        self._track_container(i.dest.name, "signal")
         self._put(i.dest, r, PTR)
 
     def _do_sig_sub(self, i: SignalSubscribe) -> None:
@@ -6730,83 +6964,144 @@ class LLVMTextEmitter:
         self._rt("__mn_signal_subscribe", VOID, [PTR, PTR], [(sv, st), (sub, subt)])
 
     # --- Stream ---
+    # --- Streams ---
+    #
+    # Each stream value's slot holds the stream it owns, or null. A stage
+    # takes over the stream it reads from, a terminal operation (collect,
+    # fold or a for loop) frees the chain, and a stream made again in a loop
+    # frees the one the last pass left. Drop glue frees what is left at return.
+
+    def _stream_slot(self, value: Value) -> str:
+        """The alloca holding ``value``, created null if it has none yet."""
+        for k in (value.name, value.name.lstrip("%"), "%" + value.name.lstrip("%")):
+            if k in self._alloc:
+                return self._alloc[k][0]
+        a = self._f(f"{self._san(value.name)}.a")
+        self._alloc[value.name] = (a, PTR)
+        self._ent.append(f"  {a} = alloca {PTR}, align 8")
+        self._ent.append(f"  store {PTR} null, ptr {a}")
+        return a
+
+    def _stream_release(self, value: Value) -> None:
+        """Free the stream chain ``value`` owns and clear its slot."""
+        slot = self._stream_slot(value)
+        old = self._f("strm")
+        self._L(f"{old} = load ptr, ptr {slot}")
+        self._rt("__mn_stream_free_chain", VOID, [PTR], [(old, PTR)])
+        self._L(f"store ptr null, ptr {slot}")
+
+    def _stream_store(self, dest: Value, stream: str) -> None:
+        """Make ``dest`` own ``stream``."""
+        self._stream_release(dest)
+        self._track_container(dest.name, "stream")
+        self._put(dest, stream, PTR)
+
+    def _stream_elem_size(self, value: Value) -> str:
+        args = value.ty.type_info.args
+        ety = self._rty(MIRType(args[0])) if args else I64
+        return str(max(_tsz(ety), 1))
+
     def _do_stream_init(self, i: StreamInit) -> None:
         sv, st = self._get(i.source)
         sv = self._coerce(sv, st, LIST) if st != LIST else sv
         la = self._alloca(LIST, "slp")
         self._L(f"store {LIST} {sv}, ptr {la}")
-        r = self._rt("__mn_stream_from_list", PTR, ["ptr", I64], [(la, "ptr"), ("8", I64)])
-        self._track_container(i.dest.name, "stream")
-        self._put(i.dest, r, PTR)
+        size = self._stream_elem_size(i.dest)
+        r = self._rt("__mn_stream_from_list", PTR, ["ptr", I64], [(la, "ptr"), (size, I64)])
+        self._stream_store(i.dest, r)
 
     def _do_stream_op(self, i: StreamOp) -> None:
         sv, st = self._get(i.source)
-        if i.op_kind == StreamOpKind.MAP:
-            fp = self._stream_fn(i)
-            r = self._rt(
-                "__mn_stream_map",
-                PTR,
-                [PTR, PTR, PTR, I64],
-                [(sv, st), (fp, PTR), ("null", PTR), ("8", I64)],
-            )
-            self._track_container(i.dest.name, "stream")
-            self._put(i.dest, r, PTR)
-        elif i.op_kind == StreamOpKind.FILTER:
-            fp = self._stream_fn(i)
-            r = self._rt(
-                "__mn_stream_filter", PTR, [PTR, PTR, PTR], [(sv, st), (fp, PTR), ("null", PTR)]
-            )
-            self._track_container(i.dest.name, "stream")
-            self._put(i.dest, r, PTR)
-        elif i.op_kind == StreamOpKind.TAKE:
-            nv, nt = self._get(i.args[0]) if i.args else ("0", I64)
-            r = self._rt("__mn_stream_take", PTR, [PTR, I64], [(sv, st), (nv, nt)])
-            self._track_container(i.dest.name, "stream")
-            self._put(i.dest, r, PTR)
-        elif i.op_kind == StreamOpKind.SKIP:
-            nv, nt = self._get(i.args[0]) if i.args else ("0", I64)
-            r = self._rt("__mn_stream_skip", PTR, [PTR, I64], [(sv, st), (nv, nt)])
-            self._track_container(i.dest.name, "stream")
-            self._put(i.dest, r, PTR)
-        elif i.op_kind == StreamOpKind.COLLECT:
-            r = self._rt("__mn_stream_collect", LIST, [PTR, I64], [(sv, st), ("8", I64)])
+        kind = i.op_kind
+        if kind in (StreamOpKind.MAP, StreamOpKind.FILTER, StreamOpKind.TAKE, StreamOpKind.SKIP):
+            if kind == StreamOpKind.MAP:
+                fp = self._stream_fn(i, "map")
+                size = self._stream_elem_size(i.dest)
+                r = self._rt(
+                    "__mn_stream_map",
+                    PTR,
+                    [PTR, PTR, PTR, I64],
+                    [(sv, PTR), (fp, PTR), ("null", PTR), (size, I64)],
+                )
+            elif kind == StreamOpKind.FILTER:
+                fp = self._stream_fn(i, "filter")
+                r = self._rt(
+                    "__mn_stream_filter",
+                    PTR,
+                    [PTR, PTR, PTR],
+                    [(sv, PTR), (fp, PTR), ("null", PTR)],
+                )
+            else:
+                name = "__mn_stream_take" if kind == StreamOpKind.TAKE else "__mn_stream_skip"
+                nv, nt = self._get(i.args[0])
+                r = self._rt(name, PTR, [PTR, I64], [(sv, PTR), (nv, nt)])
+            # The new stage owns the one it reads from.
+            self._L(f"store ptr null, ptr {self._stream_slot(i.source)}")
+            self._stream_store(i.dest, r)
+        elif kind == StreamOpKind.COLLECT:
+            size = self._stream_elem_size(i.source)
+            r = self._rt("__mn_stream_collect", LIST, [PTR, I64], [(sv, PTR), (size, I64)])
+            self._stream_release(i.source)
             self._track_container(i.dest.name, "list")
             self._put(i.dest, r, LIST)
-        elif i.op_kind == StreamOpKind.FOLD:
-            if len(i.args) >= 2:
-                iv, it = self._get(i.args[0])
-                fp = self._stream_fn(i, 1)
-                ia = self._alloca(it, "fi")
-                self._L(f"store {it} {iv}, ptr {ia}")
-                ip = ia  # opaque ptr, no bitcast
-                oa = self._alloca(it, "fo")
-                op = oa  # opaque ptr, no bitcast
-                self._rt(
-                    "__mn_stream_fold",
-                    VOID,
-                    [PTR, PTR, I64, PTR, PTR, PTR],
-                    [
-                        (sv, st),
-                        (ip, PTR),
-                        (str(_tsz(it)), I64),
-                        (fp, PTR),
-                        ("null", PTR),
-                        (op, PTR),
-                    ],
-                )
-                r = self._f("fv")
-                self._L(f"{r} = load {it}, ptr {oa}")
-                self._put(i.dest, r, it)
-            else:
-                self._put(i.dest, "0", I64)
+        elif kind == StreamOpKind.FOLD:
+            iv, it = self._get(i.args[0])
+            fp = self._stream_fn(i, "fold")
+            ia = self._alloca(it, "fi")
+            self._L(f"store {it} {iv}, ptr {ia}")
+            oa = self._alloca(it, "fo")
+            self._rt(
+                "__mn_stream_fold",
+                VOID,
+                [PTR, PTR, I64, PTR, PTR, PTR],
+                [(sv, PTR), (ia, PTR), (str(_tsz(it)), I64), (fp, PTR), ("null", PTR), (oa, PTR)],
+            )
+            self._stream_release(i.source)
+            r = self._f("fv")
+            self._L(f"{r} = load {it}, ptr {oa}")
+            self._put(i.dest, r, it)
         else:
-            self._put(i.dest, sv, st)
+            raise ValueError(f"stream operation {kind.name.lower()} has no LLVM lowering")
 
-    def _stream_fn(self, i: StreamOp, idx: int = 0) -> str:
-        if i.fn_name and i.fn_name in self._sigs:
-            r = f"@{i.fn_name}"  # function is already ptr
-            return r
-        return "null"
+    def _stream_fn(self, i: StreamOp, op: str) -> str:
+        """The wrapper the stream engine calls for ``i``'s callback."""
+        target = i.fn_name.lstrip("%")  # function names lose their % like this
+        if target not in self._sigs:
+            raise ValueError(f"stream {op}: unknown function '{target}'")
+        thunk = f"__mn_stream_{op}.{target}"
+        self._stream_thunks[thunk] = (op, target)
+        return f'@"{thunk}"'
+
+    def _emit_stream_thunk(self, thunk: str, op: str, target: str) -> str:
+        """Emit the wrapper that adapts ``target`` to the stream engine.
+
+        map: ``void (ptr out, ptr in, ptr env)``; filter: ``i64 (ptr elem,
+        ptr env)``; fold: ``void (ptr acc, ptr elem, ptr env)``. A lambda's
+        own first parameter is its (empty) environment.
+        """
+        ret_ty, param_tys, _ = self._sigs[target]
+        wanted = 2 if op == "fold" else 1
+        lead = ["ptr null"] if len(param_tys) == wanted + 1 else []
+        tys = param_tys[len(lead) :]
+        if op == "map":
+            head = f'define internal void @"{thunk}"(ptr %out, ptr %in, ptr %env) {{'
+            body = [f"  %x = load {tys[0]}, ptr %in"]
+            args = lead + [f"{tys[0]} %x"]
+            body.append(f"  %r = call {ret_ty} @{target}({', '.join(args)})")
+            body += [f"  store {ret_ty} %r, ptr %out", "  ret void"]
+        elif op == "filter":
+            head = f'define internal i64 @"{thunk}"(ptr %in, ptr %env) {{'
+            body = [f"  %x = load {tys[0]}, ptr %in"]
+            args = lead + [f"{tys[0]} %x"]
+            body.append(f"  %r = call {ret_ty} @{target}({', '.join(args)})")
+            body += ["  %k = zext i1 %r to i64", "  ret i64 %k"]
+        else:
+            head = f'define internal void @"{thunk}"(ptr %acc, ptr %in, ptr %env) {{'
+            body = [f"  %a = load {tys[0]}, ptr %acc", f"  %x = load {tys[1]}, ptr %in"]
+            args = lead + [f"{tys[0]} %a", f"{tys[1]} %x"]
+            body.append(f"  %r = call {ret_ty} @{target}({', '.join(args)})")
+            body += [f"  store {ret_ty} %r, ptr %acc", "  ret void"]
+        return "\n".join([head, "entry:", *body, "}", ""])
 
     # --- Coroutine await (v4.73.0 — inline resume) ---
 
@@ -7026,8 +7321,8 @@ class LLVMTextEmitter:
             self._rt("__mn_str_println", VOID, [STR], [(mv, STR)])
         else:
             self._printf(f"assertion failed at {i.filename}:{i.line}\\n", [])
-        self._ensure("exit", VOID, [I64])
-        self._L("call void @exit(i64 1)")
+        self._ensure("exit", VOID, [I32])
+        self._L("call void @exit(i32 1)")
         self._L("unreachable")
         # pass block
         self._blk[pb] = []
@@ -7037,185 +7332,38 @@ class LLVMTextEmitter:
         assert self._fn is not None
         # These dynamic blocks will be emitted since they're in self._blk
 
-    # ── agent handler wrapper ───────────────────────────────────────
-    def _emit_agent_wrap(self, agent_name: str, info: Any) -> str:
-        """Generate the per-agent ``__mn_handler_<name>`` thunk.
+    # ── agent step function ─────────────────────────────────────────
+    def _emit_agent_step(self, agent_name: str) -> str:
+        """Emit ``__mn_step_<Agent>``, which handles one boxed message.
 
-        v4.30.0 Phase 2: previously this was a no-op stub — it stored
-        ``null`` into ``*out_msg`` and returned ``0``, which meant
-        spawned agents received messages from the runtime worker but
-        produced no reply, the outbox was never pushed, and
-        ``sync a.reply`` deadlocked or returned garbage (v4.26.0 panel:
-        Rattler #3 HIGH). The stub shipped for nine releases because
-        grammar-level agents parse and the scheduler path runs —
-        nothing *crashed*, so nobody noticed the dispatch path was
-        dead.
-
-        The real wrapper:
-
-        1. Finds the agent's ``handle`` method in ``info.method_names``
-           (convention: ``{agent_name}_handle``, built by
-           ``lower._lower_agent``).
-        2. Looks up its MIR signature — the single input type is the
-           agent's ``input`` channel payload, the return type is the
-           ``output`` channel payload.
-        3. Loads the caller-stored input value from ``msg`` (``msg`` is
-           a ``ptr`` to an alloca the sender wrote via
-           ``_do_agent_send``).
-        4. Calls the user's handle function.
-        5. ``malloc``'s a stable buffer sized for the output type,
-           stores the result there, writes the buffer pointer into
-           ``*out_msg``, and returns ``0``. The buffer leaks per
-           message — a leak is the right trade-off here because the
-           receiver side (``_do_agent_sync``) loads the value directly
-           from the buffer and has no ownership story. Free-on-receive
-           is a v5.x arena-reuse item, not a v4.30.0 recovery item.
-        6. Signals ABI errors (missing ``handle``, sret disagreements)
-           by falling back to the historical null-and-zero stub so the
-           compile keeps moving; every fallback is logged in
-           ``self._agent_wrap_fallbacks`` for the session report.
-
-        Large (>8-byte) return types use the LLVM ``sret`` ABI: the
-        caller allocates, we pass the buffer as the sret arg, and the
-        function returns ``void``. We mirror that convention by
-        allocating ``result_buf`` *first* and passing it as the sret
-        parameter; for scalar returns we capture the return value and
-        ``store`` into the buffer manually.
+        The runtime lends the message box and takes the returned reply box.
+        ``<Agent>_handle`` returns an owned String, which moves into a box that
+        frees it.
         """
-        hn = f"__mn_handler_{agent_name}"
-        # The wrapper's own signature is fixed by the runtime ABI.
-        self._sigs[hn] = (I32, [PTR, PTR, "ptr"], False)
-
-        # 1. Find the handle method. Convention: ``{agent_name}_handle``.
-        method_names = getattr(info, "method_names", None) or []
-        handle_fn: str | None = None
-        for mn_name in method_names:
-            if mn_name == f"{agent_name}_handle" or mn_name.endswith("_handle"):
-                handle_fn = mn_name
-                break
-        if handle_fn is None:
-            return self._emit_agent_wrap_fallback(
-                hn, agent_name, reason="no handle method in method_names"
-            )
-
-        sig = self._sigs.get(handle_fn)
-        if sig is None:
-            return self._emit_agent_wrap_fallback(
-                hn, agent_name, reason=f"{handle_fn} signature not registered"
-            )
-        ret_ty, param_tys, _is_va = sig
-        if len(param_tys) != 1:
-            # The agent handle method convention is (input) -> output.
-            # If lowering produced a different shape (e.g. because of
-            # ``self`` threading), fall back rather than guess.
-            return self._emit_agent_wrap_fallback(
-                hn,
-                agent_name,
-                reason=f"{handle_fn} has {len(param_tys)} params, expected 1",
-            )
+        step = f"__mn_step_{agent_name}"
+        handle = f"{agent_name}_handle"
+        ret_ty, param_tys, _ = self._sigs[handle]
         in_ty = param_tys[0]
-
-        large_ret = self._is_large_struct(ret_ty)
-        ret_sz = max(_tsz(ret_ty), 1)  # malloc(0) is implementation-defined
-
-        # Ensure malloc is available to the wrapper.
-        self._ensure("malloc", PTR, [I64])
-
-        lines: list[str] = [
-            f"define i32 @{hn}(ptr %agent_data, ptr %msg, ptr %out_msg) {{",
-            "entry:",
-            f"  ; v4.30.0 wired dispatch → {handle_fn}({in_ty}) -> {ret_ty}",
-            # Load the input value from %msg.
-            f"  %in_val = load {in_ty}, ptr %msg",
-            # Allocate a heap buffer for the reply.
-            f"  %result_buf = call ptr @malloc(i64 {ret_sz})",
-        ]
-
-        if ret_ty == "void":
-            # Void-returning handle: just invoke, store null into out.
-            lines.append(f"  call void @{handle_fn}({in_ty} %in_val)")
-            lines.append("  store ptr null, ptr %out_msg")
-        elif large_ret:
-            # sret ABI: function returns void, first arg is the sret
-            # buffer. %result_buf is already the right shape.
-            lines.append(
-                f"  call void @{handle_fn}(ptr sret({ret_ty}) %result_buf, {in_ty} %in_val)"
-            )
-            lines.append("  store ptr %result_buf, ptr %out_msg")
-        else:
-            # Scalar return: capture it and store through the buffer.
-            lines.append(f"  %ret_val = call {ret_ty} @{handle_fn}({in_ty} %in_val)")
-            lines.append(f"  store {ret_ty} %ret_val, ptr %result_buf")
-            lines.append("  store ptr %result_buf, ptr %out_msg")
-
-        lines.append("  ret i32 0")
-        lines.append("}")
-        lines.append("")
-        return "\n".join(lines)
-
-    def _emit_agent_wrap_fallback(self, hn: str, agent_name: str, reason: str) -> str:
-        """Emit the historical null-and-zero stub and record the reason.
-
-        Used when ``_emit_agent_wrap`` cannot find a usable ``handle``
-        method. Keeps the build moving — the old stub is what shipped
-        through v4.29.0 — and logs the reason so the session report
-        can show which agents (if any) fell back. On the golden corpus
-        the list should be empty; a non-empty list is a signal that
-        the lowering contract drifted.
-        """
-        if not hasattr(self, "_agent_wrap_fallbacks"):
-            self._agent_wrap_fallbacks: list[tuple[str, str]] = []
-        self._agent_wrap_fallbacks.append((agent_name, reason))
-        out = [
-            f"define i32 @{hn}(ptr %agent_data, ptr %msg, ptr %out_msg) {{",
-            "entry:",
-            f"  ; v4.30.0 fallback stub — {reason}",
-            "  store ptr null, ptr %out_msg",
-            "  ret i32 0",
-            "}",
-            "",
-        ]
-        return "\n".join(out)
-
-    # ── pipe definition ─────────────────────────────────────────────
-    def _emit_pipe(self, pipe_name: str, pipe_info: MIRPipeInfo) -> str:
-        self._sigs[pipe_name] = (PTR, [PTR], False)
-        if not pipe_info.stages:
-            return (
-                f"define internal ptr @{pipe_name}(ptr %input) {{\nentry:\n  ret ptr %input\n}}\n"
-            )
-        # Emit agent spawn chain: spawn each stage, send data through, recv result
-        self._ensure("mapanare_agent_new", PTR, [PTR, PTR, PTR, I32, I32])
-        self._ensure("mapanare_agent_spawn", I32, [PTR])
-        self._ensure("mapanare_agent_send", I32, [PTR, PTR])
-        self._ensure("mapanare_agent_recv_blocking", I32, [PTR, "ptr"])
-        self._ensure("mapanare_agent_stop", VOID, [PTR])
         lines = [
-            f"define internal ptr @{pipe_name}(ptr %input) {{",
+            f"define ptr @{step}(ptr %state, ptr %msg) {{",
             "entry:",
+            f"  %in = load {in_ty}, ptr %msg",
         ]
-        cur = "%input"
-        for i, stage in enumerate(pipe_info.stages):
-            hn = f"__mn_handler_{stage}"
-            hp = "null"
-            if hn in self._sigs:
-                hp = f"@{hn}"
-            lines.append(f"  %name.{i} = alloca [1 x i8], align 1")
-            lines.append(
-                f"  %np.{i} = getelementptr inbounds [1 x i8], ptr %name.{i}, i64 0, i64 0"
-            )
-            lines.append(
-                f"  %ag.{i} = call ptr @mapanare_agent_new(ptr %np.{i}, ptr {hp},"
-                f" ptr null, i32 256, i32 256)"
-            )
-            lines.append(f"  call i32 @mapanare_agent_spawn(ptr %ag.{i})")
-            lines.append(f"  call i32 @mapanare_agent_send(ptr %ag.{i}, ptr {cur})")
-            lines.append(f"  %outp.{i} = alloca ptr, align 8")
-            lines.append(f"  call i32 @mapanare_agent_recv_blocking(ptr %ag.{i}, ptr %outp.{i})")
-            lines.append(f"  %out.{i} = load ptr, ptr %outp.{i}")
-            lines.append(f"  call void @mapanare_agent_stop(ptr %ag.{i})")
-            cur = f"%out.{i}"
-        lines.append(f"  ret ptr {cur}")
-        lines.append("}")
-        lines.append("")
+        if ret_ty == VOID:
+            lines += [f"  call void @{handle}({in_ty} %in)", "  ret ptr null"]
+        else:
+            drop = "null"
+            if ret_ty == STR:
+                drop = "@__mn_str_drop"
+                self._ensure("__mn_str_drop", VOID, [PTR])
+            self._ensure("__mn_box_new", PTR, [I64, PTR])
+            size = max(_tsz(ret_ty), 1)
+            lines.append(f"  %reply = call ptr @__mn_box_new(i64 {size}, ptr {drop})")
+            if self._use_sret(ret_ty):
+                lines.append(f"  call void @{handle}(ptr sret({ret_ty}) %reply, {in_ty} %in)")
+            else:
+                lines.append(f"  %out = call {ret_ty} @{handle}({in_ty} %in)")
+                lines.append(f"  store {ret_ty} %out, ptr %reply")
+            lines.append("  ret ptr %reply")
+        lines += ["}", ""]
         return "\n".join(lines)

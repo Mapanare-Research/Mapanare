@@ -290,6 +290,11 @@ MN_EXPORT mapanare_tensor_t *__mn_tensor_alloc(
     return mapanare_tensor_alloc(rank, shape, elem_size);
 }
 
+/** Take one more share of a tensor; each share is released by __mn_tensor_free. */
+MN_EXPORT void __mn_tensor_retain(mapanare_tensor_t *t) {
+    if (t) t->refcount++;
+}
+
 /** Free a tensor: __mn_tensor_free(tensor_ptr) */
 MN_EXPORT void __mn_tensor_free(mapanare_tensor_t *t) {
     mapanare_tensor_free(t);

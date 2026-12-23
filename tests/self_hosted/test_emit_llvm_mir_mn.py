@@ -1,8 +1,8 @@
 """Tests for the self-hosted emit_llvm.mn module (MIR-based).
 
 Validates that emit_llvm.mn:
-1. Imports lower.mn (MIR types) instead of ast
-2. Has all MIR instruction handlers
+1. Works on MIR and the ownership plan, never on syntax-tree nodes
+2. Dispatches every MIR instruction kind that mir.mn defines
 3. Has the emit_mir_module public API
 4. Has type resolution from MIR types to LLVM types
 5. Passes structural validation
@@ -10,6 +10,7 @@ Validates that emit_llvm.mn:
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 
 import pytest
@@ -17,6 +18,23 @@ import pytest
 SELF_DIR = Path(__file__).resolve().parent.parent.parent / "mapanare" / "self"
 EMIT_LLVM_MN = SELF_DIR / "emit_llvm.mn"
 EMIT_LLVM_IR_MN = SELF_DIR / "emit_llvm_ir.mn"
+MIR_MN = SELF_DIR / "mir.mn"
+
+
+def _function(source: str, name: str) -> str:
+    """The text of one top-level function, up to the next top-level item."""
+    start = re.search(rf"^(pub )?fn {name}\(", source, re.MULTILINE)
+    assert start, f"fn {name} not found"
+    rest = source[start.end() :]
+    first = rest.find("\n") + 1
+    end = re.search(r"^\S", rest[first:], re.MULTILINE)
+    return rest[: first + end.start()] if end else rest
+
+
+def _instruction_kinds() -> list[str]:
+    """Every kind name that mir.mn's instr_kind returns."""
+    body = _function(MIR_MN.read_text(encoding="utf-8"), "instr_kind")
+    return re.findall(r'=> return "([a-z_]+)"', body)
 
 
 @pytest.fixture
@@ -51,10 +69,12 @@ class TestEmitLlvmMnStructure:
         lines = emit_llvm_source.strip().split("\n")
         assert len(lines) >= 1000, f"emit_llvm.mn has only {len(lines)} lines (expected >= 1000)"
 
-    def test_imports_mir_not_ast(self, emit_llvm_source: str) -> None:
-        """MIR-based emitter should import mir, not ast."""
+    def test_works_on_mir(self, emit_llvm_source: str) -> None:
+        """The emitter reads MIR and the ownership plan, not syntax-tree nodes."""
         assert "import self::mir" in emit_llvm_source
-        assert "import self::ast" not in emit_llvm_source
+        assert "import self::ownership" in emit_llvm_source
+        assert "Expr::" not in emit_llvm_source
+        assert "Stmt::" not in emit_llvm_source
 
     def test_has_emit_state(self, emit_llvm_source: str) -> None:
         assert "struct EmitState" in emit_llvm_source
@@ -157,13 +177,28 @@ class TestEmitLlvmMnMirHandlers:
     def test_has_emit_mir_instruction(self, emit_llvm_source: str) -> None:
         assert "fn emit_mir_instruction" in emit_llvm_source
 
+    @pytest.mark.parametrize("kind", _instruction_kinds())
+    def test_dispatches_kind(self, emit_llvm_source: str, kind: str) -> None:
+        """Each MIR instruction kind reaches the emitter's dispatch."""
+        dispatch = _function(emit_llvm_source, "emit_mir_by_kind") + _function(
+            emit_llvm_source, "emit_terminator"
+        )
+        if kind == "switch":
+            # The terminator's last case: what is neither return, jump nor branch.
+            assert "instr_switch_cases" in dispatch
+        else:
+            assert f'kind == "{kind}"' in dispatch
+
+    def test_knows_every_kind(self) -> None:
+        assert len(_instruction_kinds()) >= 34
+
     @pytest.mark.parametrize(
         "handler_fn",
         [
             "emit_const",
             "emit_copy",
             "emit_cast",
-            "emit_binop",
+            "emit_operator",
             "emit_unaryop",
             "emit_struct_init",
             "emit_field_get",
@@ -172,26 +207,24 @@ class TestEmitLlvmMnMirHandlers:
             "emit_index_get",
             "emit_index_set",
             "emit_map_init",
+            "emit_tensor_init",
             "emit_enum_init",
             "emit_enum_tag",
             "emit_enum_payload",
             "emit_wrap_some",
-            "emit_wrap_none",
-            "emit_wrap_ok",
-            "emit_wrap_err",
+            "emit_wrap_result",
             "emit_unwrap",
             "emit_mir_call",
             "emit_mir_return",
-            "emit_mir_switch",
-            "emit_agent_spawn",
-            "emit_agent_send",
-            "emit_agent_sync",
-            "emit_signal_init",
-            "emit_signal_get",
-            "emit_signal_set",
-            "emit_stream_op",
+            "emit_terminator",
             "emit_interp_concat",
-            "emit_mir_phi",
+            "emit_phi",
+            "emit_await",
+            "emit_block_on",
+            # Agents are calls into the runtime; the emitter writes each
+            # agent's start function and step helper.
+            "emit_agent_start",
+            "emit_agent_helper",
         ],
     )
     def test_has_handler(self, emit_llvm_source: str, handler_fn: str) -> None:
@@ -233,10 +266,10 @@ class TestEmitLlvmMnBuiltins:
     @pytest.mark.parametrize(
         "builtin_fn",
         [
-            "emit_builtin_print",
-            "emit_builtin_println",
-            "emit_builtin_len",
-            "emit_builtin_tostring",
+            "emit_builtin_call",
+            "emit_print",
+            "emit_len",
+            "emit_to_string",
         ],
     )
     def test_has_builtin(self, emit_llvm_source: str, builtin_fn: str) -> None:
@@ -267,8 +300,10 @@ class TestEmitLlvmMnRuntime:
             "__mn_list_get",
             "__mn_list_len",
             "__mn_panic",
-            "__mn_agent_spawn",
-            "__mn_signal_new",
+            "__mn_agent_start",
+            "__mn_agent_put",
+            "__mn_agent_take",
+            "__mn_agent_halt",
         ],
     )
     def test_declares_runtime_fn(self, emit_llvm_source: str, runtime_fn: str) -> None:
@@ -281,12 +316,22 @@ class TestEmitLlvmMnRuntime:
 
 
 class TestEmitLlvmMnBinOpCoverage:
-    """Ensure all BinOp variants are handled in emit_binop."""
+    """Ensure every BinOp variant reaches an LLVM instruction."""
 
     @pytest.mark.parametrize(
         "variant",
         ["add", "sub", "mul", "div", "mod", "eq", "ne", "lt", "gt", "le", "ge", "and", "or"],
     )
     def test_binop_variant(self, emit_llvm_source: str, variant: str) -> None:
-        # Check that the variant appears in emit_binop's string dispatch
-        assert f'op_str == "{variant}"' in emit_llvm_source
+        names = _function(MIR_MN.read_text(encoding="utf-8"), "binop_kind_to_str")
+        assert f'return "{variant}"' in names
+        ints = _function(emit_llvm_source, "emit_int_binop")
+        if variant in ("lt", "gt", "le", "ge"):
+            # Orderings become signed icmp predicates.
+            assert f'"{variant}"' in _function(emit_llvm_source, "is_ordering")
+            assert '"s" + op' in ints
+        elif variant in ("eq", "ne"):
+            # The variant name is the icmp predicate itself.
+            assert "emit_icmp(dn, op," in ints
+        else:
+            assert f'op == "{variant}"' in ints

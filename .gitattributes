@@ -1,3 +1,7 @@
 # Binary seed compilers — do not diff or merge textually
 bootstrap/seed/*/mnc binary
 bootstrap/seed/*/mnc.exe binary
+# The compiler's seed IR and its hashes must keep their exact bytes
+bootstrap/seed/*.gz binary
+bootstrap/seed/SHA256SUMS text eol=lf
+bootstrap/seed/manifest.json text eol=lf

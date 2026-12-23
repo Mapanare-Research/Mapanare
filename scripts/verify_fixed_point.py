@@ -3,31 +3,31 @@
 
 Regenerates concatenated source and runtime, checks both compilers, and retains
 isolated artifacts plus a manifest under build/fixed-point-* even on failure.
+
+With --update-seed, a run that passes also writes the second compiler's LLVM IR
+to bootstrap/seed. Nothing else should write there.
 """
 
 from __future__ import annotations
 
 import argparse
+import gzip
 import hashlib
 import json
 import os
 import subprocess
 import sys
 import tempfile
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-EXECUTABLE_GOLDENS = (
-    "01_hello",
-    "02_arithmetic",
-    "07_enum_match",
-    "14_nested_struct",
-    "26_generics",
-    "29_generic_impl",
-    "30_nested_generics",
-    "31_generic_multi",
-    "104_for_continue",
-)
+EXPECTED = ROOT / "tests/integration/expected"
+SEED = ROOT / "bootstrap/seed"
+SEED_TARGETS = {
+    "mnc-sysv.ll.gz": "x86_64-unknown-linux-gnu",
+    "mnc-win64.ll.gz": "x86_64-w64-windows-gnu",
+}
 
 
 def sha256(path: Path) -> str:
@@ -53,47 +53,92 @@ def require_fixed_point(stage2: Path, stage3: Path) -> None:
         raise RuntimeError(f"strict fixed point failed: {stage2} != {stage3}")
 
 
+def check_golden(compiler: Path, directory: Path, runtime: Path, source: Path) -> bool:
+    """Compile one program, and run it if its output is recorded."""
+    ir = directory / (source.stem + ".ll")
+    run_checked([str(compiler), "emit-llvm", str(source)], ir, timeout=60)
+    validate_ir(ir)
+    expected = EXPECTED / (source.stem + ".expected")
+    if not expected.is_file():
+        return False
+    executable = directory / source.stem
+    libraries = ["-lm", "-lpthread", "-ldl"]
+    run_checked(
+        ["clang", "-O2", str(ir), str(runtime), *libraries, "-o", str(executable)],
+        directory / (source.stem + ".link.log"),
+    )
+    output = directory / (source.stem + ".stdout")
+    run_checked([str(executable)], output, timeout=30)
+    if output.read_text().strip() != expected.read_text().strip():
+        raise RuntimeError(f"wrong executable output: {source.stem} via {compiler}; see {output}")
+    return True
+
+
 def check_goldens(compiler: Path, directory: Path, runtime: Path) -> dict[str, int]:
     directory.mkdir()
     sources = sorted((ROOT / "tests/golden").glob("*.mn"))
     if not sources:
         raise RuntimeError("golden corpus is empty")
-    executed = 0
-    for source in sources:
-        ir = directory / (source.stem + ".ll")
-        run_checked([str(compiler), "emit-llvm", str(source)], ir, timeout=60)
+    recorded = {path.stem for path in EXPECTED.glob("*.expected")}
+    missing = recorded - {source.stem for source in sources}
+    if not recorded or missing:
+        raise RuntimeError(f"recorded outputs without a program: {sorted(missing)}")
+
+    def check(source: Path) -> tuple[bool, str]:
+        try:
+            return check_golden(compiler, directory, runtime, source), ""
+        except (RuntimeError, OSError, subprocess.SubprocessError) as error:
+            return False, f"{source.stem}: {error}"
+
+    with ThreadPoolExecutor(max_workers=max(1, (os.cpu_count() or 2) - 2)) as pool:
+        results = list(pool.map(check, sources))
+    failures = [failure for _, failure in results if failure]
+    if failures:
+        raise RuntimeError(f"{len(failures)} golden(s) failed:\n" + "\n".join(failures))
+    return {"llvm_valid": len(sources), "executed": sum(ran for ran, _ in results)}
+
+
+def write_seed(compiler: Path, source: Path, work: Path, manifest: dict[str, object]) -> None:
+    """Replace the seed with what a verified compiler emits for each target."""
+    packed: dict[str, bytes] = {}
+    for name, target in SEED_TARGETS.items():
+        ir = work / name.removesuffix(".gz")
+        run_checked([str(compiler), "emit-llvm", str(source), "--target", target], ir)
         validate_ir(ir)
-        if source.stem in EXECUTABLE_GOLDENS:
-            executable = directory / source.stem
-            run_checked(
-                [
-                    "clang",
-                    "-O2",
-                    str(ir),
-                    str(runtime),
-                    "-lm",
-                    "-lpthread",
-                    "-ldl",
-                    "-o",
-                    str(executable),
-                ],
-                directory / (source.stem + ".link.log"),
+        # A fixed timestamp keeps the archive reproducible.
+        packed[name] = gzip.compress(ir.read_bytes(), compresslevel=9, mtime=0)
+    SEED.mkdir(parents=True, exist_ok=True)
+    for name, data in packed.items():
+        (SEED / name).write_bytes(data)
+    sums = {name: hashlib.sha256(data).hexdigest() for name, data in packed.items()}
+    (SEED / "SHA256SUMS").write_text(
+        "".join(f"{digest}  {name}\n" for name, digest in sorted(sums.items())), newline="\n"
+    )
+    record = {
+        "version": (ROOT / "VERSION").read_text().strip(),
+        "files": {name: {"sha256": sums[name], "target": SEED_TARGETS[name]} for name in sums},
+        **{
+            key: manifest[key]
+            for key in (
+                "source_sha256",
+                "stage2_ir_sha256",
+                "runtime_sha256",
+                "clang",
+                "stage1_goldens",
+                "stage2_goldens",
             )
-            output = directory / (source.stem + ".stdout")
-            run_checked([str(executable)], output, timeout=30)
-            expected = ROOT / "tests/integration/expected" / (source.stem + ".expected")
-            if output.read_text().strip() != expected.read_text().strip():
-                raise RuntimeError(f"wrong executable output: {source.stem} via {compiler}")
-            executed += 1
-    if executed != len(EXECUTABLE_GOLDENS):
-        raise RuntimeError("one or more executable golden fixtures are missing")
-    return {"llvm_valid": len(sources), "executed": executed}
+        },
+    }
+    (SEED / "manifest.json").write_text(json.dumps(record, indent=2) + "\n", newline="\n")
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--stage1", type=Path, default=ROOT / "mapanare/self/mnc-stage1")
     parser.add_argument("--keep", action="store_true", help="artifacts are always retained")
+    parser.add_argument(
+        "--update-seed", action="store_true", help="write bootstrap/seed after everything passes"
+    )
     args = parser.parse_args()
     if sys.platform != "linux":
         parser.error("requires Linux/WSL and clang/llvm-as")
@@ -110,6 +155,8 @@ def main() -> int:
             cwd=ROOT,
             text=True,
         ).strip()
+        seeds = SEED / "SHA256SUMS"
+        manifest["seed_sums"] = seeds.read_text() if seeds.is_file() else None
         manifest["working_tree"] = subprocess.check_output(
             ["git", "status", "--short"],
             cwd=ROOT,
@@ -133,7 +180,9 @@ def main() -> int:
         validate_ir(stage2)
         stage2_object = work / "stage2.o"
         run_checked(
-            ["clang", "-O2", "-c", str(stage2), "-o", str(stage2_object)], work / "compile.log", 1800
+            ["clang", "-O2", "-c", str(stage2), "-o", str(stage2_object)],
+            work / "compile.log",
+            1800,
         )
         successor = work / "mnc-stage2"
         # The compiler exports void mn_main(), whereas the application wrapper
@@ -165,6 +214,9 @@ def main() -> int:
         require_fixed_point(stage2, stage3)
         manifest["stage2_ir_sha256"] = sha256(stage2)
         manifest["stage3_ir_sha256"] = sha256(stage3)
+        if args.update_seed:
+            write_seed(successor, source, work, manifest)
+            print(f"Wrote {SEED}", flush=True)
         manifest["status"] = "passed"
         print("PASS: both compilers pass goldens; stage2.ll == stage3.ll", flush=True)
         return 0

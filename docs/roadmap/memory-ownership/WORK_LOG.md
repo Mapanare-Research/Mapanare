@@ -1,5 +1,31 @@
 # Memory ownership work log
 
+## Status — 2026-12-23 (strict fixed point, seed, agents and streams)
+
+This section supersedes the gate limits in the 2026-10-10 status below. The
+native compiler now passes the strict gate at O2, so the slow O0 build is no
+longer needed to certify it.
+
+- Strict fixed point: a first generation built from the current source at O2
+  emits the compiler's LLVM. Generations 2, 3 and 4 then emit byte-identical
+  LLVM. Generations 1 and 2 each pass all 104 golden fixtures.
+- The checked-in seed under `bootstrap/seed/` is refreshed from that compiler.
+  `scripts/build_from_seed.sh --verify` builds the compiler with no Python.
+- Native signals, agents and finite streams are implemented and specified in
+  `docs/SPEC.md` §9–§11. Agents have a bounded queue, `try_send`,
+  `recv_timeout`, `stop()` and release on the last reference.
+- The Python compiler builds a documented subset of agents and streams with
+  its LLVM and C backends and refuses the rest. The WebAssembly backend
+  refuses agents and streams instead of emitting wrong programs.
+- The Python LLVM backend now frees a loop's strings, closures and boxes when
+  the loop body has more than one block.
+- Known Python compiler gaps: list parameters do not follow the native rule
+  (`tests/integration/test_nested_container_ownership.py`, strict xfail), and a
+  temporary list literal built inside a loop leaks.
+
+The release plan and the rest of the audit work are tracked in
+`docs/audits/2026-12-16/REMEDIATION.md`.
+
 ## Final status — 2026-10-10 (tasks 4 and 5 closed for the supported subset)
 
 Tasks 1–3 were already committed before this session. Tasks 4 and 5 are now

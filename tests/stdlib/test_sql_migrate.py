@@ -51,7 +51,8 @@ def _strip_imports(src: str) -> str:
 
 
 def _stub_externs(src: str) -> str:
-    """Replace extern declarations with stub functions returning 0."""
+    """Replace extern declarations with stub functions that return a zero value
+    of the declared type (0 when there is none)."""
     lines = src.splitlines()
     result: list[str] = []
     for line in lines:
@@ -60,7 +61,9 @@ def _stub_externs(src: str) -> str:
             # To:      fn name(args) -> RetType { return 0 }
             stub = line.replace('extern "C" ', "")
             # Add a dummy body
-            result.append(stub.rstrip() + " { return 0 }")
+            declared = stub.rsplit("->", 1)[1].strip() if "->" in stub else ""
+            zero = {"String": '""', "Bool": "false", "Float": "0.0"}.get(declared, "0")
+            result.append(stub.rstrip() + " { return " + zero + " }")
         else:
             result.append(line)
     return "\n".join(result)

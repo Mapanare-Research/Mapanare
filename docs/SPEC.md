@@ -1250,8 +1250,10 @@ let result = data |> tokenize |> classify |> format
 | `+` | Add | Addition for numeric types, concatenation for strings. |
 | `-` | Subtract | Subtraction. Also unary negation: `-x`. |
 | `*` | Multiply | Multiplication. |
-| `/` | Divide | Division. Integer division for `Int`, floating-point division for `Float`. |
-| `%` | Modulo | Remainder after integer division. |
+| `/` | Divide | Integer division truncates toward zero. For example, `-7 / 3` is `-2`. Floating-point operands use floating-point division. |
+| `%` | Remainder | For integers, `a % b` equals `a - (a / b) * b`. A nonzero remainder has the dividend's sign, so `-7 % 3` is `-1`. |
+
+For either integer operator, a zero divisor or the pair `(-9223372036854775808, -1)` is a runtime error. These checks also apply when an expression's result is unused.
 
 #### Comparison Operators
 
@@ -2153,6 +2155,25 @@ fn double(x: Int) -> Int:
 fn triple(x: Int) -> Int = x * 3
 ```
 
+A function that declares a return type must give a value on every path. The
+body has to end in a value, a `return`, a call to `panic`, a `while true` loop
+with no `break`, or an `if`/`match` whose every branch does one of these.
+Otherwise the compiler reports "'name' can end without returning a value of
+type T". Each `return` must give a value of the declared type.
+
+Assigning an element of a list parameter (`xs[i] = v`), or of a list reached
+through one, changes the caller's list. A copy the caller made earlier with
+`let` keeps its old elements. Growing the list (`push`), setting a field of a
+struct parameter, or assigning a new value to a parameter changes only the
+function's copy, and later writes through that parameter go to the copy.
+When the same list is passed for two parameters, writes through one are not
+seen through the other; do not rely on which of them reaches the caller.
+
+The Python compiler does not follow this rule yet. Without optimization a
+write through a parameter stays in the function; with optimization it can
+also change a copy made earlier with `let`. Build with `mnc` when a function
+writes through a list parameter.
+
 ### 4.6 Match Expression
 
 Pattern matching dispatches on the structure of a value. See section 5 (Pattern Matching) for full details.
@@ -2655,49 +2676,55 @@ Agent members:
 
 ```mn
 let a = spawn MyAgent()           // create and start agent
-a.request <- some_value            // send input (non-blocking)
+a.request <- some_value            // send input
 let result = sync a.response       // receive output (blocking)
 ```
 
-- `spawn Name()` creates a new agent instance and starts it running.
-- `<-` sends a message to an agent's input channel. The send is non-blocking; the message is queued in the agent's ring buffer.
-- `sync expr` blocks the current execution until the agent produces an output.
+- `spawn Name()` starts the agent on a thread of its own. Its state is set up
+  and `on_init()` runs before it handles a message.
+- `a.port <- value` puts a message on the agent's queue. The queue holds 256
+  messages (64 on mobile targets); when it is full the sender waits for room.
+  Sending to an agent that has stopped ends the program with an error.
+- `a.port.try_send(value)` queues the message if there is room and returns
+  `true`; it returns `false` when the queue is full or the agent has stopped.
+- `sync a.output` waits for the agent's next reply. Replies come back in the
+  order the messages were sent. Waiting on an agent that has stopped and has
+  no replies left ends the program with an error.
+- `a.output.recv_timeout(ms)` waits up to `ms` milliseconds and returns an
+  `Option`: `None` on a timeout, or once the agent has stopped with no
+  replies left.
+- `a.stop()` stops the agent: it finishes the message in progress, drops the
+  messages still queued, runs `on_stop()`, and ends. Replies it already
+  produced can still be taken. `stop()` waits for the agent's thread.
+- When the last reference to an agent goes away, the program waits for the
+  agent to handle the messages already queued, then the agent stops.
 
 ### 9.4 Lifecycle
 
-Every agent progresses through defined lifecycle states:
-
-```
-init --> running --> paused --> stopped
-              |                   ^
-              +-------------------+
-```
-
-| State | Description |
-|---|---|
-| `init` | Agent is created. `on_init()` is called. Resources are allocated. |
-| `running` | Agent is processing messages from its input channels. |
-| `paused` | Agent is temporarily suspended. Messages are buffered but not processed. |
-| `stopped` | Agent has terminated. `on_stop()` is called. Resources are released. |
+An agent is *running* from `spawn` until it stops, either through `stop()`
+or because the last reference to it went away. `on_init()` runs when it
+starts and `on_stop()` after its last message. Pausing an agent is not
+implemented.
 
 ### 9.5 Typed Channels
 
-Agent channels are typed and bounded. The type is declared in the agent definition. In the native runtime, channels are implemented as lock-free SPSC (single-producer, single-consumer) ring buffers.
+Agent channels are typed. A message must have the type its input declares,
+and a reply has the type of the output. Each agent has one bounded queue for
+its inputs.
 
 ### 9.6 Backpressure
 
-When an agent's input buffer reaches capacity, the sending side is notified. The sender can:
-
-- Block until space is available (default behavior with `sync`).
-- Drop the message (configurable policy).
-- Apply a timeout and fail with a `Result`.
-
-Backpressure propagates through pipelines automatically.
+A full queue makes `<-` wait, and `try_send` lets the sender decide what to
+do instead. `recv_timeout` bounds how long a receiver waits. Dropping
+messages by policy is not implemented.
 
 ### 9.7 Supervision
 
-Agents can be configured with restart policies for failure recovery:
+> **Note:** Restart policies on `spawn` are planned and not implemented by
+> either compiler. `stdlib/agent/supervisor.mn` provides supervision trees as
+> a library (v5.42.0).
 
+<!-- pseudo -->
 ```mn
 let worker = spawn MyAgent() @restart("always", 3, 60)
 ```
@@ -2708,7 +2735,14 @@ let worker = spawn MyAgent() @restart("always", 3, 60)
 | `never` | Let the agent stay stopped on failure. |
 | `transient` | Restart only on unexpected failures (not on normal exit). |
 
-Supervision trees can be built by having agents spawn and monitor child agents.
+### 9.8 The Python Compiler's Subset
+
+The native compiler (`mnc`) implements this whole section. The Python
+compiler runs agents with one input, at most one output, no state, and a
+single `handle` method that takes the message (no `self`). Messages and
+replies must be `Int`, `Float`, `Bool` or `String`, and an agent supports
+`<-`, `sync` and `stop()`. Anything else is refused with an error that ends
+in "is not supported by the Python compiler; build with mnc".
 
 ---
 
@@ -2789,76 +2823,83 @@ Signal updates propagate in topological order of the dependency graph. If signal
 
 ### 11.1 Overview
 
-Streams are asynchronous iterables that produce values over time. They are the primary abstraction for handling sequences of events, data chunks, and real-time feeds.
+A stream is a lazy, finite sequence: a source and a chain of operations that
+run only when something consumes the stream.
 
 ### 11.2 Declaration and Usage
 
 ```mn
-// Create a stream from values
-let s = Stream::from([1, 2, 3, 4, 5])
-
-// Consume a stream
-for value in s:
-    print("${value}")
+fn main():
+    let numbers: List<Int> = [1, 2, 3, 4, 5, 6]
+    let s = stream(numbers).filter((n) => n % 2 == 0).map((n) => n * n)
+    for value in s:
+        print(str(value))
+    let total = stream(numbers).fold(0, (acc, n) => acc + n)
+    print(str(total))
 ```
 
-### 11.3 Stream Operators
+`stream(x)` and `Stream::from(x)` make a stream from a `List`, a `Map` (its
+keys) or a range.
 
-Streams support a rich set of composable operators. These can be chained with the pipe operator.
+### 11.3 Stream Operators
 
 | Operator | Description |
 |---|---|
 | `map(fn)` | Transform each element. |
-| `filter(fn)` | Keep elements matching a predicate. |
-| `flat_map(fn)` | Map each element to a stream, then flatten. |
-| `take(n)` | Emit only the first `n` elements. |
+| `filter(fn)` | Keep elements for which `fn` returns `true`. |
+| `take(n)` | Stop after the first `n` elements. |
 | `skip(n)` | Skip the first `n` elements. |
-| `chunk(n)` | Group elements into chunks of size `n`. |
-| `zip(other)` | Pair elements from two streams. |
-| `merge(other)` | Interleave elements from two streams. |
-| `fold(init, fn)` | Reduce the stream to a single value. |
-| `scan(init, fn)` | Like fold, but emits each intermediate accumulator. |
-| `distinct()` | Remove consecutive duplicates. |
-| `throttle(ms)` | Emit at most one element per time window. |
-| `debounce(ms)` | Emit only after a quiet period. |
-| `collect()` | Collect all elements into a `List`. |
+| `collect()` | Consume the stream into a `List`. |
+| `fold(init, fn)` | Consume the stream into one value. |
+| `for_each(fn)` | Consume the stream, calling `fn` on each element. |
 
-<!-- pseudo -->
-```mn
-let result = numbers
-    |> Stream::filter((n) => n % 2 == 0)
-    |> Stream::map((n) => n * n)
-    |> Stream::take(10)
-    |> Stream::fold(0, (acc, n) => acc + n)
-```
+A `for` loop also consumes a stream. Elements are pulled one at a time, so a
+chain does no more work than its consumer needs: `take(2)` after `filter`
+stops calling the filter once two elements have passed.
 
-### 11.4 Backpressure
+`flat_map`, `chunk`, `zip`, `merge`, `scan`, `distinct`, `throttle` and
+`debounce` are planned.
 
-Streams have built-in backpressure. When a consumer processes values slower than the producer emits them, the producer is throttled automatically.
+### 11.4 Evaluation
 
-Backpressure strategies:
+In the native compiler a stream is a recipe. The source, the functions and
+the counts are evaluated once, where the stream is written; each time the
+stream is consumed, the chain runs again from the start and reads the source
+as it is then. A stream cannot leave the function that builds it.
 
-| Strategy | Behavior |
-|---|---|
-| `buffer(n)` | Buffer up to `n` elements, then apply backpressure. |
-| `drop_oldest` | Drop the oldest buffered element when full. |
-| `drop_newest` | Drop the newest (incoming) element when full. |
-| `error` | Raise an error when the buffer overflows. |
+Streams are pulled by their consumer, so there is no backpressure to
+configure. Buffering strategies are planned for asynchronous sources.
 
-### 11.5 Stream Fusion
+### 11.5 Compilation
 
-The compiler optimizes adjacent stream operators by fusing them into a single pass. This eliminates intermediate allocations and reduces overhead. Fusion does not change observable behavior.
+The native compiler compiles a whole chain into one loop, with no stream
+object at run time. The Python compiler links the stages through the
+runtime's stream engine. Neither changes the order in which elements reach
+the functions.
 
-### 11.6 Lazy vs Eager
+### 11.6 The Python Compiler's Subset
 
-Stream operators are lazy by default — they are not evaluated until the stream is consumed (via `for`, `fold`, `collect`, or `for_each`). This enables efficient composition of long operator chains.
+The Python compiler supports streams of `Int`, `Float` or `Bool` made from a
+list, with functions that are named or are lambdas that capture nothing. A
+stream there is single-pass: it is used once, in the loop it was made in, and
+it cannot be stored, passed to a function, returned or chosen by an `if` or
+`match`. A stream of a list variable that may change (`let mut`, or part of
+one) must be consumed in the statement that makes it. The Python compiler
+also accepts pipe forms such as `xs |> stream() |> filter(f) |> collect`,
+which the native compiler does not. Anything else is refused with an error
+that ends in "is not supported by the Python compiler; build with mnc".
 
 ---
 
 ## 12. Pipe Definitions
 
+> **Note:** Neither compiler can spawn a pipe yet. A pipe definition
+> compiles, but `spawn` on a pipe is an error. The example shows the
+> planned use.
+
 Named pipelines compose agents into data-processing graphs:
 
+<!-- pseudo -->
 ```mn
 agent Tokenizer:
     input text: String
@@ -2959,6 +3000,7 @@ The following functions are available without import:
 | `Err(error)` | `(E) -> Result<T, E>` | Wrap an error in `Err`. |
 | `signal(value)` | `(T) -> Signal<T>` | Create a mutable signal with an initial value. |
 | `stream(value)` | `(T) -> Stream<T>` | Create a stream from a value. |
+| `panic(message)` | `(String) -> Never` | Print `mapanare panic: ` and the message to stderr and exit with status 1. A function can define its own `panic`, which then takes precedence. |
 
 ---
 
@@ -3113,7 +3155,7 @@ Declare external C functions using `extern "C"`:
 
 ```mn
 extern "C" fn sqrt(x: Float) -> Float
-extern "C" fn puts(s: String) -> Int
+extern "C" fn llabs(x: Int) -> Int
 ```
 
 External functions can then be called directly:
@@ -3143,15 +3185,37 @@ See §18.1 for C FFI details and §18.3 for calling conventions. The generated w
 
 ### 18.3 Calling Conventions
 
-All FFI functions use the C calling convention. Types are mapped as:
+All FFI functions use the C calling convention. The two directions support
+different types.
+
+**Calling C from Mapanare (`extern "C"`).** Only these types have a defined
+C form:
 
 | Mapanare Type | C Type |
 |---|---|
 | `Int` | `int64_t` |
 | `Float` | `double` |
-| `Bool` | `int32_t` (0 or 1) |
-| `String` | `const char*` |
-| `Void` | `void` |
+| `Void` (result only) | `void` |
+
+Other types can be written in an `extern "C"` declaration, but their form
+belongs to the runtime and differs between the two backends, so do not pass
+them to C code of your own:
+
+- `Bool` is passed without the widening that C expects for `bool`. Pass an
+  `Int` holding 0 or 1 instead.
+- `String` is not a C string. It is the runtime's two-word string value
+  (`const char *data`, then an `int64_t` whose low 63 bits are the length and
+  whose top bit marks heap memory), and the text is not NUL-terminated. Only
+  the runtime's own `__mn_*` functions accept it.
+- Lists, maps, structs, enums, options and results are runtime values with
+  no stable C layout.
+
+**Calling Mapanare from another language (`mapanare bind`).** Exported
+functions may take and return `Int` (`int64_t`), `Float` (`double`), `Bool`
+(C `bool`), `Void`, `String` (the two-word value above) and structs of these
+types. The generated Python wrapper converts strings to and from `str` and
+frees every returned string with `__mn_str_free`. The generator refuses any
+other type with an error instead of guessing a layout.
 
 ---
 
@@ -3474,9 +3538,13 @@ The `stdlib/wasm/runtime.mn` module provides WASI syscall wrappers:
 | `proc_exit(code)` | `proc_exit` |
 | `random(len)` | `random_get` |
 
-### 24.6 Signal and Stream Support
+### 24.6 Signal, Stream and Agent Support
 
-Signals and streams compile to WASM with eager evaluation semantics. Signal subscriptions fire synchronously, and stream operators are inlined as direct function calls (no async runtime in WASM).
+Signals compile to WASM with eager evaluation semantics, and signal
+subscriptions fire synchronously. The WASM backend refuses agents and
+streams with an error that names the function, because it has no thread or
+queue for agents and its stream code has not been verified to run; build a
+native program for those.
 
 ---
 

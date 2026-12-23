@@ -10,6 +10,7 @@ import re
 import shutil
 import subprocess
 import tarfile
+import tempfile
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -347,8 +348,11 @@ def load_lockfile(project_dir: str) -> LockFile:
 def save_lockfile(lockfile: LockFile, project_dir: str) -> None:
     """Save lock file to mapanare.lock in the project directory."""
     path = os.path.join(project_dir, "mapanare.lock")
-    with open(path, "w", encoding="utf-8") as f:
-        f.write(lockfile.to_json())
+    with tempfile.TemporaryDirectory(dir=project_dir) as staging:
+        pending = os.path.join(staging, "mapanare.lock")
+        with open(pending, "w", encoding="utf-8") as f:
+            f.write(lockfile.to_json())
+        os.replace(pending, path)
 
 
 # ---------------------------------------------------------------------------
@@ -390,6 +394,84 @@ def _get_git_commit(repo_dir: str) -> str:
         return "unknown"
 
 
+def _load_install_lock(project_dir: str) -> LockFile:
+    try:
+        lock = load_lockfile(project_dir)
+    except (LockFileError, OSError, ValueError, KeyError, TypeError, AttributeError) as e:
+        raise PackageError(f"invalid mapanare.lock: {e}") from e
+    if lock.lockfile_version != 1:
+        raise PackageError(f"unsupported mapanare.lock version: {lock.lockfile_version}")
+    seen: set[str] = set()
+    for pin in lock.packages:
+        if not all(isinstance(v, str) for v in pin.to_dict().values()) or pin.name in seen:
+            raise PackageError("invalid or duplicate dependency in mapanare.lock")
+        seen.add(pin.name)
+    return lock
+
+
+def _validate_install_path(project_dir: str, name: str, version: str) -> str:
+    """Only install into one non-symlink child of the project's module directory."""
+    if not re.fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9_-]*", name) or not re.fullmatch(
+        r"[a-zA-Z0-9.+~^=<>*, -]+", version
+    ):
+        raise PackageError(f"invalid package name or version: {name}@{version}")
+    parent = os.path.join(project_dir, MAPANARE_PACKAGES_DIR)
+    dest = os.path.join(parent, f"{name}-{'latest' if version == '*' else version}")
+    if os.path.islink(parent) or os.path.islink(dest):
+        raise PackageError(f"refusing symbolic link in package destination: {dest}")
+    return dest
+
+
+def _install_locked(project_dir: str, dep: Dependency, pin: LockedDependency) -> None:
+    """Restore the pinned content without re-resolving or changing sources."""
+    target = _validate_install_path(project_dir, dep.name, pin.version)
+    registry = pin.commit.startswith("sha256:")
+    if pin.commit != "local" and not re.fullmatch(r"sha256:[0-9a-f]{64}", pin.integrity):
+        raise PackageError(f"missing or invalid locked content hash for {dep.name}")
+    if registry:
+        expected = f"{REGISTRY_URL}/api/packages/{dep.name}/{pin.version}/download"
+        if dep.git or pin.git != expected:
+            raise PackageError(f"registry source differs from lock for {dep.name}")
+        if not re.fullmatch(r"sha256:[0-9a-f]{64}", pin.commit):
+            raise PackageError(f"invalid locked archive checksum for {dep.name}")
+    elif pin.commit != "local" and pin.git != (dep.git or _default_git_url(dep.name)):
+        raise PackageError(f"git source differs from lock for {dep.name}")
+
+    if os.path.isdir(target):
+        if pin.integrity and _compute_integrity(target) != pin.integrity:
+            raise PackageError(f"installed content differs from lock for {dep.name}")
+        if not registry and pin.commit != "local" and _get_git_commit(target) != pin.commit:
+            raise PackageError(f"installed commit differs from lock for {dep.name}")
+        return
+
+    if registry:
+        _registry_download(dep.name, project_dir, pin.version, pin.commit, pin.integrity)
+        return
+    if not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", pin.commit):
+        raise PackageError(f"missing local install or invalid locked commit for {dep.name}")
+    parent = os.path.dirname(target)
+    os.makedirs(parent, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=parent) as staging:
+        checkout = os.path.join(staging, "checkout")
+        try:
+            subprocess.run(
+                ["git", "clone", "--no-checkout", "--", pin.git, checkout],
+                capture_output=True,
+                check=True,
+            )
+            subprocess.run(
+                ["git", "checkout", "--detach", pin.commit],
+                cwd=checkout,
+                capture_output=True,
+                check=True,
+            )
+        except (OSError, subprocess.CalledProcessError) as e:
+            raise PackageError(f"failed to restore locked commit for {dep.name}: {e}") from e
+        if pin.integrity and _compute_integrity(checkout) != pin.integrity:
+            raise PackageError(f"git content differs from lock for {dep.name}")
+        os.replace(checkout, target)
+
+
 def install_all(project_dir: str) -> list[LockedDependency]:
     """Install all dependencies from mapanare.toml.
 
@@ -397,11 +479,17 @@ def install_all(project_dir: str) -> list[LockedDependency]:
     Returns list of locked dependencies.
     """
     manifest = load_manifest(project_dir)
+    lock = _load_install_lock(project_dir)
     if not manifest.dependencies:
         return []
 
     results: list[LockedDependency] = []
     for dep_name, dep in manifest.dependencies.items():
+        pin = lock.find(dep_name)
+        if pin and (pin.version == dep.version or _satisfies_constraint(pin.version, dep.version)):
+            _install_locked(project_dir, dep, pin)
+            results.append(pin)
+            continue
         locked = install_package(
             package_name=dep_name,
             project_dir=project_dir,
@@ -427,21 +515,18 @@ def install_package(
     2. Try the Mapanare package registry
     3. Fall back to convention-based git URL
     """
+    _validate_install_path(project_dir, package_name, version)
+    _load_install_lock(project_dir)
     # If explicit git URL given, skip registry
     if git_url:
         return _install_from_git(package_name, project_dir, git_url, branch, version)
 
-    # Try registry first
-    try:
-        locked = _install_from_registry(package_name, project_dir, version)
-        if locked:
-            # Update manifest and lockfile
-            _update_manifest_and_lock(package_name, project_dir, locked, version)
-            return locked
-    except PackageError:
-        pass  # Fall through to git
-
-    # Fall back to git
+    # Only an absent package permits the historical Git fallback. Registry
+    # failures (especially integrity failures) must never switch sources.
+    locked = _install_from_registry(package_name, project_dir, version)
+    if locked:
+        _update_manifest_and_lock(package_name, project_dir, locked, version)
+        return locked
     return _install_from_git(package_name, project_dir, None, branch, version)
 
 
@@ -754,38 +839,57 @@ def _install_from_registry(
         if e.code == 404:
             return None
         raise PackageError(f"registry error ({e.code})") from e
-    except urllib.error.URLError:
-        return None  # Registry unreachable, fall back to git
+    except (urllib.error.URLError, ValueError, TimeoutError) as e:
+        raise PackageError(f"failed to read registry metadata for {package_name}: {e}") from e
 
     # Find best matching version
-    available = [v["version"] for v in pkg_info["versions"] if not v.get("yanked", False)]
-    if not available:
-        return None
-
-    # Simple version resolution
+    if not isinstance(pkg_info, dict) or not isinstance(pkg_info.get("versions"), list):
+        raise PackageError(f"invalid registry metadata for {package_name}")
+    versions = pkg_info["versions"]
+    if any(not isinstance(v, dict) or not isinstance(v.get("version"), str) for v in versions):
+        raise PackageError(f"invalid registry version for {package_name}")
+    available = [v["version"] for v in versions if not v.get("yanked", False)]
     best = _resolve_best_local(available, version_constraint)
     if not best:
-        return None
+        raise PackageError(f"no available version of {package_name} matches {version_constraint}")
 
     # Get expected checksum from metadata
     expected_checksum = ""
-    for v in pkg_info["versions"]:
+    for v in versions:
         if v["version"] == best:
-            expected_checksum = v.get("checksum", "")
+            expected_checksum = v.get("checksum") or v.get("integrity", "")
             break
 
-    # Download the tarball
-    dl_url = f"{REGISTRY_URL}/api/packages/{urllib.parse.quote(package_name)}/{best}/download"
+    return _registry_download(package_name, project_dir, best, expected_checksum)
+
+
+def _registry_download(
+    package_name: str,
+    project_dir: str,
+    best: str,
+    expected_checksum: str,
+    expected_integrity: str = "",
+) -> LockedDependency:
+    """Verify the exact archive, then extract and check it before replacing any install."""
+    import urllib.error
+    import urllib.request
+
+    pkg_dir = _validate_install_path(project_dir, package_name, best)
+    if not isinstance(expected_checksum, str) or not re.fullmatch(
+        r"sha256:[0-9a-f]{64}", expected_checksum
+    ):
+        raise PackageError(f"missing or invalid SHA256 checksum for {package_name}@{best}")
+    dl_url = f"{REGISTRY_URL}/api/packages/{package_name}/{best}/download"
     try:
         req = urllib.request.Request(dl_url, method="GET")
         with urllib.request.urlopen(req, timeout=60) as resp:
             tarball_data = resp.read()
-    except (urllib.error.HTTPError, urllib.error.URLError) as e:
+    except (urllib.error.URLError, TimeoutError) as e:
         raise PackageError(f"failed to download {package_name}@{best}: {e}") from e
 
     # Verify SHA256 checksum (supply-chain baseline)
     actual_checksum = f"sha256:{hashlib.sha256(tarball_data).hexdigest()}"
-    if expected_checksum and actual_checksum != expected_checksum:
+    if actual_checksum != expected_checksum:
         raise PackageError(
             f"SHA256 mismatch for {package_name}@{best}: "
             f"expected {expected_checksum}, got {actual_checksum}"
@@ -794,28 +898,54 @@ def _install_from_registry(
     # Extract to mn_modules/<name>-<version>/
     packages_dir = os.path.join(project_dir, MAPANARE_PACKAGES_DIR)
     os.makedirs(packages_dir, exist_ok=True)
-    pkg_dir = os.path.join(packages_dir, f"{package_name}-{best}")
-
-    if os.path.isdir(pkg_dir):
-        shutil.rmtree(pkg_dir)
-    os.makedirs(pkg_dir)
-
-    with tarfile.open(fileobj=io.BytesIO(tarball_data), mode="r:gz") as tar:
-        # Security check
-        for member in tar.getmembers():
-            if member.name.startswith("/") or ".." in member.name:
-                raise PackageError(f"unsafe path in tarball: {member.name}")
-        tar.extractall(pkg_dir, filter="data")
-
-    integrity = _compute_integrity(pkg_dir)
+    try:
+        with tempfile.TemporaryDirectory(dir=packages_dir) as staging:
+            payload = os.path.join(staging, "payload")
+            os.mkdir(payload)
+            with tarfile.open(fileobj=io.BytesIO(tarball_data), mode="r:gz") as tar:
+                for member in tar.getmembers():
+                    if not (member.isfile() or member.isdir()):
+                        raise PackageError(f"unsupported archive entry: {member.name}")
+                    if member.name.startswith("/") or ".." in member.name:
+                        raise PackageError(f"unsafe path in tarball: {member.name}")
+                tar.extractall(payload, filter="data")
+            integrity = _compute_integrity(payload)
+            if expected_integrity and integrity != expected_integrity:
+                raise PackageError(f"extracted content differs from lock for {package_name}")
+            _publish_install(payload, pkg_dir)
+    except (tarfile.TarError, EOFError, OSError) as e:
+        raise PackageError(f"failed to install {package_name}@{best}: {e}") from e
 
     return LockedDependency(
         name=package_name,
         version=best,
-        git=f"{REGISTRY_URL}/api/packages/{package_name}/{best}/download",
+        git=dl_url,
         commit=actual_checksum,
         integrity=integrity,
     )
+
+
+def _publish_install(payload: str, target: str) -> None:
+    """Swap a fully checked directory and restore the prior copy on rename failure."""
+    if not os.path.isdir(target):
+        os.replace(payload, target)
+        return
+    # Keep the backup outside the automatically cleaned staging tree so a
+    # failed rollback still leaves the previous installation recoverable.
+    backup = tempfile.mkdtemp(prefix=".previous-", dir=os.path.dirname(target))
+    previous = os.path.join(backup, "package")
+    try:
+        os.replace(target, previous)
+    except OSError:
+        os.rmdir(backup)
+        raise
+    try:
+        os.replace(payload, target)
+    except OSError:
+        os.replace(previous, target)
+        os.rmdir(backup)
+        raise
+    shutil.rmtree(backup, ignore_errors=True)
 
 
 def _resolve_best_local(available: list[str], constraint: str) -> str | None:

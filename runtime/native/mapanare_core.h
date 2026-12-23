@@ -179,6 +179,10 @@ MN_EXPORT double __mn_str_to_float(MnString s);
  *  on both Win64 (rcx, rdx) and SysV AMD64 (rdi, rsi). */
 MN_EXPORT void __mn_str_free(const char *data, int64_t len_with_heap_bit);
 
+/** Take one more share of a heap string (same decomposed arguments).
+ *  Each share is released with __mn_str_free. Static strings are ignored. */
+MN_EXPORT void __mn_str_retain(const char *data, int64_t len_with_heap_bit);
+
 /** v5.8.3 Wb.1: convenience wrapper for C-side callers that have an
  *  ``MnString`` by value and don't want to spell out the bitfield
  *  reinterpretation themselves. Forwards to the decomposed-args
@@ -253,6 +257,8 @@ typedef struct MnElementOps {
     void (*copy)(void *dst, const void *src);
     void (*drop)(void *value);
     const MnOwnedField *fields;
+    /** Number of fields; when fields is NULL, 1 marks callbacks that only
+     *  adjust reference counts (appends may then share a prefix). */
     int64_t field_count;
 } MnElementOps;
 
@@ -287,6 +293,30 @@ MN_EXPORT void __mn_list_retain(MnList *list);
 /** Push an element (copied from `elem_ptr`) onto the end of the list. */
 MN_EXPORT void __mn_list_push(MnList *list, const void *elem_ptr);
 
+/** Policies for String and List elements, shared with compiled code. */
+extern MN_EXPORT const MnElementOps __mn_string_element_ops;
+extern MN_EXPORT const MnElementOps __mn_list_element_ops;
+
+/** Push onto a list of statically known element type. The first push onto an
+ *  unallocated list sets its element size and policy (ops may be NULL). */
+MN_EXPORT void __mn_list_push_typed(MnList *list, const void *elem_ptr,
+                                    int64_t elem_size, const MnElementOps *ops);
+
+/** Make the list the sole owner of its buffer before an in-place write. */
+MN_EXPORT void __mn_list_detach(MnList *list);
+
+/** Reference-counted payload box. `drop` (may be NULL) destroys the contents
+ *  when the last share is released. Retain and release accept NULL. */
+MN_EXPORT void *__mn_box_new(int64_t size, void (*drop)(void *));
+MN_EXPORT void __mn_box_retain(void *payload);
+MN_EXPORT void __mn_box_release(void *payload);
+
+/** Box drop for a String payload: releases the string. */
+MN_EXPORT void __mn_str_drop(void *payload);
+
+/** A new box holding a copy of the string at `value`, freed with the box. */
+MN_EXPORT void *__mn_str_box(const MnString *value);
+
 /** Get pointer to element at index `i`. Returns NULL if out of bounds. */
 MN_EXPORT void *__mn_list_get(MnList *list, int64_t i);
 
@@ -314,6 +344,9 @@ MN_EXPORT void __mn_list_clear(MnList *list);
 /** Release a list handle. Raw lists free only the buffer; the last owner of an
  *  owned list also drops its elements. */
 MN_EXPORT void __mn_list_free(MnList *list);
+
+/** __mn_list_free with the signature that a box uses to drop its contents. */
+MN_EXPORT void __mn_list_drop(void *list);
 
 /** Concatenate two lists into a new list. Both must have the same elem_size. */
 MN_EXPORT MnList __mn_list_concat(MnList *a, MnList *b);

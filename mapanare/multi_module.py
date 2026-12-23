@@ -380,6 +380,7 @@ def build_import_remap(
                 ns_name = f"{mod_name}_{export_name}"
                 if export_name in fn_rename:
                     mapping.fn_map[ns_name] = fn_rename[export_name]
+                    mapping.fn_map[export_name] = fn_rename[export_name]
                 if export_name in type_rename:
                     mapping.type_map[export_name] = type_rename[export_name]
                     # Also map namespace access for types
@@ -404,14 +405,19 @@ def build_import_remap(
 
 
 def remap_mir_references(mir: MIRModule, mapping: ImportMapping) -> None:
-    """Rewrite name references in a MIR module using the import mapping. Mutates in-place."""
+    """Rewrite name references in a MIR module using the import mapping. Mutates in-place.
+
+    A name that the module defines itself keeps meaning its own function.
+    """
+    own_names = {fn.name for fn in mir.functions}
+    fn_map = {name: new for name, new in mapping.fn_map.items() if name not in own_names}
     for fn in mir.functions:
         fn.return_type = _rename_mir_type(fn.return_type, mapping.type_map)
         for param in fn.params:
             param.ty = _rename_mir_type(param.ty, mapping.type_map)
         for block in fn.blocks:
             for inst in block.instructions:
-                _rename_instruction(inst, mapping.fn_map, mapping.type_map)
+                _rename_instruction(inst, fn_map, mapping.type_map)
 
 
 # ---------------------------------------------------------------------------
@@ -618,6 +624,8 @@ def compile_multi_module_mir(
     skip_check: bool = False,
     no_verify: bool = False,
     resolver: ModuleResolver | None = None,
+    *,
+    root_program: Program | None = None,
 ) -> str:
     """Compile a root .mn file and all its imports into a single LLVM IR string.
 
@@ -644,7 +652,9 @@ def compile_multi_module_mir(
     # callers in mapanare/cli.py pass the package-aware one (Ps.3).
     if resolver is None:
         resolver = ModuleResolver()
-    ast = parse(root_source, filename=root_file)
+    # A binding build has already marked the root's exported functions public.
+    # Reparsing would lose those flags before dead-function elimination.
+    ast = root_program if root_program is not None else parse(root_source, filename=root_file)
     if skip_check:
         # Run check for import resolution but ignore semantic errors
         from mapanare.semantic import check

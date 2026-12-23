@@ -289,6 +289,44 @@ _OP_TO_TRAIT: dict[str, str] = {"+": "Add", "-": "Sub", "*": "Mul", "/": "Div"}
 # ---------------------------------------------------------------------------
 
 
+def _gives_value(node: object) -> bool:
+    """Whether a block or expression always ends with a value or never ends."""
+    if isinstance(node, Block):
+        if not node.stmts:
+            return False
+        last = node.stmts[-1]
+        if isinstance(last, WhileLoop):
+            forever = isinstance(last.condition, BoolLiteral) and last.condition.value
+            return forever and not _has_break(last.body)
+        if isinstance(last, ExprStmt):
+            return _gives_value(last.expr)
+        return isinstance(last, (ReturnStmt, BreakStmt, ContinueStmt))
+    if isinstance(node, (IfExpr, IfLetExpr)):
+        return _gives_value(node.then_block) and _gives_value(node.else_block)
+    if isinstance(node, MatchExpr):
+        return all(_gives_value(arm.body) for arm in node.arms)
+    return node is not None and not isinstance(node, (AssignExpr, SendExpr))
+
+
+def _is_plain_value(expr: Expr) -> bool:
+    """Whether an expression is itself the value, and control goes past it."""
+    if isinstance(expr, CallExpr) and isinstance(expr.callee, Identifier):
+        return expr.callee.name not in ("panic", "abort", "exit", "__mn_exit")
+    return not isinstance(expr, (IfExpr, IfLetExpr, MatchExpr, AssignExpr, SendExpr))
+
+
+def _has_break(node: object) -> bool:
+    """Whether a ``break`` in ``node`` ends the loop around it."""
+    if isinstance(node, Block):
+        return any(
+            isinstance(s, BreakStmt) or (isinstance(s, ExprStmt) and _has_break(s.expr))
+            for s in node.stmts
+        )
+    if isinstance(node, (IfExpr, IfLetExpr)):
+        return _has_break(node.then_block) or _has_break(node.else_block)
+    return isinstance(node, MatchExpr) and any(_has_break(arm.body) for arm in node.arms)
+
+
 class SemanticChecker:
     """Walks the AST and performs semantic analysis.
 
@@ -321,6 +359,10 @@ class SemanticChecker:
         # v4.33.0: track enclosing function's return type for `?` operator
         # type checking. Set by _check_fn, read by the ErrorPropExpr handler.
         self._current_fn_return_type: TypeInfo | None = None
+        # (enum, variant) -> the enum definition and what the variant holds.
+        self._variant_fields: dict[tuple[str, str], tuple[EnumDef, list[TypeExpr]]] = {}
+        # What `return` has to give: None where that is not declared.
+        self._declared_return: TypeInfo | None = None
         self._current_fn_name: str = ""
         # v4.55.0: const folding table (name -> folded value)
         self._const_table: dict[str, ConstantValue] = {}
@@ -563,6 +605,8 @@ class SemanticChecker:
             obj_type = self._infer_expr(expr.object)
             for a in expr.args:
                 self._infer_expr(a)
+            if obj_type.kind == TypeKind.SIGNAL and expr.method == "value" and not expr.args:
+                return obj_type.args[0] if obj_type.args else UNKNOWN_TYPE
             # Return known types for string methods
             if obj_type.kind == TypeKind.STRING:
                 _str_method_types: dict[str, TypeInfo] = {
@@ -596,6 +640,8 @@ class SemanticChecker:
             return UNKNOWN_TYPE
         if isinstance(expr, FieldAccessExpr):
             obj_type = self._infer_expr(expr.object)
+            if obj_type.kind == TypeKind.SIGNAL and expr.field_name == "value":
+                return obj_type.args[0] if obj_type.args else UNKNOWN_TYPE
             # Check agent inputs/outputs
             sym = None
             if isinstance(expr.object, Identifier):
@@ -755,11 +801,12 @@ class SemanticChecker:
                 return TypeInfo(kind=TypeKind.MAP, args=[key_type, val_type])
             return TypeInfo(kind=TypeKind.MAP, args=[UNKNOWN_TYPE, UNKNOWN_TYPE])
         if isinstance(expr, ConstructExpr):
-            for fi in expr.fields:
-                self._infer_expr(fi.value)
+            given = {fi.name: self._infer_expr(fi.value) for fi in expr.fields}
             # Look up the struct/enum in scope
             sym = self.global_scope.lookup(expr.name)
             if sym is not None:
+                if isinstance(sym.node, StructDef):
+                    self._check_fields(sym.node, given, expr)
                 if sym.kind == SymbolKind.STRUCT:
                     return TypeInfo(kind=TypeKind.STRUCT, name=expr.name)
                 elif sym.kind == SymbolKind.ENUM:
@@ -775,7 +822,14 @@ class SemanticChecker:
             inner = self._infer_expr(expr.value)
             return TypeInfo(kind=TypeKind.RESULT, args=[UNKNOWN_TYPE, inner])
         if isinstance(expr, SignalExpr):
-            inner = self._infer_expr(expr.value)
+            if expr.is_computed and isinstance(expr.value, Block):
+                stmts = expr.value.stmts
+                if len(stmts) != 1 or not isinstance(stmts[0], ExprStmt):
+                    self._error("computed signals require one scalar expression", expr)
+                    return UNKNOWN_TYPE
+                inner = self._infer_expr(stmts[0].expr)
+            else:
+                inner = self._infer_expr(expr.value)
             return TypeInfo(kind=TypeKind.SIGNAL, args=[inner])
         if isinstance(expr, AssignExpr):
             return self._check_assign(expr)
@@ -1000,6 +1054,61 @@ class SemanticChecker:
 
     # -- Call expression ------------------------------------------------
 
+    def _check_fields(
+        self, struct: StructDef, given: dict[str, TypeInfo], expr: ConstructExpr
+    ) -> None:
+        """Check the fields of ``new Struct { ... }``."""
+        declared = {f.name: f.type_annotation for f in struct.fields}
+        for fi in expr.fields:
+            if fi.name not in declared:
+                self._error(f"struct {struct.name} has no field '{fi.name}'", fi)
+        missing = [name for name in declared if name not in given]
+        if missing:
+            self._error(f"struct {struct.name} needs a value for '{missing[0]}'", expr)
+        for name, got in given.items():
+            if name in declared:
+                what = f"Field '{name}' of {struct.name}"
+                self._check_member(struct, declared[name], got, what, expr)
+
+    def _check_members(
+        self,
+        owner: StructDef | EnumDef,
+        name: str,
+        wanted: list[tuple[str, TypeExpr | None]],
+        given: list[TypeInfo],
+        node: ASTNode,
+    ) -> None:
+        """Check the values given to a struct constructor or an enum variant."""
+        if len(wanted) != len(given):
+            self._error(f"{name} holds {len(wanted)} value(s), but {len(given)} given", node)
+            return
+        for (what, annotation), got in zip(wanted, given):
+            self._check_member(owner, annotation, got, f"{what} of {name}", node)
+
+    def _check_member(
+        self,
+        owner: StructDef | EnumDef,
+        annotation: TypeExpr | None,
+        got: TypeInfo,
+        what: str,
+        node: ASTNode,
+    ) -> None:
+        saved = self._current_type_params
+        self._current_type_params = set(owner.type_params or ())
+        want = self._resolve_type_expr(annotation)
+        self._current_type_params = saved
+        if got.kind != TypeKind.ERROR and not want.is_compatible_with(got):
+            self._error(
+                f"{what} expects {_type_display(want)}, got {_type_display(got)}",
+                node,
+            )
+
+    def _check_variant(self, enum: str, name: str, given: list[TypeInfo], node: ASTNode) -> None:
+        if (enum, name) in self._variant_fields:
+            owner, fields = self._variant_fields[enum, name]
+            wanted = [(f"Value {i + 1}", field) for i, field in enumerate(fields)]
+            self._check_members(owner, f"{enum}.{name}", list(wanted), given, node)
+
     def _check_call(self, expr: CallExpr) -> TypeInfo:
         # Infer argument types
         arg_types = [self._infer_expr(a) for a in expr.args]
@@ -1087,7 +1196,13 @@ class SemanticChecker:
                                 expr,
                             )
                             break
+                if expr.callee.name == "panic" and sym.node is None:
+                    if [a.kind for a in arg_types] not in ([TypeKind.STRING], [TypeKind.UNKNOWN]):
+                        self._error("'panic' takes one String, the message", expr)
                 if sym.type_info.is_function and sym.type_info.return_type:
+                    if sym.type_info.return_type.kind == TypeKind.ENUM:
+                        owner = sym.type_info.return_type.name
+                        self._check_variant(owner, expr.callee.name, arg_types, expr)
                     # Check argument count for non-builtin functions
                     if sym.type_info.param_types and len(arg_types) != len(
                         sym.type_info.param_types
@@ -1125,12 +1240,17 @@ class SemanticChecker:
             if sym.kind == SymbolKind.AGENT:
                 return TypeInfo(kind=TypeKind.AGENT, name=sym.name)
             if sym.kind == SymbolKind.STRUCT:
+                if isinstance(sym.node, StructDef):
+                    wanted = [(f"Field '{f.name}'", f.type_annotation) for f in sym.node.fields]
+                    self._check_members(sym.node, sym.name, list(wanted), arg_types, expr)
                 return TypeInfo(kind=TypeKind.STRUCT, name=sym.name)
             # Calling a variable that might be a function type
             return UNKNOWN_TYPE
 
         # Method or other callee
         self._infer_expr(expr.callee)
+        if isinstance(expr.callee, NamespaceAccessExpr):
+            self._check_variant(expr.callee.namespace, expr.callee.member, arg_types, expr)
         return UNKNOWN_TYPE
 
     # -- Assignment -----------------------------------------------------
@@ -1166,7 +1286,21 @@ class SemanticChecker:
                     expr,
                 )
             return VOID_TYPE
-        # For field/index targets, just infer both sides
+        if isinstance(expr.target, FieldAccessExpr) and expr.target.field_name == "value":
+            obj_type = self._infer_expr(expr.target.object)
+            if obj_type.kind == TypeKind.SIGNAL and obj_type.args:
+                payload = obj_type.args[0]
+                if (
+                    TypeKind.UNKNOWN not in (payload.kind, value_type.kind)
+                    and payload.kind != value_type.kind
+                ):
+                    self._error(
+                        f"Cannot assign {_type_display(value_type)} to signal "
+                        f"of type {_type_display(payload)}",
+                        expr,
+                    )
+            return VOID_TYPE
+        # For other field/index targets, just infer both sides
         self._infer_expr(expr.target)
         return VOID_TYPE
 
@@ -1494,7 +1628,10 @@ class SemanticChecker:
                 Symbol(name=p.name, kind=SymbolKind.PARAM, type_info=pt),
             )
         if isinstance(expr.body, Block):
+            saved_declared = self._declared_return
+            self._declared_return = None
             self._check_block(expr.body)
+            self._declared_return = saved_declared
             ret = UNKNOWN_TYPE
         else:
             ret = self._infer_expr(expr.body)
@@ -1788,7 +1925,7 @@ class SemanticChecker:
             self._infer_expr(stmt.expr)
         elif isinstance(stmt, ReturnStmt):
             if stmt.value is not None:
-                self._infer_expr(stmt.value)
+                self._check_result(stmt.value)
         elif isinstance(stmt, ForLoop):
             self._check_for(stmt)
         elif isinstance(stmt, ForAwaitLoop):
@@ -2098,6 +2235,7 @@ class SemanticChecker:
             )
             # Register enum variants as constructors (both short and qualified names)
             for variant in defn.variants:
+                self._variant_fields[defn.name, variant.name] = (defn, variant.fields)
                 if variant.fields:
                     # Variants with payloads are constructors (functions)
                     variant_sym = Symbol(
@@ -2453,11 +2591,43 @@ class SemanticChecker:
                 p.name,
                 Symbol(name=p.name, kind=SymbolKind.PARAM, type_info=pt),
             )
-        self._check_block(fn.body)
+        declared = self._current_fn_return_type
+        known = declared.kind not in (TypeKind.VOID, TypeKind.UNKNOWN, TypeKind.UNRESOLVED)
+        saved_declared = self._declared_return
+        self._declared_return = declared if known else None
+        tail = fn.body.stmts[-1] if known and fn.body.stmts else None
+        if isinstance(tail, ExprStmt) and _is_plain_value(tail.expr):
+            self._check_block(Block(stmts=fn.body.stmts[:-1]))
+            self._check_result(tail.expr)
+        else:
+            self._check_block(fn.body)
+        if known and not _gives_value(fn.body):
+            self._error(
+                f"'{fn.name}' can end without returning a value of type {_type_display(declared)}",
+                fn,
+            )
+        self._declared_return = saved_declared
         self._pop_scope()
         self._current_type_params = saved_type_params
         self._current_fn_return_type = saved_fn_return
         self._current_fn_name = saved_fn_name
+
+    def _check_result(self, value: Expr) -> None:
+        """Check the value of a ``return``."""
+        want = self._declared_return
+        saved_expected = self._expected_type
+        if want is not None:
+            self._expected_type = want
+        try:
+            got = self._infer_expr(value)
+        finally:
+            self._expected_type = saved_expected
+        if want is not None and got.kind != TypeKind.ERROR and not want.is_compatible_with(got):
+            self._error(
+                f"'{self._current_fn_name}' returns a different type: it expects "
+                f"{_type_display(want)}, got {_type_display(got)}",
+                value,
+            )
 
     def _check_async_fn(self, fn: AsyncFnDef) -> None:
         """v4.69.0: check an async fn body with async context active."""

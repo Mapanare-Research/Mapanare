@@ -175,8 +175,9 @@ class TestTypeMapperIntegration:
         assert ty == PTR
 
     def test_fn_type(self) -> None:
+        # Code and environment; a bare code pointer would lose captures.
         ty = _rty(TypeKind.FN)
-        assert ty == PTR
+        assert ty == "{ptr, ptr}"
 
     def test_emit_simple_fn_produces_ir(self) -> None:
         """Full pipeline: parse -> lower -> emit produces IR with correct types."""

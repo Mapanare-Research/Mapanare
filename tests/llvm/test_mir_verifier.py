@@ -12,7 +12,24 @@ import os
 import pytest
 
 from mapanare.lower import lower
-from mapanare.mir import MIRVerifier, verify
+from mapanare.mir import (
+    BasicBlock,
+    Branch,
+    Const,
+    Copy,
+    Jump,
+    MIRFunction,
+    MIRModule,
+    MIRParam,
+    MIRVerifier,
+    Phi,
+    Return,
+    Value,
+    mir_bool,
+    mir_int,
+    verify,
+)
+from mapanare.mir_opt import MIROptLevel, optimize_module
 from mapanare.parser import parse
 from mapanare.semantic import check
 
@@ -66,6 +83,97 @@ class TestMIRVerifierGolden:
         ), f"MIRVerifier errors in {os.path.basename(golden_file)}:\n" + "\n".join(
             str(e) for e in errors
         )
+
+    def test_optimized_module_passes(self, golden_file: str) -> None:
+        """The optimizer keeps every use behind its definition."""
+        module, _ = optimize_module(_lower_file(golden_file), MIROptLevel.O2)
+        assert verify(module) == []
+
+
+def _messages(*blocks: BasicBlock) -> list[str]:
+    fn = MIRFunction(
+        name="f",
+        params=[MIRParam(name="c", ty=mir_bool())],
+        return_type=mir_int(),
+        blocks=list(blocks),
+    )
+    return [e.message for e in verify(MIRModule(name="t", functions=[fn]))]
+
+
+def _int(name: str) -> Value:
+    return Value(name=name, ty=mir_int())
+
+
+def _number(name: str) -> Const:
+    return Const(dest=_int(name), ty=mir_int(), value=1)
+
+
+_FORK = Branch(cond=Value(name="%c", ty=mir_bool()), true_block="a", false_block="b")
+
+
+class TestFlow:
+    """Uses need a definition on every path, and phi inputs need an edge."""
+
+    def test_undefined_value(self) -> None:
+        found = _messages(BasicBlock("entry", [Return(val=_int("%ghost"))]))
+        assert found == ["'%ghost' may be used before it is defined"]
+
+    def test_value_defined_on_one_path(self) -> None:
+        found = _messages(
+            BasicBlock("entry", [_FORK]),
+            BasicBlock("a", [_number("%x"), Jump(target="end")]),
+            BasicBlock("b", [Jump(target="end")]),
+            BasicBlock("end", [Return(val=_int("%x"))]),
+        )
+        assert found == ["'%x' may be used before it is defined"]
+
+    def test_value_redefined_on_every_path(self) -> None:
+        found = _messages(
+            BasicBlock("entry", [_FORK]),
+            BasicBlock("a", [_number("%x"), Jump(target="end")]),
+            BasicBlock("b", [_number("%x"), Jump(target="end")]),
+            BasicBlock("end", [Return(val=_int("%x"))]),
+        )
+        assert found == []
+
+    def test_value_carried_around_a_loop(self) -> None:
+        found = _messages(
+            BasicBlock("entry", [_number("%x"), Jump(target="head")]),
+            BasicBlock(
+                "head",
+                [Branch(cond=Value(name="%c", ty=mir_bool()), true_block="a", false_block="b")],
+            ),
+            BasicBlock("a", [Copy(dest=_int("%x"), src=_int("%x")), Jump(target="head")]),
+            BasicBlock("b", [Return(val=_int("%x"))]),
+        )
+        assert found == []
+
+    def test_phi_input_without_an_edge(self) -> None:
+        found = _messages(
+            BasicBlock("entry", [_FORK]),
+            BasicBlock("a", [_number("%x"), Jump(target="end")]),
+            BasicBlock("b", [_number("%y"), Return(val=_int("%y"))]),
+            BasicBlock(
+                "end",
+                [
+                    Phi(dest=_int("%r"), incoming=[("a", _int("%x")), ("b", _int("%y"))]),
+                    Return(val=_int("%r")),
+                ],
+            ),
+        )
+        assert found == ["phi '%r' has input from 'b', which does not lead here"]
+
+    def test_phi_without_an_input(self) -> None:
+        found = _messages(
+            BasicBlock("entry", [_FORK]),
+            BasicBlock("a", [_number("%x"), Jump(target="end")]),
+            BasicBlock("b", [Jump(target="end")]),
+            BasicBlock(
+                "end",
+                [Phi(dest=_int("%r"), incoming=[("a", _int("%x"))]), Return(val=_int("%r"))],
+            ),
+        )
+        assert found == ["phi '%r' has no input for 'b'"]
 
 
 class TestStrictSSA:

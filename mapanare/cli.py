@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import argparse
 import os
+import stat
 import subprocess
 import sys
+import tempfile
 from collections.abc import Callable
 from functools import lru_cache
 from pathlib import Path
@@ -138,6 +140,48 @@ def _add_resolver_args(parser: argparse.ArgumentParser) -> None:
     )
 
 
+def _guard_output(output: str, sources: list[str]) -> None:
+    """Protect input paths even when a tool writes the output on our behalf."""
+    try:
+        dest = Path(output)
+        for source in sources:
+            src = Path(source)
+            if dest.resolve() == src.resolve() or (
+                dest.exists() and src.exists() and dest.samefile(src)
+            ):
+                sys.exit(f"error: refusing to overwrite input {source} with output {output}")
+    except (OSError, RuntimeError) as exc:
+        sys.exit(f"error: cannot check output {output}: {exc}")
+
+
+def _write_output(output: str, text: str, sources: list[str]) -> None:
+    """Publish complete text beside its destination, preserving the old file on error."""
+    _guard_output(output, sources)
+    dest = Path(output)
+    temporary: Path | None = None
+    try:
+        if dest.is_symlink():
+            dest = dest.resolve()
+        mode = dest.stat().st_mode if dest.exists() else None
+        if mode is not None and not stat.S_ISREG(mode):
+            # Keep redirections to devices such as /dev/null working.
+            dest.write_text(text, encoding="utf-8")
+            return
+        with tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", dir=dest.parent, delete=False
+        ) as stream:
+            temporary = Path(stream.name)
+            stream.write(text)
+        if mode is not None:
+            temporary.chmod(stat.S_IMODE(mode))
+        temporary.replace(dest)
+    except OSError as exc:
+        sys.exit(f"error: cannot write output {output}: {exc}")
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
+
+
 def _surface_install_diagnostics(
     args: argparse.Namespace,
     resolver: ModuleResolver,
@@ -203,9 +247,9 @@ def _surface_install_diagnostics(
             "schema_version": 1,
             "packages": list(by_pkg.values()),
         }
-        with open(diag_json, "w", encoding="utf-8") as f:
-            _json.dump(payload, f, indent=2)
-            f.write("\n")
+        inputs = getattr(args, "source", None) or getattr(args, "sources", [])
+        sources = [str(inputs)] if isinstance(inputs, (str, Path)) else list(inputs or [])
+        _write_output(diag_json, _json.dumps(payload, indent=2) + "\n", sources)
 
 
 @lru_cache(maxsize=1)
@@ -214,8 +258,8 @@ def _is_release_install() -> bool:
 
     Primary signal: ``MAPANARE_RELEASE=1`` env var (set by the PyInstaller
     entry and SDK launchers). Fallback: dev clones have ``pyproject.toml`` and
-    a ``.git`` directory at the repo root (parent of ``mapanare/``); release
-    installs do not.
+    ``.git`` at the repo root (parent of ``mapanare/``); release installs do
+    not. ``.git`` is a file rather than a directory in a git worktree.
     """
     if os.environ.get("MAPANARE_RELEASE") == "1":
         return True
@@ -223,7 +267,7 @@ def _is_release_install() -> bool:
     repo_root_candidate = pkg_dir.parent
     return not (
         (repo_root_candidate / "pyproject.toml").exists()
-        and (repo_root_candidate / ".git").is_dir()
+        and (repo_root_candidate / ".git").exists()
     )
 
 
@@ -378,6 +422,7 @@ def _compile_to_llvm_ir(
         return compile_multi_module_mir(
             root_source=source,
             root_file=filename,
+            root_program=ast if ffi_mode else None,
             opt_level=opt_level.value,
             target_name=target_name,
             debug=debug,
@@ -539,6 +584,8 @@ def cmd_check(args: argparse.Namespace) -> None:
             sys.exit(2)
         paths = [args.source]
 
+    if getattr(args, "diag_json", None):
+        _guard_output(args.diag_json, paths)
     failed = 0
     for path in paths:
         resolver = _build_resolver_from_args(args, source_path=path)
@@ -1031,6 +1078,9 @@ def cmd_build(args: argparse.Namespace) -> None:
     base = os.path.splitext(args.source)[0]
     obj_ext = ".obj" if os.name == "nt" else ".o"
     obj_path = base + obj_ext
+    _guard_output(obj_path, [args.source])
+    if args.o:
+        _guard_output(args.o, [args.source, obj_path])
 
     if clang_exe or is_cross_target:
         # LLVM path: emit IR, compile via clang.
@@ -1118,7 +1168,7 @@ def cmd_build(args: argparse.Namespace) -> None:
             c_path_tmp = c_file.name
 
         runtime_dir = _runtime_native_dir()
-        runtime_c = os.path.join(runtime_dir, "mapanare_core.c")
+        runtime_sources = _c_runtime_sources(runtime_dir, c_source)
         try:
             gcc_cmd = [
                 host_tc.compiler,
@@ -1141,9 +1191,9 @@ def cmd_build(args: argparse.Namespace) -> None:
                     file=sys.stderr,
                 )
                 sys.exit(1)
-            # Stash runtime path on host_tc so the link step below folds it in.
-            # (pre-built archive wins if present, else we link mapanare_core.c fresh.)
-            args._cbackend_runtime_c = runtime_c
+            # Stash the runtime sources so the link step below folds them in.
+            # (pre-built archive wins if present, else they are compiled fresh.)
+            args._cbackend_runtime_c = runtime_sources
         finally:
             os.unlink(c_path_tmp)
 
@@ -1169,6 +1219,7 @@ def cmd_build(args: argparse.Namespace) -> None:
         out_ext = target.exe_ext
         out_path = args.o or (base + out_ext)
 
+    _guard_output(out_path, [args.source, obj_path])
     # Cross-compilation: use target-specific linker
     is_cross = target_name is not None and target_name != host_target_name()
 
@@ -1253,10 +1304,10 @@ def cmd_build(args: argparse.Namespace) -> None:
 
         rt_flags_unix = [rt_archive] if rt_archive else []
         # C-backend fallback path: if no pre-built archive, compile & link
-        # mapanare_core.c alongside the user's object file.
+        # the runtime sources alongside the user's object file.
         cbackend_rt = getattr(args, "_cbackend_runtime_c", None)
-        if not rt_archive and cbackend_rt and os.path.isfile(cbackend_rt):
-            rt_flags_unix = [cbackend_rt]
+        if not rt_archive and cbackend_rt and all(os.path.isfile(p) for p in cbackend_rt):
+            rt_flags_unix = list(cbackend_rt)
         if host_tc is None or host_tc.needs_libm_flag:
             rt_flags_unix.append("-lm")
         if host_tc is None or host_tc.needs_pthread_flag:
@@ -1382,9 +1433,8 @@ def cmd_emit_llvm(args: argparse.Namespace) -> None:
         print(f"error: {e}", file=sys.stderr)
         sys.exit(1)
 
-    out_path = args.o or args.source.replace(".mn", ".ll")
-    with open(out_path, "w", encoding="utf-8") as f:
-        f.write(llvm_ir)
+    out_path = args.o or str(Path(args.source).with_suffix(".ll"))
+    _write_output(out_path, llvm_ir, [args.source])
     target = get_target(target_name)
     print(f"emitted {args.source} -> {out_path} (target: {target.triple})")
     _surface_install_diagnostics(args, resolver)
@@ -1451,6 +1501,15 @@ def _runtime_native_dir() -> str:
     return os.path.join("runtime", "native")
 
 
+def _c_runtime_sources(runtime_dir: str, c_source: str) -> list[str]:
+    """Runtime files to compile with a C-backend program when no archive is
+    bundled: the core, and the agent scheduler if the program starts agents."""
+    sources = [os.path.join(runtime_dir, "mapanare_core.c")]
+    if "__mn_agent_start(" in c_source:
+        sources.append(os.path.join(runtime_dir, "mapanare_runtime.c"))
+    return sources
+
+
 def _run_c_source(c_source: str, source_file: str) -> None:
     """Compile C source with a C compiler and run the resulting binary."""
     import tempfile
@@ -1463,7 +1522,6 @@ def _run_c_source(c_source: str, source_file: str) -> None:
 
     # Find runtime headers + source
     runtime_dir = _runtime_native_dir()
-    runtime_c = os.path.join(runtime_dir, "mapanare_core.c")
 
     tc = detect_toolchain()
     if tc is None:
@@ -1489,11 +1547,11 @@ def _run_c_source(c_source: str, source_file: str) -> None:
             c_path,
         ]
         # Prefer pre-built runtime archive when the bundle shipped one;
-        # otherwise compile mapanare_core.c from source alongside the user program.
+        # otherwise compile the runtime from source alongside the user program.
         if tc.rt_archive:
             cmd.append(tc.rt_archive)
         else:
-            cmd.append(runtime_c)
+            cmd += _c_runtime_sources(runtime_dir, c_source)
         cmd += ["-o", bin_path]
         if tc.needs_libm_flag:
             cmd.append("-lm")
@@ -1530,9 +1588,8 @@ def cmd_emit_c(args: argparse.Namespace) -> None:
         print(f"error: {e}", file=sys.stderr)
         sys.exit(1)
 
-    out_path = args.o or args.source.replace(".mn", ".c")
-    with open(out_path, "w", encoding="utf-8") as f:
-        f.write(c_source)
+    out_path = args.o or str(Path(args.source).with_suffix(".c"))
+    _write_output(out_path, c_source, [args.source])
     print(f"emitted {args.source} -> {out_path} (backend: C)")
     _surface_install_diagnostics(args, resolver)
 
@@ -1563,8 +1620,7 @@ def cmd_emit_mir(args: argparse.Namespace) -> None:
     output = mir_pretty_print(mir_module)
     out_path = args.o
     if out_path:
-        with open(out_path, "w", encoding="utf-8") as f:
-            f.write(output)
+        _write_output(out_path, output, [args.source])
         print(f"emitted {args.source} -> {out_path} (MIR)")
     else:
         print(output, end="")
@@ -1612,18 +1668,17 @@ def cmd_emit_wasm(args: argparse.Namespace) -> None:
 
         if len(source_files) == 1 and args.o and not do_link:
             out_path = args.o
+            if do_binary and Path(out_path).suffix.lower() == ".wasm":
+                out_path = str(Path(out_path).with_suffix(".wat"))
         else:
-            out_path = src_file.replace(".mn", ".wat")
-        with open(out_path, "w", encoding="utf-8") as f:
-            f.write(wat_output)
+            out_path = str(Path(src_file).with_suffix(".wat"))
+        _write_output(out_path, wat_output, source_files + wat_paths)
         print(f"emitted {src_file} -> {out_path} (WebAssembly text format)")
         _surface_install_diagnostics(args, resolver)
         wat_paths.append(out_path)
 
     # Link multiple WAT modules into a single .wasm binary
     if do_link or (do_binary and len(source_files) > 1):
-        from pathlib import Path
-
         from mapanare.wasm_linker import WasmLinkerConfig, link_wat_files
 
         # Build linker config from CLI args
@@ -1643,6 +1698,7 @@ def cmd_emit_wasm(args: argparse.Namespace) -> None:
         else:
             wasm_output = Path(source_files[0]).with_suffix(".wasm")
 
+        _guard_output(str(wasm_output), source_files + wat_paths)
         result = link_wat_files(
             [Path(p) for p in wat_paths],
             wasm_output,
@@ -1661,7 +1717,12 @@ def cmd_emit_wasm(args: argparse.Namespace) -> None:
 
         wat2wasm = shutil.which("wat2wasm")
         if wat2wasm:
-            wasm_path = wat_paths[0].replace(".wat", ".wasm")
+            wasm_path = (
+                args.o
+                if args.o and Path(args.o).suffix.lower() == ".wasm"
+                else str(Path(wat_paths[0]).with_suffix(".wasm"))
+            )
+            _guard_output(wasm_path, source_files + wat_paths)
             proc = subprocess.run(
                 [wat2wasm, wat_paths[0], "-o", wasm_path],
                 capture_output=True,
@@ -1671,12 +1732,15 @@ def cmd_emit_wasm(args: argparse.Namespace) -> None:
                 print(f"compiled {wat_paths[0]} -> {wasm_path} (binary)")
             else:
                 print(f"wat2wasm failed: {proc.stderr}", file=sys.stderr)
+                sys.exit(1)
         else:
-            print("warning: wat2wasm not found, skipping binary compilation", file=sys.stderr)
+            sys.exit("error: wat2wasm is required for --binary")
 
 
 def cmd_lint(args: argparse.Namespace) -> None:
     """Lint an .mn source file for code quality issues."""
+    if args.fix and Path(args.source).suffix.lower() in {".py", ".php"}:
+        sys.exit("error: lint --fix cannot rewrite a translated source file")
     source = _read_source(args.source)
 
     # Parse (abort on parse error)
@@ -1784,8 +1848,7 @@ def cmd_build_multi(args: argparse.Namespace) -> None:
         sys.exit(1)
 
     out_path = args.o or "linked.ll"
-    with open(out_path, "w", encoding="utf-8") as f:
-        f.write(llvm_ir)
+    _write_output(out_path, llvm_ir, source_files)
     print(f"linked {len(source_files)} modules -> {out_path}")
     _surface_install_diagnostics(args, resolver)
 
@@ -1821,9 +1884,8 @@ def cmd_doc(args: argparse.Namespace) -> None:
     items = extract_doc_items(ast)
     html = generate_html(items, module_name=module_name)
 
-    out_path = args.o or args.source.replace(".mn", ".html")
-    with open(out_path, "w", encoding="utf-8") as f:
-        f.write(html)
+    out_path = args.o or str(Path(args.source).with_suffix(".html"))
+    _write_output(out_path, html, [args.source])
     print(f"doc: {args.source} -> {out_path} ({len(items)} items)")
 
 
@@ -1844,97 +1906,84 @@ def cmd_deploy(args: argparse.Namespace) -> None:
 
 
 def cmd_bind(args: argparse.Namespace) -> None:
-    """Generate FFI bindings from .mn source.
+    """Build, load and validate the bindings before publishing any file."""
+    import platform
+    import re
 
-    Compiles .mn → .so shared library and generates a language wrapper
-    (Python ctypes, TypeScript .d.ts, or Go cgo) alongside it.
-    """
+    from mapanare.bind import (
+        BindError,
+        build_binding_library,
+        check_binding_outputs,
+        extract_binding_spec,
+        publish_bindings,
+        render_bindings,
+        rust_manifest,
+        select_rust_exports,
+    )
+
     path = args.source
-    if not os.path.isfile(path):
-        print(f"error: file not found: {path}", file=sys.stderr)
-        sys.exit(1)
-
-    with open(path, encoding="utf-8") as f:
-        source = f.read()
-
-    from mapanare.bind import generate_bindings
-
-    module_name = os.path.splitext(os.path.basename(path))[0]
-
-    # Determine output directory
-    out_dir = args.o if args.o else "."
-    os.makedirs(out_dir, exist_ok=True)
-
-    # Step 1: Generate language wrapper
-    wrapper = generate_bindings(source, lang=args.lang, module_name=module_name)
-    ext = {"python": ".py", "ts": ".d.ts", "go": ".go"}.get(args.lang, ".py")
-    wrapper_path = os.path.join(out_dir, f"{module_name}{ext}")
-    with open(wrapper_path, "w", encoding="utf-8") as f:
-        f.write(wrapper)
-    print(f"Generated {args.lang} wrapper: {wrapper_path}")
-
-    # Step 2: Compile .mn → .ll → .o → .so
-    #
-    # v4.27.0 recovery: ``ffi_mode=True`` marks every bindable function as
-    # public before lowering, which flows through DCE and emitter linkage so
-    # the .so exports every surface-area function (not just ``main``'s
-    # transitive callees). The old ``ll_text.replace("define internal ",
-    # "define ")`` sledgehammer — which stripped ``internal`` linkage from
-    # **every** function in the module — has been removed.
+    source = Path(path)
+    module_name = source.stem
+    out_dir = Path(args.o or ".").absolute()
+    extension = {"python": ".py", "ts": ".d.ts", "go": ".go", "rust": ".rs"}[args.lang]
+    wrapper = out_dir / f"{module_name}{extension}"
+    library = out_dir / f"lib{module_name}.so"
+    manifest = out_dir / f"{module_name}.abi.json" if args.lang == "rust" else None
     try:
+        if source.suffix.lower() != ".mn":
+            raise BindError("expected a .mn source file")
+        if not module_name.isidentifier():
+            raise BindError(f"invalid binding module name {module_name!r}")
+        if getattr(args, "diag_json", None):
+            outputs = [path, str(wrapper), str(library)]
+            if manifest is not None:
+                outputs.append(str(manifest))
+            _guard_output(args.diag_json, outputs)
+
+        text = source.read_text(encoding="utf-8")
+        spec = extract_binding_spec(text, module_name)
+        if getattr(args, "export", None):
+            if args.lang != "rust":
+                raise BindError("--export requires --lang rust")
+            spec = select_rust_exports(spec, args.export)
+        wrapper_text = render_bindings(spec, args.lang)
+        header = wrapper_text.splitlines()[0]
+        check_binding_outputs(source, wrapper, library, header, manifest)
+        if manifest is not None and (
+            sys.platform != "linux" or platform.machine().lower() not in ("x86_64", "amd64")
+        ):
+            raise BindError("Rust ABI v1 requires Linux x86-64")
+
+        resolver = _build_resolver_from_args(args, source_path=path)
         llvm_ir = _compile_to_llvm_ir(
-            source, path, no_verify=_resolve_no_verify(args), ffi_mode=True
+            text, path, resolver=resolver, no_verify=_resolve_no_verify(args), ffi_mode=True
         )
-        # Rename @main to @mn_main so it doesn't conflict with C main
-        import re
+        llvm_ir = re.sub(r"define (.*?)@main\(", r"define \1@mn_main(", llvm_ir)
 
-        llvm_ir = re.sub(
-            r"define (.*?)@main\(",
-            r"define \1@mn_main(",
-            llvm_ir,
-        )
+        out_dir.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=out_dir) as staging:
+            staged_wrapper = Path(staging) / wrapper.name
+            staged_library = Path(staging) / library.name
+            staged_wrapper.write_text(wrapper_text, encoding="utf-8")
+            build_binding_library(
+                spec, staged_wrapper, staged_library, llvm_ir, Path(_runtime_native_dir())
+            )
+            staged_manifest = None
+            if manifest is not None:
+                staged_manifest = Path(staging) / manifest.name
+                staged_manifest.write_text(
+                    rust_manifest(spec, staged_library, llvm_ir, __version__), encoding="utf-8"
+                )
+            _surface_install_diagnostics(args, resolver)
+            check_binding_outputs(source, wrapper, library, header, manifest)
+            publish_bindings(staged_wrapper, staged_library, out_dir, staged_manifest)
+    except Exception as exc:
+        sys.exit(f"error: cannot bind {path}: {exc}")
 
-        ll_path = os.path.join(out_dir, f"{module_name}.ll")
-        with open(ll_path, "w", encoding="utf-8") as f:
-            f.write(llvm_ir)
-
-        obj_path = os.path.join(out_dir, f"{module_name}.o")
-        so_path = os.path.join(out_dir, f"lib{module_name}.so")
-
-        # Compile IR → object
-        import subprocess
-
-        result = subprocess.run(
-            ["clang", "-c", "-fPIC", "-O2", ll_path, "-o", obj_path],
-            capture_output=True,
-            text=True,
-        )
-        if result.returncode != 0:
-            print(f"warning: clang failed: {result.stderr.strip()}", file=sys.stderr)
-            return
-
-        # Find runtime archive
-        rt_dir = os.path.join(os.path.dirname(__file__), "..", "runtime", "native")
-        rt_archive = os.path.join(rt_dir, "libmapanare_rt.a")
-
-        # Link as shared library. Try with runtime first, fall back to without.
-        link_cmd = ["gcc", "-shared", "-o", so_path, obj_path]
-        if os.path.isfile(rt_archive):
-            link_cmd_rt = link_cmd + [rt_archive, "-lm", "-lpthread"]
-            result = subprocess.run(link_cmd_rt, capture_output=True, text=True)
-            if result.returncode == 0:
-                print(f"Compiled shared library: {so_path}")
-                return
-            # Runtime not -fPIC compatible — link without it (works for pure functions)
-        link_cmd.extend(["-lm", "-lpthread"])
-        result = subprocess.run(link_cmd, capture_output=True, text=True)
-        if result.returncode != 0:
-            print(f"warning: linker failed: {result.stderr.strip()}", file=sys.stderr)
-            return
-
-        print(f"Compiled shared library: {so_path}")
-    except Exception as e:
-        print(f"warning: .so compilation skipped: {e}", file=sys.stderr)
+    print(f"Generated {args.lang} wrapper: {wrapper}")
+    print(f"Compiled shared library: {library}")
+    if manifest is not None:
+        print(f"Generated ABI manifest: {manifest}")
 
 
 def cmd_transpile(args: argparse.Namespace) -> None:
@@ -1948,6 +1997,9 @@ def cmd_transpile(args: argparse.Namespace) -> None:
         source = f.read()
 
     ext = os.path.splitext(path)[1].lower()
+    if ext not in (".py", ".php"):
+        print(f"error: cannot translate '{ext}' files (supported: .py, .php)", file=sys.stderr)
+        sys.exit(1)
     try:
         if ext == ".php":
             from mapanare.from_php import translate_to_mn
@@ -1966,8 +2018,7 @@ def cmd_transpile(args: argparse.Namespace) -> None:
         base = os.path.splitext(path)[0]
         out_path = base + ".mn"
 
-    with open(out_path, "w", encoding="utf-8") as f:
-        f.write(mn_source)
+    _write_output(out_path, mn_source, [path])
 
     print(f"transpiled {path} -> {out_path}")
 
@@ -2558,16 +2609,23 @@ def build_parser() -> argparse.ArgumentParser:
 
     # bind — generate FFI bindings
     p_bind = subparsers.add_parser(
-        "bind", help="Generate FFI bindings from .mn source (Python, TypeScript, Go)"
+        "bind", help="Generate FFI bindings from .mn source (Python, TypeScript, Go, Rust)"
     )
     p_bind.add_argument("source", help="Path to .mn source file")
     p_bind.add_argument(
         "--lang",
         required=True,
-        choices=["python", "ts", "go"],
+        choices=["python", "ts", "go", "rust"],
         help="Target language for bindings",
     )
-    p_bind.add_argument("-o", metavar="OUTPUT", help="Output file path", default=None)
+    p_bind.add_argument(
+        "--export",
+        action="append",
+        metavar="FUNCTION",
+        help="Rust only. Declare selected functions (repeatable). Does not hide other symbols.",
+    )
+    p_bind.add_argument("-o", metavar="OUTPUT", help="Output directory", default=None)
+    _add_resolver_args(p_bind)
     _add_no_verify_flag(p_bind)
     p_bind.set_defaults(func=cmd_bind)
 
