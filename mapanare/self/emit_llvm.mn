@@ -262,6 +262,9 @@ struct EmitState:
     // with str_owned / list_owned / boxed_owned respectively.
     str_owned_source: List<String>
     list_owned_source: List<String>
+    // Run length at the first field of each contiguous record owner array.
+    // Other fields and separately allocated slots are never coalesced.
+    list_batches: List<Int>
     boxed_owned_source: List<String>
     // v5.6.4 — parallel source-SSA list for tensor_owned.
     tensor_owned_source: List<String>
@@ -324,6 +327,7 @@ fn new_emit_state(module_name: String) -> EmitState:
     let entry_block_body: List<String> = []
     let str_owned_source: List<String> = []
     let list_owned_source: List<String> = []
+    let list_batches: List<Int> = []
     let boxed_owned_source: List<String> = []
     let tensor_owned_source: List<String> = []
     let map_owned: List<String> = []
@@ -338,7 +342,7 @@ fn new_emit_state(module_name: String) -> EmitState:
     let owned_struct_map_indices: List<Int> = []
     let signal_slots: List<String> = []
     let agent_slots: List<String> = []
-    return new EmitState { lines: lines, counter: 0, functions: functions, structs: structs, module_name: module_name, str_counter: 0, str_globals: str_globals, current_ret_type: "void", enum_names: enum_names, enum_infos: enum_infos, enum_inline_slots: enum_inline_slots, str_owned: str_owned, list_owned: list_owned, boxed_owned: boxed_owned, tensor_owned: tensor_owned, moved_locals: moved_locals, entry_prelude_lines: entry_prelude_lines, entry_block_body: entry_block_body, in_entry_block: false, loop_depth: 0, str_owned_source: str_owned_source, list_owned_source: list_owned_source, boxed_owned_source: boxed_owned_source, tensor_owned_source: tensor_owned_source, map_owned: map_owned, map_owned_source: map_owned_source, fresh_struct_values: fresh_struct_values, boxed_payload_ty: boxed_payload_ty, owned_struct_names: owned_struct_names, owned_struct_list_indices: owned_struct_list_indices, owned_struct_string_names: owned_struct_string_names, owned_struct_string_indices: owned_struct_string_indices, owned_struct_map_names: owned_struct_map_names, owned_struct_map_indices: owned_struct_map_indices, current_ret_kind: 0, is_windows: false, win_arch: 0, signal_slots: signal_slots, agent_slots: agent_slots }
+    return new EmitState { lines: lines, counter: 0, functions: functions, structs: structs, module_name: module_name, str_counter: 0, str_globals: str_globals, current_ret_type: "void", enum_names: enum_names, enum_infos: enum_infos, enum_inline_slots: enum_inline_slots, str_owned: str_owned, list_owned: list_owned, boxed_owned: boxed_owned, tensor_owned: tensor_owned, moved_locals: moved_locals, entry_prelude_lines: entry_prelude_lines, entry_block_body: entry_block_body, in_entry_block: false, loop_depth: 0, str_owned_source: str_owned_source, list_owned_source: list_owned_source, list_batches: list_batches, boxed_owned_source: boxed_owned_source, tensor_owned_source: tensor_owned_source, map_owned: map_owned, map_owned_source: map_owned_source, fresh_struct_values: fresh_struct_values, boxed_payload_ty: boxed_payload_ty, owned_struct_names: owned_struct_names, owned_struct_list_indices: owned_struct_list_indices, owned_struct_string_names: owned_struct_string_names, owned_struct_string_indices: owned_struct_string_indices, owned_struct_map_names: owned_struct_map_names, owned_struct_map_indices: owned_struct_map_indices, current_ret_kind: 0, is_windows: false, win_arch: 0, signal_slots: signal_slots, agent_slots: agent_slots }
 
 fn build_internal_struct_list() -> List<StructEntry>:
     let mut list: List<StructEntry> = []
@@ -1271,6 +1275,8 @@ fn declare_all_runtime(st: EmitState) -> EmitState:
     s = declare_runtime_fn(s, "__mn_vec_sum_i64", "i64", "ptr, i64, i64, ptr")
     s = declare_runtime_fn(s, "__mn_vec_hist_u8", "i64", "ptr, i64, i64, ptr")
     s = declare_runtime_fn(s, "__mn_vec_lower_bounds_i64", "i64", "ptr, ptr, ptr, i64, i64, i64")
+    s = declare_runtime_fn(s, "__mn_vec_merge_i64", "i64", "ptr, ptr, i64, i64")
+    s = declare_runtime_fn(s, "__mn_vec_blur_i64", "i64", "ptr, ptr, i64, i64, i64")
 
     // String runtime
     s = declare_runtime_fn(s, "__mn_sb_new", "ptr", "i64")
@@ -1303,6 +1309,7 @@ fn declare_all_runtime(st: EmitState) -> EmitState:
     // routes through.
     s = declare_runtime_fn(s, "__mn_str_free", "void", llvm_string())
     s = declare_runtime_fn(s, "__mn_list_free", "void", "ptr")
+    s = declare_runtime_fn(s, "__mn_drop_many_lists", "void", "ptr, i64")
     s = declare_runtime_fn(s, "free", "void", "ptr")
 
     // List runtime
@@ -4471,6 +4478,12 @@ fn emit_mir_call(st: EmitState, dest: Value, fn_name: String, args: List<Value>)
     let dn: String = dest.name
 
     if fn_name.starts_with(".mn.vec."):
+        if fn_name == ".mn.vec.merge.i64" || fn_name == ".mn.vec.blur.i64":
+            let buffers: String = "ptr " + args[0].name + ", ptr " + args[1].name
+            let bounds: String = ", i64 " + args[2].name + ", i64 " + args[3].name
+            if fn_name == ".mn.vec.merge.i64":
+                return emit_line(st, emit_call_ir(dn, "i64", "__mn_vec_merge_i64", buffers + bounds))
+            return emit_line(st, emit_call_ir(dn, "i64", "__mn_vec_blur_i64", buffers + bounds + ", i64 " + args[4].name))
         if fn_name == ".mn.vec.search.i64":
             let lists: String = "ptr " + args[0].name + ", ptr " + args[1].name + ", ptr " + args[2].name
             let limits: String = ", i64 " + args[3].name + ", i64 " + args[4].name + ", i64 " + args[5].name
@@ -5687,6 +5700,7 @@ fn register_struct_owner_slots(st: EmitState, f: MIRFunction) -> EmitState:
                 if dest.ty.kind == TK_STRUCT() && !dest_is_sret_scratch:
                     let indices: List<String> = owned_struct_list_paths(s, dest.ty.name)
                     let group: String = "%record.slots." + ret_val_base(dest.name)
+                    let begin: Int = len(s.list_owned)
                     if len(indices) >= 4:
                         if !list_has_string(s.list_owned, struct_list_slot(dest, indices[0])):
                             let array: String = "[" + toString(len(indices)) + " x " + llvm_list_rt() + "]"
@@ -5702,6 +5716,10 @@ fn register_struct_owner_slots(st: EmitState, f: MIRFunction) -> EmitState:
                                 s.entry_prelude_lines.push("  store " + llvm_list_rt() + " zeroinitializer, ptr %" + slot)
                             s.list_owned.push(slot)
                             s.list_owned_source.push(local_owner_base(dest.name))
+                    if len(indices) >= 4 && len(s.list_owned) == begin + len(indices):
+                        while len(s.list_batches) < begin:
+                            s.list_batches.push(0)
+                        s.list_batches.push(len(indices))
                     let string_indices: List<String> = owned_struct_string_paths(s, dest.ty.name)
                     for fi in 0..len(string_indices):
                         let slot: String = struct_string_slot(dest, string_indices[fi])
@@ -6154,13 +6172,21 @@ fn emit_drop_glue_lists(st: EmitState, ret_list_ptrs: List<String>) -> EmitState
     let ns: Int = len(s.list_owned_source)
     let nret: Int = len(ret_list_ptrs)
     let mut i: Int = 0
-    for _ in 0..1024:
-        if i >= n: return s
+    while i < n:
         let name: String = s.list_owned[i]
         let mut source: String = ""
         if i < ns: source = s.list_owned_source[i]
         let is_moved: Bool = (len(source) > 0) && list_has_string(s.moved_locals, source)
-        if !is_moved:
+        // A group belongs to one local. A possible returned field still
+        // requires the per-slot pointer comparisons below.
+        let mut count: Int = 0
+        if nret == 0 && i < len(s.list_batches):
+            count = s.list_batches[i]
+        if count > 0:
+            if !is_moved:
+                s = emit_line(s, "  call void @__mn_drop_many_lists(ptr %" + name + ", i64 " + toString(count) + ")")
+            i = i + count - 1
+        else if !is_moved:
             if nret > 0:
                 let cnt: Int = s.counter
                 s.counter = s.counter + 1
@@ -6380,18 +6406,8 @@ fn emit_drop_glue_destroy(st: EmitState) -> EmitState:
             s = emit_line(s, "  " + svtmp + " = load {ptr, i64}, ptr %" + name)
             s = emit_line(s, "  call void @__mn_str_free({ptr, i64} " + svtmp + ")")
         i = i + 1
-    // Lists
-    let nl: Int = len(s.list_owned)
-    let mut j: Int = 0
-    for _ in 0..1024:
-        if j >= nl: break
-        let lname: String = s.list_owned[j]
-        let mut lsource: String = ""
-        if j < len(s.list_owned_source): lsource = s.list_owned_source[j]
-        let l_is_moved: Bool = (len(lsource) > 0) && list_has_string(s.moved_locals, lsource)
-        if !l_is_moved:
-            s = emit_line(s, "  call void @__mn_list_free(ptr %" + lname + ")")
-        j = j + 1
+    // No list escapes a destroyed coroutine frame.
+    s = emit_drop_glue_lists(s, [])
     // Boxed
     let nb: Int = len(s.boxed_owned)
     let mut k: Int = 0
@@ -7367,6 +7383,8 @@ fn emit_mir_function(st: EmitState, f: MIRFunction, module: MIRModule) -> EmitSt
     let fresh_boxed_src: List<String> = []
     s.str_owned_source = fresh_str_src
     s.list_owned_source = fresh_list_src
+    let fresh_batches: List<Int> = []
+    s.list_batches = fresh_batches
     s.boxed_owned_source = fresh_boxed_src
     // SSA names are local to a function. Reusing a call-result name in
     // the next function must not turn a borrowed list element into an

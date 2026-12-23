@@ -1,7 +1,7 @@
 # Packed numbers and grayscale images
 
 Both LLVM compilers can use [packed.mn](../../stdlib/packed.mn) with the
-5.61.0 native runtime. Rebuild the runtime with `make build-rt` after
+5.62.0 native runtime. Rebuild the runtime with `make build-rt` after
 updating a source checkout. Copy `stdlib/packed.mn` beside the program
 so that both compilers resolve the same module.
 
@@ -57,6 +57,19 @@ fetch several keys at once. It allocates a new packed result. Empty keys
 produce one zero for every query.
 
 ## Filter grayscale pixels
+
+As of 5.62.0 both compilers also recognize an ordinary nested loop like
+`blur_pixels` in the [benchmark](../../benchmarks/cross_language/matched/tasks.mn).
+The loop reads nine unsigned bytes with `byte_at`, sums each row, then
+divides the total by nine using integer division. A constant prefix of
+header bytes is allowed. The destination is a separate `List<Int>` with
+one 64-bit slot per pixel. Only the interior changes, so initialize the
+border before running the loop.
+
+Look for a call to `@__mn_vec_blur_i64` in the emitted LLVM. The runtime
+checks dimensions, byte range, list length, overlap and exclusive write
+access before writing. A failed check resumes the original loop. The
+packed API below uses one byte per pixel and copies the input border.
 
 The filter averages each interior pixel and its eight neighbors, rounding
 down and preserving the outer border. Images smaller than three pixels

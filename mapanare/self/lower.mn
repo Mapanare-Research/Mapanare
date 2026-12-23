@@ -593,6 +593,8 @@ fn lower_block_stmts(st: LowerState, stmts: List<Stmt>) -> LowerResult:
         if i >= len(stmts): return new_lower_result(last_val, s)
         if current_block_terminated(s): return new_lower_result(last_val, s)
         let stmt: Stmt = stmts[i]
+        if i > 0 && stmt_kind(stmt) == "while":
+            s = vector_nested_prefix(s, stmts[i - 1], stmt)
         let r: LowerResult = lower_stmt(s, stmt)
         s = r.state
         last_val = r.value
@@ -1325,6 +1327,303 @@ fn vector_loop_prefix(st: LowerState, cond: Expr, body: Block) -> LowerState:
             let s: LowerState = emit_instr(next.state, Instruction::Call(next.value, operation, operands))
             return emit_instr(s, Instruction::Store(idx, next.value))
         _ => return st
+
+// A whole-pass prefix is safe only when its counter was just initialized
+// to the fallback value. The original loop still executes on a failed
+// runtime guard and its final counter remains observable in either path.
+fn vector_nested_prefix(st: LowerState, init: Stmt, loop_stmt: Stmt) -> LowerState:
+    if !stmt_let_mutable(init): return st
+    let start: Expr = stmt_let_value(init)
+    if expr_kind(start) != "int_lit": return st
+    let cond: Expr = stmt_while_cond(loop_stmt)
+    if expr_binary_op(cond) != "<": return st
+    let counter: String = stmt_let_name(init)
+    if expr_ident_name(expr_binary_left(cond)) != counter: return st
+    let bound: Expr = expr_binary_right(cond)
+    let body: Block = stmt_while_body(loop_stmt)
+    if expr_int_val(start) == 0 && len(body.stmts) == 9:
+        return vector_merge_prefix(st, counter, expr_ident_name(bound), body)
+    if expr_int_val(start) == 1 && len(body.stmts) == 3:
+        return vector_blur_prefix(st, counter, bound, body)
+    return st
+
+fn vector_binary_names(e: Expr, a: String, op: String, b: String) -> Bool:
+    if expr_binary_op(e) != op: return false
+    return expr_ident_name(expr_binary_left(e)) == a && expr_ident_name(expr_binary_right(e)) == b
+
+fn vector_increment(stmt: Stmt, name: String) -> Bool:
+    let step: Expr = stmt_expr(stmt)
+    if expr_ident_name(expr_assign_target(step)) != name: return false
+    return vector_is_one(vector_addend(step, name))
+
+// Reject non-identifiers, renamed aliases and shadowing between the
+// cursor, temporaries and loop-invariant inputs. Buffer aliasing is also
+// checked by the runtime, before writing a single element.
+fn vector_distinct_bindings(names: List<String>) -> Bool:
+    for i in 0..len(names):
+        if len(names[i]) == 0: return false
+        for j in 0..i:
+            if names[i] == names[j]: return false
+    return true
+
+// A skipped body must never change which binding is visible on exit.
+// Keep loops with shadowed temporaries on the ordinary lowering path.
+fn vector_fresh_locals(st: LowerState, locals: List<String>) -> Bool:
+    for i in 0..len(locals):
+        let existing: Option<Value> = lookup_var(st, locals[i])
+        match existing:
+            Some(_) => return false
+            _ => {}
+    return true
+
+// The first two operands are addresses of original String/List slots.
+// Both scalar dimensions must be in scope and of type Int before emitting
+// any loads. Nonnegative offsets distinguish the image operation.
+fn vector_emit_pair(st: LowerState, counter: String, src: String, dst: String, a: String, b: String, offset: Int) -> LowerState:
+    let names: List<String> = [src, dst, a, b, counter]
+    let mut args: List<Value> = []
+    let mut cursor: Value = void_value()
+    for i in 0..5:
+        let binding: Option<Value> = lookup_var(st, names[i])
+        match binding:
+            Some(slot) =>:
+                if i == 0 && offset >= 0:
+                    if slot.ty.kind != TK_STRING(): return st
+                else if i < 2:
+                    if !vector_int_list(slot.ty): return st
+                else if slot.ty.kind != TK_INT(): return st
+                if i < 2: args.push(slot)
+                if i == 4: cursor = slot
+            _ => return st
+    let first: LowerResult = lower_identifier(st, a)
+    let second: LowerResult = lower_identifier(first.state, b)
+    args.push(first.value)
+    args.push(second.value)
+    let mut s: LowerState = second.state
+    let mut op: String = ".mn.vec.merge.i64"
+    if offset >= 0:
+        op = ".mn.vec.blur.i64"
+        let extra: LowerResult = lower_expr(s, Expr::IntLit(offset))
+        s = extra.state
+        args.push(extra.value)
+    let next: LowerResult = make_value(s, mir_int(), "vec_next")
+    s = emit_instr(next.state, Instruction::Call(next.value, op, args))
+    return emit_instr(s, Instruction::Store(cursor, next.value))
+
+// Match one bottom-up merge pass. Verify both caps, both cursor updates
+// and the left-biased tie rule, including the tests for exhausted runs.
+fn vector_merge_cap(stmt: Stmt, name: String, count: String) -> Bool:
+    let branch: Expr = stmt_expr(stmt)
+    if !vector_binary_names(expr_if_cond(branch), name, ">", count): return false
+    let alternative: Option<ElseClause> = expr_if_else(branch)
+    match alternative:
+        Some(_) => return false
+        _ => {}
+    let yes: Block = expr_if_then(branch)
+    if len(yes.stmts) != 1: return false
+    let clamp: Expr = stmt_expr(yes.stmts[0])
+    return vector_assign_name(clamp, name, count)
+
+fn vector_assign_name(e: Expr, target: String, value: String) -> Bool:
+    if expr_assign_op(e) != "=": return false
+    return expr_ident_name(expr_assign_target(e)) == target && expr_ident_name(expr_assign_value(e)) == value
+
+fn vector_merge_copy(body: Block, src: String, index: String, pos: String) -> String:
+    if len(body.stmts) != 2: return ""
+    if !vector_increment(body.stmts[1], index): return ""
+    let write: Expr = stmt_expr(body.stmts[0])
+    if expr_assign_op(write) != "=": return ""
+    let read: Expr = expr_assign_value(write)
+    if expr_ident_name(expr_index_obj(read)) != src: return ""
+    if expr_ident_name(expr_index_idx(read)) != index: return ""
+    let dest: Expr = expr_assign_target(write)
+    if expr_ident_name(expr_index_idx(dest)) != pos: return ""
+    return expr_ident_name(expr_index_obj(dest))
+
+fn vector_merge_decision(branch: Expr, flag: String, left: String, split: String, right: String, limit: String) -> String:
+    let cond: Expr = expr_if_cond(branch)
+    if expr_binary_op(cond) != "&&": return ""
+    if !vector_binary_names(expr_binary_left(cond), right, "<", limit): return ""
+    if !vector_binary_names(expr_binary_right(cond), left, "<", split): return ""
+    let alternative: Option<ElseClause> = expr_if_else(branch)
+    match alternative:
+        Some(_) => return ""
+        _ => {}
+    let yes: Block = expr_if_then(branch)
+    if len(yes.stmts) != 1: return ""
+    let update: Expr = stmt_expr(yes.stmts[0])
+    if expr_assign_op(update) != "=" || expr_ident_name(expr_assign_target(update)) != flag: return ""
+    let test: Expr = expr_assign_value(update)
+    if expr_binary_op(test) != "<=": return ""
+    let a: Expr = expr_binary_left(test)
+    let b: Expr = expr_binary_right(test)
+    let src: String = expr_ident_name(expr_index_obj(a))
+    if expr_ident_name(expr_index_obj(b)) != src: return ""
+    if expr_ident_name(expr_index_idx(a)) != left || expr_ident_name(expr_index_idx(b)) != right: return ""
+    return src
+
+fn vector_merge_select(branch: Expr, flag: String, src: String, left: String, right: String, pos: String) -> String:
+    if expr_ident_name(expr_if_cond(branch)) != flag: return ""
+    let dst: String = vector_merge_copy(expr_if_then(branch), src, left, pos)
+    if len(dst) == 0: return ""
+    let alternative: Option<ElseClause> = expr_if_else(branch)
+    match alternative:
+        Some(clause) =>:
+            if else_clause_kind(clause) != "else_block": return ""
+            if vector_merge_copy(else_clause_block(clause), src, right, pos) != dst: return ""
+            return dst
+        _ => return ""
+
+fn vector_merge_prefix(st: LowerState, base: String, count: String, body: Block) -> LowerState:
+    if len(count) == 0: return st
+    let split: String = stmt_let_name(body.stmts[0])
+    let limit: String = stmt_let_name(body.stmts[2])
+    let left: String = stmt_let_name(body.stmts[4])
+    let right: String = stmt_let_name(body.stmts[5])
+    let pos: String = stmt_let_name(body.stmts[6])
+    for k in 0..7:
+        if k != 1 && k != 3:
+            if !vector_search_int_binding(st, body.stmts[k]) || !stmt_let_mutable(body.stmts[k]): return st
+    let midpoint: Expr = stmt_let_value(body.stmts[0])
+    let width: String = expr_ident_name(expr_binary_right(midpoint))
+    if !vector_binary_names(midpoint, base, "+", width): return st
+    if !vector_merge_cap(body.stmts[1], split, count): return st
+    let stop: Expr = stmt_let_value(body.stmts[2])
+    if expr_binary_op(stop) != "+" || expr_ident_name(expr_binary_left(stop)) != base: return st
+    let twice: Expr = expr_binary_right(stop)
+    if expr_binary_op(twice) != "*" || expr_ident_name(expr_binary_left(twice)) != width: return st
+    let two: Expr = expr_binary_right(twice)
+    if expr_kind(two) != "int_lit" || expr_int_val(two) != 2: return st
+    if !vector_merge_cap(body.stmts[3], limit, count): return st
+    if expr_ident_name(stmt_let_value(body.stmts[4])) != base: return st
+    if expr_ident_name(stmt_let_value(body.stmts[5])) != split: return st
+    if expr_ident_name(stmt_let_value(body.stmts[6])) != base: return st
+    if !vector_assign_name(stmt_expr(body.stmts[8]), base, limit): return st
+    if !vector_binary_names(stmt_while_cond(body.stmts[7]), pos, "<", limit): return st
+    let inner: Block = stmt_while_body(body.stmts[7])
+    if len(inner.stmts) != 4: return st
+    let choice: Stmt = inner.stmts[0]
+    if !stmt_let_mutable(choice): return st
+    let annotation: Option<TypeExpr> = stmt_let_type(choice)
+    match annotation:
+        Some(te) =>:
+            let flag_ty: MIRType = lower_resolve_type_checked(st, te)
+            if flag_ty.kind != TK_BOOL(): return st
+        _ => {}
+    let flag: String = stmt_let_name(choice)
+    if !vector_binary_names(stmt_let_value(choice), right, "==", limit): return st
+    let src: String = vector_merge_decision(stmt_expr(inner.stmts[1]), flag, left, split, right, limit)
+    let dst: String = vector_merge_select(stmt_expr(inner.stmts[2]), flag, src, left, right, pos)
+    if !vector_increment(inner.stmts[3], pos): return st
+    let names: List<String> = [base, count, width, split, limit, left, right, pos, flag, src, dst]
+    if !vector_distinct_bindings(names): return st
+    if !vector_fresh_locals(st, [split, limit, left, right, pos, flag]): return st
+    return vector_emit_pair(st, base, src, dst, count, width, -1)
+
+// Match a row-major 3x3 filter from a byte string into an Int list.
+// The optional header offset is an arbitrary nonnegative literal. Check
+// each coordinate separately so a missing or duplicated tap never matches.
+fn vector_blur_sample(sample: Expr, center: String, width: String, row: Int, col: Int) -> String:
+    if expr_method_name(sample) != "byte_at": return ""
+    let params: List<Expr> = expr_method_args(sample)
+    if len(params) != 1: return ""
+    let mut at: Expr = params[0]
+    if col != 0:
+        if col < 0 && expr_binary_op(at) != "-": return ""
+        if col > 0 && expr_binary_op(at) != "+": return ""
+        if !vector_is_one(expr_binary_right(at)): return ""
+        at = expr_binary_left(at)
+    if row < 0:
+        if !vector_binary_names(at, center, "-", width): return ""
+    else if row > 0:
+        if !vector_binary_names(at, center, "+", width): return ""
+    else if expr_ident_name(at) != center: return ""
+    return expr_ident_name(expr_method_obj(sample))
+
+fn vector_blur_row(total: Expr, center: String, width: String, row: Int) -> String:
+    if expr_binary_op(total) != "+": return ""
+    let pair: Expr = expr_binary_left(total)
+    if expr_binary_op(pair) != "+": return ""
+    let src: String = vector_blur_sample(expr_binary_left(pair), center, width, row, -1)
+    if len(src) == 0: return ""
+    if vector_blur_sample(expr_binary_right(pair), center, width, row, 0) != src: return ""
+    if vector_blur_sample(expr_binary_right(total), center, width, row, 1) != src: return ""
+    return src
+
+fn vector_blur_dim(bound: Expr) -> String:
+    if expr_binary_op(bound) != "-" || !vector_is_one(expr_binary_right(bound)): return ""
+    return expr_ident_name(expr_binary_left(bound))
+
+fn vector_blur_center(index: Expr, y: String, width: String, x: String) -> Int:
+    let mut linear: Expr = index
+    if expr_binary_op(index) != "+": return -1
+    let mut offset: Int = 0
+    let last: Expr = expr_binary_right(index)
+    if expr_kind(last) == "int_lit":
+        offset = expr_int_val(last)
+        linear = expr_binary_left(index)
+    if expr_binary_op(linear) != "+" || expr_ident_name(expr_binary_right(linear)) != x: return -1
+    if !vector_binary_names(expr_binary_left(linear), y, "*", width): return -1
+    return offset
+
+fn vector_blur_write(write: Expr, center: String, offset: Int, a: String, b: String, c: String) -> String:
+    if expr_assign_op(write) != "=": return ""
+    let dest: Expr = expr_assign_target(write)
+    let idx: Expr = expr_index_idx(dest)
+    if expr_binary_op(idx) == "-":
+        if expr_ident_name(expr_binary_left(idx)) != center: return ""
+        let diff: Expr = expr_binary_right(idx)
+        if expr_kind(diff) != "int_lit" || expr_int_val(diff) != offset: return ""
+    else if offset != 0 || expr_ident_name(idx) != center: return ""
+    let average: Expr = expr_assign_value(write)
+    if expr_binary_op(average) != "/": return ""
+    let divisor: Expr = expr_binary_right(average)
+    if expr_kind(divisor) != "int_lit" || expr_int_val(divisor) != 9: return ""
+    let sum: Expr = expr_binary_left(average)
+    if expr_binary_op(sum) != "+" || expr_ident_name(expr_binary_right(sum)) != c: return ""
+    if !vector_binary_names(expr_binary_left(sum), a, "+", b): return ""
+    return expr_ident_name(expr_index_obj(dest))
+
+fn vector_blur_prefix(st: LowerState, y: String, bound: Expr, body: Block) -> LowerState:
+    let height: String = vector_blur_dim(bound)
+    if len(height) == 0: return st
+    let init: Stmt = body.stmts[0]
+    if !stmt_let_mutable(init) || !vector_search_int_binding(st, init): return st
+    if !vector_is_one(stmt_let_value(init)): return st
+    let x: String = stmt_let_name(init)
+    let test: Expr = stmt_while_cond(body.stmts[1])
+    if expr_binary_op(test) != "<" || expr_ident_name(expr_binary_left(test)) != x: return st
+    let width: String = vector_blur_dim(expr_binary_right(test))
+    if len(width) == 0 || !vector_increment(body.stmts[2], y): return st
+    let inner: Block = stmt_while_body(body.stmts[1])
+    if len(inner.stmts) != 6: return st
+    if !vector_increment(inner.stmts[5], x): return st
+    for k in 0..4:
+        if !vector_search_int_binding(st, inner.stmts[k]): return st
+    let center: String = stmt_let_name(inner.stmts[0])
+    let offset: Int = vector_blur_center(stmt_let_value(inner.stmts[0]), y, width, x)
+    if offset < 0: return st
+    let src: String = vector_blur_row(stmt_let_value(inner.stmts[1]), center, width, -1)
+    if len(src) == 0: return st
+    if vector_blur_row(stmt_let_value(inner.stmts[2]), center, width, 0) != src: return st
+    if vector_blur_row(stmt_let_value(inner.stmts[3]), center, width, 1) != src: return st
+    let a: String = stmt_let_name(inner.stmts[1])
+    let b: String = stmt_let_name(inner.stmts[2])
+    let c: String = stmt_let_name(inner.stmts[3])
+    let dst: String = vector_blur_write(stmt_expr(inner.stmts[4]), center, offset, a, b, c)
+    let names: List<String> = [y, x, center, width, height, src, dst, a, b, c]
+    if !vector_distinct_bindings(names): return st
+    if !vector_fresh_locals(st, [x, center, a, b, c]): return st
+    // Only the builtin method has the byte semantics used by the kernel.
+    let custom: Option<String> = find_impl_method(st, "String", "byte_at")
+    match custom:
+        Some(_) => return st
+        _ => {}
+    let declared: Option<String> = find_lambda(st, "__ret__byte_at")
+    match declared:
+        Some(_) => return st
+        _ => {}
+    return vector_emit_pair(st, y, src, dst, width, height, offset)
 
 fn lower_while(st: LowerState, cond: Expr, body: Block) -> LowerState:
     let mut s: LowerState = vector_loop_prefix(st, cond, body)

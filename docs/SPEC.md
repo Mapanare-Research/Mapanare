@@ -1,7 +1,7 @@
 # Mapanare Language Specification
 
-**Version:** 5.61.0
-**Status:** Live. Both LLVM compilers support guarded batches of lower-bound searches and optional output reservations for grayscale filters.
+**Version:** 5.62.0
+**Status:** Live. Both LLVM compilers recognize guarded lower-bound searches, stable integer merge passes and 3 × 3 grayscale averages.
 
 > **v5.53.0 — Te.3.F — nested single-line stmt-block recursive
 > migration. Sf.\* split to v5.53.1.** Phase 0 audit produced two

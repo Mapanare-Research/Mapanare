@@ -2217,6 +2217,173 @@ MN_EXPORT int64_t __mn_vec_lower_bounds_i64(const MnList *keys, const MnList *qu
     return i;
 }
 
+/* Complete an ordinary signed merge pass or image loop only when direct
+ * writes have the same effect as list stores. Leave shared COW buffers,
+ * owned element types and invalid spans to the scalar code. */
+static int mn_kernel_output(MnList *dst, int64_t count) {
+    if (!dst || !dst->data || ((uintptr_t)dst->data & 7) ||
+        dst->elem_size != 8 || dst->managed != 1 ||
+        count <= 0 || count > dst->len || (uint64_t)count > SIZE_MAX / 8) return 0;
+    int64_t *rc = mn_list_rc(dst);
+    return rc && __atomic_load_n(rc, __ATOMIC_ACQUIRE) == 1;
+}
+
+#if MN_BLUR_AVX2
+/* Only bypass the comparisons after proving every adjacent pair ordered.
+ * Comparing just the run endpoints is wrong on unsorted inputs. Copy as
+ * we check. If any comparison fails the full merge rewrites this prefix. */
+__attribute__((target("avx2")))
+static int mn_ordered_i64_avx2(const int64_t *src, int64_t *dst, size_t n) {
+    size_t i = 1;
+    dst[0] = src[0];
+    for (; n - i >= 4; i += 4) {
+        __m256i prior = _mm256_loadu_si256((const __m256i *)(src + i - 1));
+        __m256i next = _mm256_loadu_si256((const __m256i *)(src + i));
+        if (_mm256_movemask_epi8(_mm256_cmpgt_epi64(prior, next))) return 0;
+        _mm256_storeu_si256((__m256i *)(dst + i), next);
+    }
+    for (; i < n; ++i) {
+        if (src[i-1] > src[i]) return 0;
+        dst[i] = src[i];
+    }
+    return 1;
+}
+#endif
+
+/* Stable merge, taking the left head on ties. Neither input run has to
+ * be sorted: preserve the comparison sequence of the original loop. */
+static inline void mn_merge_pair(const int64_t *src, int64_t *dst, size_t left,
+                                 size_t n, size_t i, size_t j) {
+    size_t pos = i + j - left;
+    while (i < left && j < n) {
+        int64_t a = src[i], b = src[j];
+        int take = a <= b;
+        dst[pos++] = take ? a : b;
+        i += take;
+        j += !take;
+    }
+    memcpy(dst + pos, src + (i < left ? i : j), (n - pos) * 8);
+}
+
+MN_EXPORT int64_t __mn_vec_merge_i64(const MnList *src, MnList *dst,
+                                     int64_t count, int64_t width) {
+    if (count <= 0 || width <= 0 || width > (INT64_MAX - count) / 2 ||
+        !mn_kernel_output(dst, count) || !mn_search_input(src, count, dst, count) ||
+        ((uintptr_t)src->data & 7)) return 0;
+
+    const size_t n = (size_t)count;
+    const size_t w = (size_t)(width < count ? width : count);
+    const int64_t *in = (const int64_t *)src->data;
+    int64_t *out = (int64_t *)dst->data;
+#if MN_BLUR_AVX2
+    if (n >= 64 && __builtin_cpu_supports("avx2") && mn_ordered_i64_avx2(in, out, n)) {
+        return count;
+    }
+#endif
+    if (w == 1) {
+        size_t i = 0;
+        for (; n - i >= 2; i += 2) {
+            int64_t a = in[i], b = in[i+1];
+            out[i] = a <= b ? a : b;
+            out[i+1] = a <= b ? b : a;
+        }
+        if (i < n) out[i] = in[i];
+    } else {
+        size_t base = 0;
+        const size_t span = 2*w;
+        /* Interleave two independent pairs to overlap dependent loads. Once
+         * either pair runs out of one side, finish them separately. */
+        for (; n - base >= 2*span; base += 2*span) {
+            const int64_t *a = in + base, *b = a + span;
+            int64_t *x = out + base, *y = x + span;
+            size_t i = 0, j = w, u = 0, v = w, k = 0;
+            while (i < w && j < span && u < w && v < span) {
+                int64_t ai = a[i], aj = a[j], bu = b[u], bv = b[v];
+                x[k] = ai <= aj ? ai : aj;
+                y[k] = bu <= bv ? bu : bv;
+                i += ai <= aj;
+                j += ai > aj;
+                u += bu <= bv;
+                v += bu > bv;
+                ++k;
+            }
+            mn_merge_pair(a, x, w, span, i, j);
+            mn_merge_pair(b, y, w, span, u, v);
+        }
+        for (; base < n; base += span) {
+            size_t count_here = n - base < span ? n - base : span;
+            if (count_here <= w) memcpy(out + base, in + base, count_here * 8);
+            else mn_merge_pair(in + base, out + base, w, count_here, 0, w);
+        }
+    }
+    return count;
+}
+
+static inline int64_t mn_blur_i64_pixel(const uint8_t *p, size_t w) {
+    unsigned sum = 0;
+    for (size_t row = 0; row < 3; ++row)
+        sum += p[row*w] + p[row*w+1] + p[row*w+2];
+    return sum / 9;
+}
+
+#if MN_BLUR_AVX2
+/* Reuse the packed filter's exact division and widen each group of four
+ * result bytes into the ordinary List<Int> slots. The border belongs to
+ * the caller, so neither read nor fill it as part of the destination. */
+__attribute__((target("avx2")))
+static void mn_blur_i64_avx2(const uint8_t *src, int64_t *dst, size_t w, size_t h) {
+    /* Large output images can evict the entire input from cache. Use
+     * streaming stores where a complete aligned vector fits. */
+    const int stream = w * h >= 262144;
+    for (size_t y = 1; y < h - 1; ++y) {
+        const uint8_t *input = src + (y-1)*w;
+        int64_t *output = dst + y*w;
+        size_t x = 1;
+        for (; x < w-1 && ((uintptr_t)(output+x) & 31); ++x)
+            output[x] = mn_blur_i64_pixel(input + x - 1, w);
+        for (; w - 1 - x >= 32; x += 32) {
+            const uint8_t *p = input + x - 1;
+            uint8_t row[32];
+            mn_blur_store(row, mn_blur_horizontal(p), mn_blur_horizontal(p+w),
+                          mn_blur_horizontal(p+2*w));
+            for (size_t j = 0; j < 32; j += 4) {
+                int32_t bytes;
+                memcpy(&bytes, row + j, 4);
+                __m256i lanes = _mm256_cvtepu8_epi64(_mm_cvtsi32_si128(bytes));
+                __m256i *q = (__m256i *)(output + x + j);
+                if (stream) _mm256_stream_si256(q, lanes);
+                else _mm256_store_si256(q, lanes);
+            }
+        }
+        for (; x < w - 1; ++x) output[x] = mn_blur_i64_pixel(input + x - 1, w);
+    }
+    if (stream) _mm_sfence();
+}
+#endif
+
+MN_EXPORT int64_t __mn_vec_blur_i64(const MnString *file, MnList *pixels, int64_t w,
+                                    int64_t h, int64_t byte_offset) {
+    if (!file || !file->data || w < 3 || h < 3 || byte_offset < 0 ||
+        w > (INT64_MAX - byte_offset) / h || (uint64_t)(byte_offset + w*h) > SIZE_MAX ||
+        (uint64_t)(byte_offset + w*h) > file->len || !mn_kernel_output(pixels, w*h))
+        return 1;
+    const uint8_t *src = (const uint8_t *)file->data + byte_offset;
+    int64_t *dst = (int64_t *)pixels->data;
+    uintptr_t a = (uintptr_t)src, b = (uintptr_t)dst;
+    size_t count = (size_t)(w*h);
+    if (a < b ? b - a < count : a - b < count * 8) return 1;
+#if MN_BLUR_AVX2
+    if (w >= 34 && __builtin_cpu_supports("avx2")) {
+        mn_blur_i64_avx2(src, dst, (size_t)w, (size_t)h);
+        return h - 1;
+    }
+#endif
+    for (int64_t y = 1; y < h - 1; ++y)
+        for (int64_t x = 1; x < w - 1; ++x)
+            dst[y*w + x] = mn_blur_i64_pixel(src + (y-1)*w + x - 1, (size_t)w);
+    return h - 1;
+}
+
 MN_EXPORT int64_t __mn_list_len(MnList *list) {
     return list->len;
 }
@@ -2272,6 +2439,16 @@ MN_EXPORT void __mn_list_free(MnList *list) {
     list->len = 0;
     list->cap = 0;
     list->managed = 0;
+}
+
+/* Unvisited branches leave zeroed slots. Their storage dies with the frame,
+ * so do not write back empty descriptors or call into the allocator for them.
+ * Release live owners in exactly the same order as individual drops. */
+MN_EXPORT void __mn_drop_many_lists(MnList *slots, int64_t count) {
+    if (!slots) return;
+    for (int64_t i = 0; i < count; ++i) {
+        if (slots[i].data) __mn_list_free(&slots[i]);
+    }
 }
 
 /* Check if a list looks like it was properly allocated with a COW header */

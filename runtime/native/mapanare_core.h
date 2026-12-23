@@ -247,6 +247,10 @@ MN_EXPORT int64_t __mn_vec_sum_i64(const MnList *xs, int64_t i, int64_t end, int
 MN_EXPORT int64_t __mn_vec_hist_u8(const MnString *s, int64_t i, int64_t end, MnList *bins);
 MN_EXPORT int64_t __mn_vec_lower_bounds_i64(const MnList *keys, const MnList *queries, MnList *out,
                                             int64_t n, int64_t offset, int64_t end);
+MN_EXPORT int64_t __mn_vec_merge_i64(const MnList *src, MnList *dst,
+                                     int64_t count, int64_t width);
+MN_EXPORT int64_t __mn_vec_blur_i64(const MnString *file, MnList *pixels, int64_t w,
+                                    int64_t h, int64_t byte_offset);
 
 /** Split `s` by `delim`. Returns a List<String>. */
 MN_EXPORT MnList __mn_str_split(MnString s, MnString delim);
@@ -337,6 +341,9 @@ MN_EXPORT void __mn_list_clear(MnList *list);
 /** Release a list handle. Raw lists free only the buffer; the last owner of an
  *  owned list also drops its elements. */
 MN_EXPORT void __mn_list_free(MnList *list);
+
+/** Drop a dense array of private list owners at end of lifetime. */
+MN_EXPORT void __mn_drop_many_lists(MnList *slots, int64_t count);
 
 /** Concatenate two lists into a new list. Both must have the same elem_size. */
 MN_EXPORT MnList __mn_list_concat(MnList *a, MnList *b);

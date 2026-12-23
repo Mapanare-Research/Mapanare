@@ -129,6 +129,42 @@ def _cache_path() -> Path | None:
         return None
 
 
+def _shared_lexer() -> Any:
+    """Let contextual states share compiled expressions for common terminals."""
+    from itertools import groupby
+
+    from lark.lexer import BasicLexer, ContextualLexer, Scanner, _create_unless
+
+    # These private hooks are optional. Never change Lark's global classes.
+    if not hasattr(ContextualLexer, "BasicLexer") or not hasattr(Scanner, "_build_mres"):
+        return ContextualLexer
+
+    class SharedScanner(Scanner):
+        def _build_mres(self, terminals: Any, max_size: int) -> Any:
+            # Lark already splits long alternations into ordered groups. Keep
+            # the expensive patterns separate so re can reuse them in every
+            # state, preserving token priority and Lark's own match logic.
+            build = cast(Any, super()._build_mres)
+            parts: list[Any] = []
+            for _, run in groupby(terminals, key=lambda t: type(t.pattern)):
+                parts.extend(build(list(run), max_size))
+            return parts
+
+    class SharedLexer(BasicLexer):
+        def _build_scanner(self) -> Any:
+            if self.user_callbacks or self.use_bytes:
+                return super()._build_scanner()
+            terminals, self.callback = cast(Any, _create_unless)(
+                self.terminals, self.g_regex_flags, self.re, self.use_bytes
+            )
+            return cast(Any, SharedScanner)(terminals, self.g_regex_flags, self.re, self.use_bytes)
+
+    class SharedContext(ContextualLexer):
+        BasicLexer = SharedLexer
+
+    return SharedContext
+
+
 def _read_table(path: Path, key: bytes, transformer: Transformer[Any, Any]) -> Lark | None:
     try:
         info = path.lstat()
@@ -144,9 +180,14 @@ def _read_table(path: Path, key: bytes, transformer: Transformer[Any, Any]) -> L
         memo = {int(k): v for k, v in memo.items()}
         _unpack_rules(memo, pool)
         load = getattr(Lark, "_load_from_dict")
+        plugins: dict[str, Any] = {"LALR_Parser": _CompactLALR}
+        # Older versions have different lazy scanner APIs. They can still
+        # use the compact parse table with the unmodified Lark lexer.
+        if lark.__version__ == "1.3.1":
+            plugins["ContextualLexer"] = _shared_lexer()
         return cast(
             Lark,
-            load(data, memo, transformer=transformer, _plugins={"LALR_Parser": _CompactLALR}),
+            load(data, memo, transformer=transformer, _plugins=plugins),
         )
     except Exception:
         # An unreadable, damaged or incompatible table is always a cache miss.

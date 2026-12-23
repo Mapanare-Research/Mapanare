@@ -2336,6 +2336,10 @@ class LLVMTextEmitter:
             for slot in slots:
                 self._drop_owner_slot(slot, ty)
             return
+        if ty == LIST:
+            self._ensure("__mn_drop_many_lists", VOID, [PTR, I64])
+            self._L(f"call void @__mn_drop_many_lists(ptr {base}, i64 {len(slots)})")
+            return
         start = self._f("owners.start")[1:]
         loop = self._f("owners.loop")[1:]
         done = self._f("owners.done")[1:]
@@ -5905,7 +5909,39 @@ ok:
                 self._L("ret void")
 
     # --- Jump / Branch / Switch ---
+    def _emit_loop_kernel(self, jump: Jump) -> None:
+        from mapanare.loop_kernels import kernel_plan
+
+        if self._fn is None:
+            return
+        plan = kernel_plan(self._fn, self._cb, jump)
+        if plan is None:
+            return
+        src = self._get_ptr(plan.source)
+        dst = self._get_ptr(plan.output)
+        counter = self._get_ptr(plan.counter)
+        if not src or not dst or not counter:
+            return
+        source_ty = LIST if plan.offset is None else STR
+        if (src[1], dst[1], counter[1]) != (source_ty, LIST, I64):
+            return
+        if plan.offset is not None and "byte_at" in self._sigs:
+            return
+        if any(
+            (slot := self._get_ptr(v)) is None or slot[1] != I64 for v in (plan.first, plan.second)
+        ):
+            return
+        args = [(src[0], PTR), (dst[0], PTR), self._get(plan.first), self._get(plan.second)]
+        runtime = "__mn_vec_merge_i64"
+        if plan.offset is not None:
+            runtime = "__mn_vec_blur_i64"
+            args.append((str(plan.offset), I64))
+        next_index = self._rt(runtime, I64, [ty for _, ty in args], args)
+        self._put(plan.counter, next_index, I64)
+
     def _do_jump(self, i: Jump) -> None:
+        if i.target.startswith("while_header"):
+            self._emit_loop_kernel(i)
         self._L(f"br label %{i.target}")
 
     def _do_branch(self, i: Branch) -> None:

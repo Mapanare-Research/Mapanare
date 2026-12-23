@@ -7,6 +7,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [5.62.0] - 2026-12-22
+
+### Added
+
+- Both LLVM compilers recognize a [stable merge pass](docs/guides/reductions.md)
+  over integer lists and a [3 × 3 grayscale average](docs/guides/packed.md)
+  over image bytes. The runtime checks dimensions, buffer overlap and
+  ownership. When a check fails, the original loop runs.
+- The [matched benchmarks](benchmarks/cross_language/matched) compare the
+  unchanged loops, library alternatives and paired development builds
+  against 5.61.0. Raw trials and an interactive report are included.
+
+### Changed
+
+- Both compilers batch cleanup of contiguous list owners at function exit.
+  The self-hosted compiler also visits list owners beyond the previous
+  1,024-slot limit. Rebuild the native runtime with `make build-rt`.
+- The Python compiler shares regular expression groups between lexer
+  states when reading a cached grammar with Lark 1.3.1.
+
 ## [5.61.0] - 2026-12-22
 
 ### Added

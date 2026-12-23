@@ -80,6 +80,27 @@ def test_incompatible_loader_rebuilds_from_grammar(
         parser.parse("other")
 
 
+def test_cached_token_priority_and_diagnostics(table: Path) -> None:
+    grammar = r"""
+        start: ("let" NAME "=" atom | NAME "==" atom)+
+        atom: NUMBER | NAME | "true"
+        NAME: /[a-z][a-z0-9]*/
+        NUMBER.2: /[0-9]+(\.[0-9]+)?/
+        %ignore /[ \t]+/
+    """
+    cold = cache.build_parser(grammar, Transformer())
+    warm = cache.build_parser(grammar, Transformer())
+    for src in ("let letter = true", "letter == true1", "let age = 1.25 age == 2"):
+        assert warm.parse(src) == cold.parse(src)
+    for src in ("let let2 == true", "age == !", "age = 1"):
+        with pytest.raises(UnexpectedInput) as original:
+            cold.parse(src)
+        with pytest.raises(type(original.value)) as restored:
+            warm.parse(src)
+        assert restored.value.pos_in_stream == original.value.pos_in_stream
+        assert getattr(restored.value, "allowed", None) == getattr(original.value, "allowed", None)
+
+
 def test_compact_rules(table: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     # The same literal is kept in one production and dropped in another.
     # The optional suffix adds an expansion with a missing child.

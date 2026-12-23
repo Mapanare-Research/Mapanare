@@ -1,7 +1,7 @@
 # Summing, counting, searching and sorting integers
 
-Both LLVM compilers recognize sums, byte histograms and batches of
-binary searches. The optimization is automatic. Rebuild the
+Both LLVM compilers recognize sums, byte histograms, batches of
+binary searches and stable merge passes. The optimization is automatic. Rebuild the
 runtime with `make build-rt` when using a source checkout.
 
 ## Sums and byte histograms
@@ -117,3 +117,22 @@ positions that are identical across the input.
 
 The [benchmark](../../benchmarks/cross_language/matched/README.md)
 reports this library call separately from hand-written merge sort.
+
+## Automatic merge passes
+
+Starting with 5.62.0, the two LLVM compilers can accelerate the inner work
+of bottom-up merge sort without an import. See `merge_runs` in the
+[complete example](../../benchmarks/cross_language/matched/tasks.mn).
+Each pass starts at zero, takes two adjacent runs of the same width,
+clamps the middle and end to the element count, and writes to a separate
+list. Equal signed integers come from the left run first. An incomplete
+last pair is allowed. The outer loop still chooses the width and swaps
+the buffers between passes.
+
+Use two `List<Int>` buffers with room for the requested count. The fast
+path needs a positive width, safe index arithmetic, nonoverlapping data
+and a unique destination. If any check fails, the original loop runs
+with its usual copy-on-write and bounds checks. A different comparison,
+extra work inside the loop or reuse of a surrounding local can prevent
+the optimization. To inspect the result, look for a call to
+`@__mn_vec_merge_i64` in the emitted LLVM.
