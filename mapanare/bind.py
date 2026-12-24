@@ -516,6 +516,7 @@ def generate_rust(spec: BindingSpec) -> str:
 def rust_manifest(spec: BindingSpec, library: Path, llvm_ir: str, compiler_version: str) -> str:
     """Describe the selected declarations after the library and symbols load."""
     from mapanare.targets import get_target
+    from mapanare.types import program_function_name
 
     target = get_target("x86_64-linux-gnu").triple
     if f'target triple = "{target}"' not in llvm_ir.splitlines():
@@ -527,7 +528,8 @@ def rust_manifest(spec: BindingSpec, library: Path, llvm_ir: str, compiler_versi
         # qualify. Fail closed on linkage, calling convention or type changes.
         result, ir_result = _RUST_TYPES[fn.return_type]
         args = ", ".join(rf"{_RUST_TYPES[p.type_name][1]} (?:noundef )?%[\w.]+" for p in fn.params)
-        signature = rf"^define (?:noundef )?{ir_result} @{re.escape(fn.name)}\({args}\)"
+        symbol = program_function_name(fn.name)
+        signature = rf"^define (?:noundef )?{ir_result} @{re.escape(symbol)}\({args}\)"
         if not re.search(signature, llvm_ir, re.MULTILINE):
             raise BindError(f"compiled signature mismatch for Rust export '{fn.name}'")
         exports.append(

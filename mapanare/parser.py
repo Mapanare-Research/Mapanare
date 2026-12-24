@@ -1426,15 +1426,15 @@ class MapanareTransformer(Transformer):  # type: ignore[type-arg]
         return ConstructorPattern(name=name, args=args, span=_span_from_children(children))
 
     def literal_pattern(self, children: list[Any]) -> LiteralPattern:
-        t = children[0]
-        s = str(t)
+        t = children[-1]
+        s = "-" * (len(children) - 1) + str(t)
         sp = _span_from_children(children)
         if t.type == "DEC_INT":
             return LiteralPattern(value=IntLiteral(value=int(s.replace("_", ""))), span=sp)
         if t.type == "FLOAT_LIT":
             return LiteralPattern(value=FloatLiteral(value=float(s.replace("_", ""))), span=sp)
         if t.type == "STRING_LIT":
-            return LiteralPattern(value=StringLiteral(value=s[1:-1]), span=sp)
+            return LiteralPattern(value=StringLiteral(value=_unescape(s[1:-1])), span=sp)
         if t.type == "KW_TRUE":
             return LiteralPattern(value=BoolLiteral(value=True), span=sp)
         if t.type == "KW_FALSE":
@@ -2478,7 +2478,14 @@ def _expand_blocks(source: str) -> tuple[str, list[int]]:
         # ``match`` opener may be ``match expr`` — starts with ``match ``.
         # struct/enum may have generics: ``struct Box<T>`` — also starts
         # with the prefix.
-        return any(body.startswith(prefix) for prefix in _COMMA_BODY_OPENERS)
+        if any(body.startswith(prefix) for prefix in _COMMA_BODY_OPENERS):
+            return True
+        # A match may also be a value: ``let n = match o:``.
+        words = _mask_strings_chars(body).split(" ")
+        return any(
+            word == "match" and before in ("=", "=>", "return", "da")
+            for before, word in zip(words, words[1:])
+        )
 
     i = 0
     while i < len(lines):

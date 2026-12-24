@@ -1,4 +1,8 @@
-"""Conservative MIR proof that a function only borrows its arguments.
+"""Conservative MIR proofs that a function only borrows its arguments.
+
+``function_borrows_arguments`` proves a whole function from the instructions it
+uses. ``borrowed_parameters`` follows each parameter instead, through the calls
+the function makes.
 
 Keep this whitelist aligned with borrow_instruction_safe/function_borrows_strings
 in self/emit_llvm.mn. Unknown operations, mutation, capture, allocation, indirect
@@ -8,26 +12,50 @@ a pure function may still return or capture an input's storage.
 
 from __future__ import annotations
 
+from mapanare.container_policy import (
+    list_copies_inputs,
+    list_shares_buffer,
+    map_copies_inputs,
+)
 from mapanare.mir import (
+    Assert,
     BinOp,
     Branch,
     Call,
     Cast,
     Const,
     Copy,
+    EnumInit,
+    EnumPayload,
+    EnumTag,
+    FieldGet,
+    FieldSet,
     IndexGet,
     IndexSet,
     Instruction,
+    InterpConcat,
     Jump,
+    ListInit,
+    ListPush,
+    MapInit,
     MIRFunction,
     MIRModule,
     MIRType,
+    Move,
     Phi,
     Return,
     StreamInit,
     StreamOp,
+    StructInit,
     Switch,
     UnaryOp,
+    Unwrap,
+    Value,
+    WrapErr,
+    WrapNone,
+    WrapOk,
+    WrapSome,
+    operands,
 )
 from mapanare.types import TypeKind
 
@@ -221,3 +249,193 @@ def function_borrows_arguments(fn: MIRFunction) -> bool:
     if not all(_read_type(param.ty) for param in fn.params):
         return False
     return all(_instruction_borrows(inst) for block in fn.blocks for inst in block.instructions)
+
+
+# Built-in functions that only read their arguments. A String or List result
+# can still be one of them.
+_READERS = frozenset("""
+    print println len str toString int float ord join char_at byte_at substr starts_with
+    ends_with find contains trim trim_start trim_end to_upper to_lower split replace
+    __mn_str_eprint __mn_str_eprintln __mn_stream_free_chain __iter_has_next __iter_next
+    """.split())
+_READS = (Assert, BinOp, Branch, Const, EnumTag, InterpConcat, Move, Switch, UnaryOp)
+_PARTS = (Cast, Copy, EnumPayload, FieldGet, IndexGet, Phi, StreamInit, Unwrap)
+
+Structs = dict[str, list[tuple[str, MIRType]]]
+
+
+def _contains_itself(ty: MIRType, structs: Structs) -> bool:
+    """Whether ``ty`` is a struct that is stored in a box of its own."""
+    seen: set[str] = set()
+    pending = [ty]
+    while pending:
+        for _, part in structs.get(pending.pop().type_info.name, ()):
+            name = part.type_info.name
+            if part.kind != TypeKind.STRUCT or name in seen:
+                continue
+            if name == ty.type_info.name:
+                return True
+            seen.add(name)
+            pending.append(part)
+    return False
+
+
+def _escapes(fn: MIRFunction, param: str, borrowed: dict[str, set[int]], structs: Structs) -> bool:
+    """Whether ``fn`` can leave a part of ``param`` somewhere without its own reference."""
+    parts = {param}
+
+    def held(value: Value) -> bool:
+        return value.name in parts
+
+    def copied(value: Value, *kinds: TypeKind) -> bool:
+        """Whether storing ``value`` gives its new owner a reference."""
+        if not held(value) or _scalar(value.ty):
+            return True
+        kind, args = value.ty.kind, value.ty.type_info.args
+        if kind == TypeKind.LIST and kind in kinds:
+            return bool(args) and list_shares_buffer(args[0].kind)
+        if kind == TypeKind.STRUCT and _contains_itself(value.ty, structs):
+            return False
+        return kind in kinds
+
+    def element(container: MIRType, value: Value) -> bool:
+        args = container.type_info.args
+        if not held(value) or _scalar(value.ty):
+            return True
+        if container.kind == TypeKind.MAP:
+            return len(args) >= 2 and map_copies_inputs(args[0].kind, args[1].kind)
+        # An owned list copies its elements in; nothing else does.
+        return bool(args) and args[0].kind == value.ty.kind and list_copies_inputs(args[0].kind)
+
+    def safe(inst: Instruction) -> bool:
+        if isinstance(inst, StructInit):
+            owners = (TypeKind.STRING, TypeKind.LIST, TypeKind.MAP, TypeKind.STRUCT)
+            return all(copied(value, *owners) for _, value in inst.fields)
+        if isinstance(inst, (WrapSome, EnumInit)):
+            values = [inst.val] if isinstance(inst, WrapSome) else inst.payload
+            return all(copied(value, TypeKind.STRING, TypeKind.STRUCT) for value in values)
+        if isinstance(inst, ListInit):
+            values = [value for value in inst.elements if held(value) and not _scalar(value.ty)]
+            return all(
+                value.ty.kind == inst.elem_type.kind and list_copies_inputs(value.ty.kind)
+                for value in values
+            )
+        if isinstance(inst, ListPush):
+            return element(inst.list_val.ty, inst.element)
+        if isinstance(inst, IndexSet):
+            return element(inst.obj.ty, inst.val) and element(inst.obj.ty, inst.index)
+        if isinstance(inst, MapInit):
+            known = map_copies_inputs(inst.key_type.kind, inst.val_type.kind)
+            return known or not any(held(v) for pair in inst.pairs for v in pair)
+        if isinstance(inst, FieldSet):
+            return inst.level or copied(inst.val, TypeKind.LIST, TypeKind.STRUCT)
+        if isinstance(inst, Return):
+            kinds = (TypeKind.STRING, TypeKind.LIST, TypeKind.STRUCT)
+            if inst.val is None or not held(inst.val) or _scalar(inst.val.ty):
+                return True
+            return inst.val.ty.kind == fn.return_type.kind and fn.return_type.kind in kinds
+        if isinstance(inst, StreamOp):
+            return inst.dest.ty.kind == TypeKind.STREAM or _scalar(inst.dest.ty)
+        if isinstance(inst, Call):
+            callee = inst.fn_name.lstrip("%")
+            if callee in borrowed:
+                return all(k in borrowed[callee] for k, v in enumerate(inst.args) if held(v))
+            return callee in _READERS
+        return isinstance(inst, _READS + _PARTS)
+
+    changed = True
+    while changed:
+        changed = False
+        for block in fn.blocks:
+            for inst in block.instructions:
+                if not any(held(value) for value in operands(inst)):
+                    continue
+                if not safe(inst):
+                    return True
+                into: Value | None = None
+                if isinstance(inst, FieldSet):
+                    into = inst.obj
+                elif isinstance(inst, _PARTS + (StreamOp,)) or (
+                    isinstance(inst, Call) and inst.fn_name.lstrip("%") not in borrowed
+                ):
+                    into = inst.dest
+                if into is not None and into.name not in parts and not _scalar(into.ty):
+                    parts.add(into.name)
+                    changed = True
+    return False
+
+
+def stays_inside(
+    fn: MIRFunction, name: str, borrowed: dict[str, set[int]], structs: Structs
+) -> bool:
+    """Whether ``fn`` makes the container ``name`` and is done with it when it returns."""
+    names = {name}
+    pending = [name]
+    made = False
+    while pending:
+        current = pending.pop()
+        if current.lstrip("%") in {param.name.lstrip("%") for param in fn.params}:
+            return False
+        for block in fn.blocks:
+            for inst in block.instructions:
+                if getattr(getattr(inst, "dest", None), "name", None) != current:
+                    continue
+                if isinstance(inst, (Copy, Phi)):
+                    sources = {value.name for value in operands(inst)} - names
+                    names |= sources
+                    pending.extend(sources)
+                elif isinstance(inst, (MapInit, WrapErr, WrapNone, WrapOk, WrapSome)):
+                    made = True
+                else:
+                    return False
+    return made and not any(_escapes(fn, each, borrowed, structs) for each in names)
+
+
+def borrowed_parameters(
+    functions: list[MIRFunction], structs: Structs, proven: set[str] | None = None
+) -> dict[str, set[int]]:
+    """The parameters of each function that its callers keep owning.
+
+    ``proven`` names functions already known to only read their arguments, such
+    as checked wrappers of the runtime's readers. Some are the readers themselves.
+
+    The function takes a reference of its own to whatever it stores or returns,
+    so the caller can release the argument when it is done with it.
+    """
+    owned = (
+        TypeKind.STRING,
+        TypeKind.LIST,
+        TypeKind.STRUCT,
+        TypeKind.MAP,
+        TypeKind.OPTION,
+        TypeKind.RESULT,
+    )
+    borrowed = {
+        fn.name.lstrip("%"): {
+            k
+            for k, param in enumerate(fn.params)
+            if _scalar(param.ty) or param.ty.kind in owned or function_borrows_arguments(fn)
+        }
+        for fn in functions
+        if fn.blocks and not fn.is_async
+    }
+    proven = {name.lstrip("%") for name in proven or ()}
+    arity = {fn.name.lstrip("%"): len(fn.params) for fn in functions}
+    borrowed.update({name: set(range(arity.get(name, 1))) for name in proven})
+    changed = True
+    while changed:
+        changed = False
+        for fn in functions:
+            if fn.name.lstrip("%") in proven:
+                continue
+            current = borrowed.get(fn.name.lstrip("%"), set())
+            kept = {
+                k
+                for k in current
+                if _scalar(fn.params[k].ty)
+                or not _escapes(fn, "%" + fn.params[k].name.lstrip("%"), borrowed, structs)
+            }
+            if kept != current:
+                borrowed[fn.name.lstrip("%")] = kept
+                changed = True
+    return borrowed

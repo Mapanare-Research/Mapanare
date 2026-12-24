@@ -417,17 +417,25 @@ def _compile_to_llvm_ir(
     ast = parse(source, filename=filename)
 
     from mapanare.ast_nodes import FnDef, ImportDef
+    from mapanare.types import program_function_name
 
     if ffi_mode:
         for defn in ast.definitions:
             if isinstance(defn, FnDef) and defn.name != "main" and not defn.name.startswith("_"):
                 defn.public = True
 
+    def with_exports(ir: str) -> str:
+        """Give the functions that the compiler renamed the names that callers use."""
+        names = [d.name for d in ast.definitions if isinstance(d, FnDef) and d.public]
+        renamed = [(n, own) for n in names if (own := program_function_name(n)) != n]
+        aliases = [f"@{n} = alias void (), ptr @{own}\n" for n, own in renamed]
+        return ir + "\n" + "".join(aliases) if ffi_mode and aliases else ir
+
     has_imports = any(isinstance(d, ImportDef) for d in ast.definitions)
     if has_imports:
         from mapanare.multi_module import compile_multi_module_mir
 
-        return compile_multi_module_mir(
+        ir = compile_multi_module_mir(
             root_source=source,
             root_file=filename,
             # Reuse the parsed root for normal builds as well as FFI builds.
@@ -440,6 +448,7 @@ def _compile_to_llvm_ir(
             no_verify=no_verify,
             resolver=resolver,
         )
+        return with_exports(ir)
     if not skip_check:
         check_or_raise(ast, filename=filename, resolver=resolver, werror=werror)
 
@@ -469,7 +478,7 @@ def _compile_to_llvm_ir(
         data_layout=target.data_layout,
         debug=debug,
     )
-    return emitter.emit(mir_module)
+    return with_exports(emitter.emit(mir_module))
 
 
 def _compile_multi_module_text(

@@ -2169,10 +2169,9 @@ function's copy, and later writes through that parameter go to the copy.
 When the same list is passed for two parameters, writes through one are not
 seen through the other; do not rely on which of them reaches the caller.
 
-The Python compiler does not follow this rule yet. Without optimization a
-write through a parameter stays in the function; with optimization it can
-also change a copy made earlier with `let`. Build with `mnc` when a function
-writes through a list parameter.
+The Python compiler follows the same rule in its LLVM and C backends, with and
+without optimization. Its WebAssembly backend does not: there every copy of a
+list shares the same elements.
 
 ### 4.6 Match Expression
 

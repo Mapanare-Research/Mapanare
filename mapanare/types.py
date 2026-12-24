@@ -285,6 +285,27 @@ BUILTIN_GENERIC_KINDS = frozenset(
 )
 
 # Built-in functions: name -> return TypeInfo
+# Calls that the emitters recognize by name. A program may define a function
+# with one of these names; its calls must then not be taken for the builtin.
+# The last line has the C functions that generated code calls.
+EMITTED_BUILTINS = frozenset(
+    """append_file byte_at chr file_exists float gpu_available gpu_device_memory gpu_device_name
+    gpu_tensor_add gpu_tensor_div gpu_tensor_matmul gpu_tensor_mul gpu_tensor_sub hex_encode
+    http_get int join len list_dir ord print println random_bytes range read_file read_line
+    regex_match regex_replace str tensor_print tensor_rank tensor_shape_dim tensor_size
+    toString typeof write_file
+    char_at contains ends_with find replace split starts_with substr to_lower to_upper trim
+    trim_end trim_start base64_decode base64_encode block_on length panic pop push sb_append
+    sb_create sb_to_string sha256 spawn
+    abort exit free malloc memcpy memset printf realloc""".split()
+)
+
+
+def program_function_name(name: str) -> str:
+    """Name a program's own function so that no emitter takes it for a builtin."""
+    return f"{name}__own" if name in EMITTED_BUILTINS else name
+
+
 BUILTIN_FUNCTIONS: dict[str, TypeInfo] = {
     "print": VOID_TYPE,
     "println": VOID_TYPE,  # deprecated: use print (both add newline)

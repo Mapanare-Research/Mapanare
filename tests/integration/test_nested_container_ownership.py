@@ -66,8 +66,9 @@ fn main():
 """,
         "1\n1\n12\n",
     ),
-    # A local copied from a field detaches on write. A borrowed parameter
-    # writes through to its caller's buffer without taking the caller's share.
+    # A local copied from a field detaches on write. A write through a list
+    # parameter reaches the caller's variable, but not the struct that took a
+    # copy of the list earlier (SPEC section 4.5).
     "scalar-list-index-write": (
         """
 struct Numbers:
@@ -88,7 +89,7 @@ fn main():
     print(snapshot.values[0])
     print(saved[0])
 """,
-        "2\n2\n3\n4\n4\n3\n",
+        "2\n2\n3\n4\n2\n3\n",
     ),
     "scalar-list-loop-literal": (
         """
@@ -1046,10 +1047,6 @@ map: s3 s41 late5
 """.lstrip(),
 )
 
-# The Python backend gives a struct argument's references away at each call and
-# never releases them when it cannot prove that the callee only reads them.
-BOOTSTRAP_LEAKS = {"parameter-push-value", "parameter-push-reference", "block-writeback"}
-
 
 @pytest.mark.parametrize("case", CASES)
 @pytest.mark.parametrize("backend", ["bootstrap", "native"])
@@ -1060,42 +1057,42 @@ def test_nested_containers(
     opt: str,
     instrumented_core: Path,
     tmp_path: Path,
-    request: pytest.FixtureRequest,
 ) -> None:
     if sys.platform != "linux" or not shutil.which("clang"):
         pytest.skip("requires Linux/WSL and clang")
     source, expected = CASES[case]
-    if backend == "bootstrap" and case in BOOTSTRAP_LEAKS:
-        request.applymarker(
-            pytest.mark.xfail(strict=True, reason="v5.54.2: unproven arguments leak")
-        )
     _check(source, expected, backend, opt, instrumented_core, tmp_path)
 
 
+# The bootstrap optimizer rewrites the copies that the rule depends on, so its
+# output is checked with and without it.
 @pytest.mark.parametrize(
-    "backend",
+    "backend, mir_opt",
     [
-        "native",
-        # The Python backend keeps a parameter write inside the callee at -O0,
-        # and at -O2 copy propagation lets it reach an earlier `let` copy too.
-        pytest.param(
-            "bootstrap",
-            marks=pytest.mark.xfail(strict=True, reason="v5.54.2: Python list parameters diverge"),
-        ),
+        ("native", MIROptLevel.O2),
+        ("bootstrap", MIROptLevel.O0),
+        ("bootstrap", MIROptLevel.O2),
     ],
 )
 @pytest.mark.parametrize("opt", ["-O0", "-O2"])
 def test_writes_through_parameters(
-    opt: str, backend: str, instrumented_core: Path, tmp_path: Path
+    opt: str, backend: str, mir_opt: MIROptLevel, instrumented_core: Path, tmp_path: Path
 ) -> None:
     if sys.platform != "linux" or not shutil.which("clang"):
         pytest.skip("requires Linux/WSL and clang")
     source, expected = WRITES_THROUGH_PARAMETERS
-    _check(source, expected, backend, opt, instrumented_core, tmp_path)
+    _check(source, expected, backend, opt, instrumented_core, tmp_path, mir_opt)
 
 
 def _check(
-    source: str, expected: str, backend: str, opt: str, instrumented_core: Path, tmp_path: Path
+    source: str,
+    expected: str,
+    backend: str,
+    opt: str,
+    instrumented_core: Path,
+    tmp_path: Path,
+    mir_opt: MIROptLevel = MIROptLevel.O2,
+    detect_leaks: bool = True,
 ) -> None:
     clang = shutil.which("clang")
     assert clang
@@ -1116,7 +1113,7 @@ def _check(
         # reads inside its list/map operations.
         link_inputs = [str(instrumented_core), str(runtime)]
     else:
-        llvm = _compile_to_llvm_ir(source, str(path), opt_level=MIROptLevel.O2)
+        llvm = _compile_to_llvm_ir(source, str(path), opt_level=mir_opt)
         link_inputs = [str(instrumented_core)]
     ir = path.with_suffix(".ll")
     ir.write_text(llvm)
@@ -1143,12 +1140,14 @@ def _check(
         timeout=60,
     )
     assert linked.returncode == 0, linked.stderr
+    # The program's own reads are not instrumented, so make freed memory unusable.
+    options = f"detect_leaks={int(detect_leaks)}:halt_on_error=1:max_free_fill_size=65536"
     run = subprocess.run(
         [str(exe)],
         capture_output=True,
         text=True,
         timeout=30,
-        env={**os.environ, "ASAN_OPTIONS": "detect_leaks=1:halt_on_error=1"},
+        env={**os.environ, "ASAN_OPTIONS": options},
     )
     assert run.returncode == 0, run.stdout + run.stderr
     assert run.stdout == expected

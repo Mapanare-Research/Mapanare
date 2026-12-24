@@ -5664,6 +5664,30 @@ static int mn_ib_opener_needs_comma(const char *body, int64_t n) {
     if (mn_ib_starts_with(body, n, "struct ")) return 1;
     if (mn_ib_starts_with(body, n, "enum "))   return 1;
     if (mn_ib_starts_with(body, n, "match "))  return 1;
+    /* A match may also be a value: `let n = match o:`. */
+    int in_str = 0;
+    int64_t word = 0, before = 0, before_len = -1;
+    for (int64_t i = 0; i < n; i++) {
+        char c = body[i];
+        if (in_str) {
+            if (c == '\\') i++;
+            else if (c == in_str) in_str = 0;
+        } else if (c == '"' || c == '\'') {
+            in_str = c;
+        } else if (c == '/' && i + 1 < n && body[i + 1] == '/') {
+            break;
+        } else if (c == ' ') {
+            const char *prev = body + before;
+            if (i - word == 5 && memcmp(body + word, "match", 5) == 0 &&
+                ((before_len == 1 && prev[0] == '=') ||
+                 (before_len == 2 && (memcmp(prev, "=>", 2) == 0 || memcmp(prev, "da", 2) == 0)) ||
+                 (before_len == 6 && memcmp(prev, "return", 6) == 0)))
+                return 1;
+            before = word;
+            before_len = i - word;
+            word = i + 1;
+        }
+    }
     return 0;
 }
 

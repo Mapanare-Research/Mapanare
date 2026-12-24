@@ -353,6 +353,10 @@ class SemanticChecker:
         self.resolver = resolver
         # Track resolved modules for this checker (module name -> exports)
         self._resolved_modules: dict[str, dict[str, ModuleExport]] = {}
+        # name listed in an import -> (file it comes from, module name)
+        self._selected_from: dict[str, tuple[str, str]] = {}
+        # name -> each definition of it that a module imported whole brings in
+        self._brought_in: dict[str, list[tuple[Definition, str]]] = {}
         # Track trait implementations: (trait_name, type_name) pairs
         self._trait_impls: set[tuple[str, str]] = set()
         # Type parameters of the current function (for generic type resolution)
@@ -570,6 +574,7 @@ class SemanticChecker:
             if sym is None:
                 self._error(f"Undefined variable '{expr.name}'", expr)
                 return UNKNOWN_TYPE
+            self._check_one_source(expr.name, sym, expr)
             # v5.47.0 Cl.1 (Lf.4): bare-variant collision (no payload)
             # — same disambiguation logic as in _check_call.
             alts = self._variant_alternatives.get(expr.name)
@@ -1164,6 +1169,7 @@ class SemanticChecker:
             if sym is None:
                 self._error(f"Undefined function '{expr.callee.name}'", expr.callee)
                 return UNKNOWN_TYPE
+            self._check_one_source(expr.callee.name, sym, expr.callee)
             # v5.47.0 Cl.1 (Lf.4): variant-name collision resolution.
             # If the called name is a variant of multiple enums and we
             # have a declared-type context (e.g. from let-binding
@@ -1639,6 +1645,8 @@ class SemanticChecker:
         sym = self.current_scope.lookup(ns)
         if sym is not None and sym.kind == SymbolKind.ENUM:
             return TypeInfo(kind=TypeKind.ENUM, name=ns)
+        if sym is None and ns[:1].islower() and self.resolver is not None:
+            self._error(f"Unknown module '{ns}'", expr)
 
         return UNKNOWN_TYPE
 
@@ -1848,6 +1856,7 @@ class SemanticChecker:
             if sym is None:
                 self._error(f"Undefined function '{expr.right.name}'", expr.right)
                 return UNKNOWN_TYPE
+            self._check_one_source(expr.right.name, sym, expr.right)
             if sym.kind == SymbolKind.FUNCTION and sym.type_info.is_function:
                 # Check that piped value type matches first param
                 if sym.type_info.param_types:
@@ -2455,6 +2464,10 @@ class SemanticChecker:
             return
 
         mod_name = defn.path[-1] if defn.path else ""
+        # `mod::name` reaches every public name, whether or not the import lists it.
+        self._resolved_modules[mod_name] = {
+            name: exp for name, exp in resolved.exports.items() if exp.public
+        }
 
         if defn.items:
             # Selective import: `import foo { bar, baz }`
@@ -2472,13 +2485,20 @@ class SemanticChecker:
                         defn,
                     )
                     continue
+                first, first_name = self._selected_from.setdefault(
+                    item, (resolved.filepath, mod_name)
+                )
+                if first != resolved.filepath:
+                    self._error(
+                        f"'{item}' is imported from both '{first_name}' and '{mod_name}'; "
+                        f"import one of them and call the other by its module name",
+                        defn,
+                    )
+                    continue
                 # Register the imported definition in the current scope
                 self._register_imported_def(item, export)
         else:
             # Full module import: `import foo` — register as module
-            self._resolved_modules[mod_name] = {
-                name: exp for name, exp in resolved.exports.items() if exp.public
-            }
             self.global_scope.define(
                 mod_name,
                 Symbol(
@@ -2491,8 +2511,27 @@ class SemanticChecker:
             # (same compilation unit — no visibility barrier)
             is_self_import = defn.path and defn.path[0] == "self"
             for exp_name, exp in resolved.exports.items():
-                if exp.public or is_self_import:
+                if not exp.public and not is_self_import:
+                    continue
+                if not is_self_import:
+                    found = self._brought_in.setdefault(exp_name, [])
+                    if all(exp.definition is not known for known, _ in found):
+                        found.append((exp.definition, mod_name))
+                if exp_name not in self._selected_from:
                     self._register_imported_def(exp_name, exp)
+
+    def _check_one_source(self, name: str, sym: Symbol, node: Expr) -> None:
+        """Refuse a bare name that two modules imported whole both define."""
+        found = self._brought_in.get(name, [])
+        if len(found) < 2 or name in self._selected_from:
+            return
+        if any(sym.node is definition for definition, _ in found):
+            modules = " and ".join(f"'{module}'" for _, module in found)
+            self._error(
+                f"'{name}' is defined in {modules}; write '{found[0][1]}::{name}' "
+                f"or '{found[1][1]}::{name}'",
+                node,
+            )
 
     def _register_imported_def(self, name: str, export: ModuleExport) -> None:
         """Register an imported symbol from a resolved module export."""

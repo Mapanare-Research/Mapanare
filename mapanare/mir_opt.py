@@ -67,6 +67,7 @@ from mapanare.mir import (
     Switch,
     UnaryOp,
     UnaryOpKind,
+    Unwrap,
     Value,
     WrapErr,
     WrapNone,
@@ -78,6 +79,7 @@ from mapanare.mir import (
     mir_string,
     mir_void,
 )
+from mapanare.param_writes import BY_REF, settle_parameter_writes
 from mapanare.types import TypeInfo, TypeKind
 
 # ---------------------------------------------------------------------------
@@ -633,6 +635,8 @@ def copy_propagation(fn: MIRFunction, stats: MIRPassStats) -> bool:
     # Exclude multiply-defined values and mutation targets
     def_counts: dict[str, int] = {param.name: 1 for param in fn.params}
     mutated_names: set[str] = set()
+    part_of: dict[str, str] = {}  # value -> what it was read out of
+    borrowed_names: set[str] = set()  # values that belong to an unknown variable
     copy_candidates: list[Copy] = []
     # A single definition inside a cycle may produce a new value on every
     # visit. A copy can preserve a value from an earlier visit.
@@ -663,15 +667,36 @@ def copy_propagation(fn: MIRFunction, stats: MIRPassStats) -> bool:
                 mutated_names.add(inst.obj.name)
             elif isinstance(inst, IndexSet):
                 mutated_names.add(inst.obj.name)
+            elif isinstance(inst, (Call, ClosureCall)):
+                mutated_names.update(inst.args[k].name for k in inst.writes)
+            elif isinstance(inst, (FieldGet, IndexGet)):
+                part_of[inst.dest.name] = inst.obj.name
+            elif isinstance(inst, (Phi, EnumPayload, Unwrap)):
+                borrowed_names.add(inst.dest.name)
+
+    def can_change(value: Value) -> bool:
+        """Whether the owner of ``value`` may change while a copy keeps it."""
+        if value.ty.kind in (TypeKind.INT, TypeKind.FLOAT, TypeKind.BOOL, TypeKind.CHAR):
+            return False
+        name = value.name
+        if name in borrowed_names:
+            return value.ty.kind in (TypeKind.LIST, TypeKind.STRUCT)
+        seen: set[str] = set()
+        while name in part_of and name not in seen:
+            seen.add(name)
+            name = part_of[name]
+        return bool(seen) and (name in mutated_names or def_counts.get(name, 0) > 1)
 
     copy_map: dict[str, Value] = {}
     for inst in copy_candidates:
         if (
-            def_counts.get(inst.dest.name, 0) <= 1
+            not (inst.share or inst.level)
+            and def_counts.get(inst.dest.name, 0) <= 1
             and def_counts.get(inst.src.name, 0) <= 1
             and inst.dest.name not in mutated_names
             and inst.src.name not in mutated_names
             and inst.src.name not in cyclic_defs
+            and not can_change(inst.src)
         ):
             copy_map[inst.dest.name] = inst.src
 
@@ -2007,6 +2032,9 @@ def mark_noalias_params(module: MIRModule) -> int:
             # Skip if already marked
             if "noalias_ok" in p.attrs:
                 continue
+            # The caller's storage, not a copy of the argument
+            if BY_REF in p.attrs:
+                continue
             # Check escape analysis
             if _param_escapes(p.name, fn):
                 continue
@@ -2420,6 +2448,7 @@ def optimize_module(
     Returns the optimized module and aggregate statistics.
     """
     stats = MIRPassStats()
+    settle_parameter_writes(module)
 
     if level == MIROptLevel.O0:
         return module, stats

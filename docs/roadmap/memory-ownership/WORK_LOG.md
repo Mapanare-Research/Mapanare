@@ -19,9 +19,14 @@ longer needed to certify it.
   refuses agents and streams instead of emitting wrong programs.
 - The Python LLVM backend now frees a loop's strings, closures and boxes when
   the loop body has more than one block.
-- Known Python compiler gaps: list parameters do not follow the native rule
-  (`tests/integration/test_nested_container_ownership.py`, strict xfail), and a
-  temporary list literal built inside a loop leaks.
+- The Python LLVM and C backends follow the native rule for list parameters
+  (`docs/SPEC.md` §4.5). `mapanare/param_writes.py` makes the rule explicit in
+  MIR before the optimizer runs, and `tests/integration/test_list_parameters.py`
+  covers it. A temporary list literal built inside a loop no longer leaks.
+- Known Python compiler gaps: the WebAssembly backend shares a list's elements
+  between all of its copies. In the LLVM backend a list stored in a map, an
+  `Option` or a `Result` is released only if that container never leaves the
+  function that made it; otherwise it leaks.
 
 The release plan and the rest of the audit work are tracked in
 `docs/audits/2026-12-16/REMEDIATION.md`.

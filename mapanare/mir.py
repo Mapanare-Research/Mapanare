@@ -233,6 +233,11 @@ class Copy(Instruction):
 
     dest: Value = field(default_factory=Value)
     src: Value = field(default_factory=Value)
+    # `dest` is one level of a place. Changes to it are stored back into the
+    # value that `src` was read from.
+    level: bool = False
+    # `src` can change while `dest` is in use, so `dest` must not stand for it.
+    share: bool = False
 
 
 @dataclass(slots=True)
@@ -303,6 +308,8 @@ class FieldSet(Instruction):
     # `val` was read from this field and then changed, so it already holds the
     # field's reference.
     writeback: bool = False
+    # `val` is a changed level of a place, not a new value for the field.
+    level: bool = False
 
     @property
     def has_side_effects(self) -> bool:
@@ -340,6 +347,7 @@ class IndexGet(Instruction):
     dest: Value = field(default_factory=Value)
     obj: Value = field(default_factory=Value)
     index: Value = field(default_factory=Value)
+    level: bool = False  # as in Copy
 
 
 @dataclass(slots=True)
@@ -349,6 +357,7 @@ class IndexSet(Instruction):
     obj: Value = field(default_factory=Value)
     index: Value = field(default_factory=Value)
     val: Value = field(default_factory=Value)
+    level: bool = False  # as in FieldSet
 
     @property
     def has_side_effects(self) -> bool:
@@ -472,6 +481,7 @@ class Call(Instruction):
     dest: Value = field(default_factory=Value)
     fn_name: str = ""
     args: list[Value] = field(default_factory=list)
+    writes: tuple[int, ...] = ()  # arguments passed by address (see param_writes.py)
 
     @property
     def has_side_effects(self) -> bool:
@@ -681,6 +691,7 @@ class ClosureCall(Instruction):
     dest: Value = field(default_factory=Value)
     closure: Value = field(default_factory=Value)  # The closure {fn_ptr, env_ptr}
     args: list[Value] = field(default_factory=list)
+    writes: tuple[int, ...] = ()  # arguments passed by address (see param_writes.py)
 
     @property
     def has_side_effects(self) -> bool:
@@ -695,6 +706,8 @@ class EnvLoad(Instruction):
     env: Value = field(default_factory=Value)  # The env_ptr
     index: int = 0  # Field index in the environment struct
     val_type: MIRType = field(default_factory=mir_unknown)
+    # Types of all captured values, in order. They decide where each one is.
+    capture_types: list[MIRType] = field(default_factory=list)
 
 
 # --- Strings ---
@@ -834,7 +847,7 @@ class MIRParam:
 
     name: str = ""
     ty: MIRType = field(default_factory=mir_unknown)
-    attrs: set[str] = field(default_factory=set)  # v4.147.0 E3: e.g. {"noalias_ok"}
+    attrs: set[str] = field(default_factory=set)  # e.g. {"noalias_ok"}, {"by_ref"}
 
 
 @dataclass(slots=True)
@@ -944,6 +957,7 @@ class MIRModule:
     imports: list[tuple[list[str], list[str]]] = field(default_factory=list)  # (path, items)
     trait_names: list[str] = field(default_factory=list)
     consts: list[tuple[str, str, Any]] = field(default_factory=list)  # (name, type_name, value)
+    param_writes_settled: bool = False  # settle_parameter_writes has run
 
     def get_function(self, name: str) -> MIRFunction | None:
         for fn in self.functions:

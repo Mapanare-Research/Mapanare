@@ -88,8 +88,14 @@ def _compile(
 ) -> Path:
     if not RT.is_file() or (compiler == "native" and not MNC.is_file()):
         pytest.skip("requires a compiler build and native runtime")
+    (tmp_path / "example.mn").write_text(source, encoding="utf8")
+    ir = _emit(tmp_path, compiler, opt)
+    assert ir.read_text().count(f"call i64 @__mn_vec_{helper}_i64(") == int(eligible), source
+    return ir
+
+
+def _emit(tmp_path: Path, compiler: str, opt: str) -> Path:
     path = tmp_path / "example.mn"
-    path.write_text(source, encoding="utf8")
     ir = tmp_path / "example.ll"
     args = ["emit-llvm", path.name, opt]
     if compiler == "native":
@@ -102,7 +108,6 @@ def _compile(
             check=True,
             timeout=60,
         )
-    assert ir.read_text().count(f"call i64 @__mn_vec_{helper}_i64(") == int(eligible), source
     return ir
 
 
@@ -137,6 +142,13 @@ def test_merge(tmp_path: Path, compiler: str, opt: str) -> None:
     # tail, and the final counter are observable outside the loop.
     original = [-7, 4, 9, -8, 3, 9, 7, 8, 11, -1, 8]
     assert _run(ir, opt) == [0, 11, *sorted(original[:6]), *sorted(original[6:]), 101, *original]
+    # A variable outside the loop is not the one of the same name inside it.
+    hidden = MERGE.replace("let mut start", "let mut mid: Int = 17\n    let mut start")
+    hidden = hidden.replace("print(start)", "print(start)\n    print(mid)")
+    (tmp_path / "example.mn").write_text(hidden, encoding="utf8")
+    printed = _run(_emit(tmp_path, compiler, opt), opt)
+    assert [printed.pop(3), printed.pop(1)] == [17, 17]
+    assert printed == [0, 11, *sorted(original[:6]), *sorted(original[6:]), 101, *original]
     for variant in [
         MERGE.replace("<= values", "< values"),
         MERGE.replace("start: Int = 0", "start: Int = 1"),
@@ -144,9 +156,9 @@ def test_merge(tmp_path: Path, compiler: str, opt: str) -> None:
         MERGE.replace("k = k + 1", "print(a)\n            k = k + 1"),
         MERGE.replace("mid = n", "mid = n - 1"),
         MERGE.replace("result[k] =", "values[k] ="),
-        MERGE.replace("let mut start", "let mut mid: Int = 17\n    let mut start").replace(
-            "print(start)", "print(start)\n    print(str(mid))"
-        ),
+        MERGE.replace("let mut mid: Int =", "mid =")
+        .replace("let mut start", "let mut mid: Int = 17\n    let mut start")
+        .replace("print(start)", "print(start)\n    print(str(mid))"),
     ]:
         _compile(tmp_path, compiler, opt, variant, "merge", False)
 
@@ -174,15 +186,28 @@ def test_blur(tmp_path: Path, compiler: str, opt: str) -> None:
         ir = _compile(tmp_path, compiler, opt, program, "blur", True)
         assert _run(ir, opt) == expected
 
+    # A column counter of the same name outside the loops is another variable.
+    hidden = BLUR.replace("let mut row", "let mut col: Int = 99\n    let mut row")
+    hidden = hidden.replace("print(row)", "print(row)\n    print(col)")
+    (tmp_path / "example.mn").write_text(hidden, encoding="utf8")
+    (tmp_path / "sample.bin").write_bytes(b"head!" + data)
+    printed = _run(_emit(tmp_path, compiler, opt), opt)
+    assert [printed[i] for i in (1, 13, 24)] == [99, 99, 99]
+    assert [n for i, n in enumerate(printed) if i not in (1, 13, 24)] == expected
+
+    # Neither does a function with the name of the string method.
+    named = "fn byte_at(s: String, at: Int) -> Int:\n    return 7\n\n" + BLUR
+    (tmp_path / "example.mn").write_text(named, encoding="utf8")
+    assert _run(_emit(tmp_path, compiler, opt), opt) == expected
+
     for variant in [
         BLUR.replace(" / 9", " / 8"),
         BLUR.replace("at+cols-1", "at+cols+1"),
         BLUR.replace("at - 5", "at - 4"),
         BLUR.replace("row: Int = 1", "row: Int = 2"),
         BLUR.replace("row = row + 1", "print(row)\n        row = row + 1"),
-        BLUR.replace("let mut row", "let mut col: Int = 99\n    let mut row").replace(
-            "print(row)", "print(row)\n    print(str(col))"
-        ),
-        "fn byte_at(s: String, at: Int) -> Int:\n    return 7\n\n" + BLUR,
+        BLUR.replace("let mut col: Int = 1", "col = 1")
+        .replace("let mut row", "let mut col: Int = 99\n    let mut row")
+        .replace("print(row)", "print(row)\n    print(str(col))"),
     ]:
         _compile(tmp_path, compiler, opt, variant, "blur", False)
