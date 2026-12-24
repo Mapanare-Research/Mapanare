@@ -1,7 +1,5 @@
 """Prove when a loop's previous factory result has no surviving map alias."""
 
-from dataclasses import fields
-
 from mapanare.mir import (
     BinOp,
     BinOpKind,
@@ -19,6 +17,7 @@ from mapanare.mir import (
     WrapErr,
     WrapOk,
     WrapSome,
+    input_fields,
 )
 from mapanare.types import TypeKind
 
@@ -164,9 +163,7 @@ def _uses(inst: Instruction) -> set[str]:
             return set().union(*(names(item) for item in value)) if value else set()
         return set()
 
-    return set().union(
-        *(names(getattr(inst, field.name)) for field in fields(inst) if field.name != "dest")
-    )
+    return set().union(*(names(getattr(inst, name)) for name in input_fields(inst)))
 
 
 def recyclable_map_results(fn: MIRFunction, factories: set[str]) -> set[str]:

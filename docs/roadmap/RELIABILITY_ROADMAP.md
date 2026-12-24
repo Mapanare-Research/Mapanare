@@ -48,6 +48,21 @@ includes the source, toolchain, binary and IR hashes. Keep the independent
 bootstrap and supported-platform checks separate from the native fixed point.
 Priority 2 remains active. The compiler still leaks memory on small inputs.
 
+## Integration checkpoint — 2026-12-24 UTC
+
+The typed AI, list ownership, desktop and `dev` branches are together on one
+local integration branch. Every bug in the December 23 review has a regression
+test. Details and commands are in [the work log](memory-ownership/WORK_LOG.md).
+
+- **Priority 1:** the native compiler reproduces itself byte for byte, and all
+  104 golden programs give the same output on both compilers. Hosted jobs have
+  not run on this branch.
+- **Priority 2 stays active.** The native compiler releases everything in the
+  random programs that were tried. The Python compiler still leaks an `Option`
+  or `Result` inside a list, struct, enum or closure, and an enum that more
+  than one `Result` holds. The C backend does not release strings.
+- **Priority 5:** the calculator and counter pass unattended checks on Windows.
+
 ## October checkpoint — 2026-10-09
 
 **The retained-map Python compiler integration is complete for its closed

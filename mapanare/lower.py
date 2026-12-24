@@ -10,7 +10,7 @@ from __future__ import annotations
 from collections.abc import Callable, Container, Iterable
 from copy import deepcopy
 from dataclasses import dataclass, fields, is_dataclass, replace
-from typing import Any
+from typing import Any, TypeGuard
 
 from mapanare.ast_nodes import (
     AgentDef,
@@ -5423,7 +5423,7 @@ class MIRLowerer:
                 self._patch_listinit_for_value(arg_val, ptype.type_info.args[0])
 
     def _patch_wrap_inst(self, val: Value, new_ty: MIRType) -> None:
-        """Update the instruction that made a None, Some, Ok, Err, [] or #{}."""
+        """Update what made a None, Some, Ok, Err, [] or #{}, or chose one of them."""
         target_name = val.name
         for bb in self._fn.blocks if self._fn else []:
             for inst in bb.instructions:
@@ -5435,6 +5435,10 @@ class MIRLowerer:
                     elif new_ty.type_info.args:
                         held = new_ty.type_info.args[isinstance(inst, WrapErr)]
                         inst.val = self._as_declared(inst.val, MIRType(type_info=held))
+                    return
+                if isinstance(inst, Phi) and inst.dest.name == target_name:
+                    inst.dest = Value(name=target_name, ty=new_ty)
+                    inst.incoming = [(at, self._as_declared(v, new_ty)) for at, v in inst.incoming]
                     return
                 args = [MIRType(type_info=a) for a in new_ty.type_info.args]
                 if isinstance(inst, ListInit) and inst.dest.name == target_name:
@@ -5678,6 +5682,8 @@ class MIRLowerer:
             # strict SSA uniqueness but the MIR optimizer must handle this.
             held = self._lookup_var(expr.target.name)
             if held is not None:
+                if val.name == held.name:
+                    return held
                 val = self._as_declared(val, held.ty)
             if held is not None and held.name in self._slots:
                 new_val = Value(name=held.name, ty=val.ty)
@@ -5890,31 +5896,32 @@ class MIRLowerer:
 
         # Merge block with phi
         self._set_block(merge_bb)
-        given = [val for val in (then_val, else_val) if val is not None]
-        # Nothing uses the value of an if whose branches give different types.
-        if given and self._one_type(given):
-            tv = then_val if then_val is not None else Value(name="%void", ty=mir_void())
-            ev = else_val if else_val is not None else Value(name="%void", ty=mir_void())
-            assert then_exit_bb is not None
-            assert else_exit_bb is not None
-            phi_ty = tv.ty
-            # Only fall back to function return type when the then-value
-            # type is unknown/void — otherwise use the actual expression
+        assert then_exit_bb is not None
+        assert else_exit_bb is not None
+        ends = [(then_exit_bb.label, then_val, then_continues)]
+        ends.append((else_exit_bb.label, else_val, else_continues))
+        given = [(label, val) for label, val, continues in ends if continues]
+        incoming = [(label, val) for label, val in given if self._is_value(val)]
+        # An if has a value only when every way through it gives one, and all of
+        # them have one type.
+        if incoming and len(incoming) == len(given) and self._one_type([v for _, v in incoming]):
+            full_ty = self._shared_type([val for _, val in incoming])
+            phi_ty = full_ty or incoming[0][1].ty
+            # Only fall back to function return type when no branch knows its
             # type.  The old unconditional override caused string
             # if-expressions inside struct-returning functions to get the
             # wrong PHI type (e.g., EmitState instead of String).
             if (
-                phi_ty.kind in (TypeKind.VOID, TypeKind.UNKNOWN)
+                phi_ty.kind == TypeKind.UNKNOWN
                 and self._fn
                 and self._fn.return_type.kind != TypeKind.VOID
             ):
                 phi_ty = self._fn.return_type
             result = self._make_value(ty=phi_ty, prefix="if_result")
-            incoming = []
-            if then_continues:
-                incoming.append((then_exit_bb.label, tv))
-            if else_continues:
-                incoming.append((else_exit_bb.label, ev))
+            if full_ty is None:
+                self._guessed.add((id(self._fn), result.name))
+            else:
+                incoming = [(label, self._as_declared(val, full_ty)) for label, val in incoming]
             self._emit(Phi(dest=result, incoming=incoming))
             return result
 
@@ -6034,11 +6041,13 @@ class MIRLowerer:
 
         if arm_results and has_real_value:
             # An arm like None or Ok(1) says only part of the type.
-            types = [val.ty for _, val in arm_results if val.name != "zeroinitializer"]
-            phi_ty = next((ty for ty in types if self._says_all(ty)), types[0])
+            values = [val for _, val in arm_results if val.name != "zeroinitializer"]
+            full_ty = self._shared_type(values)
             returned = self._fn.return_type if self._fn else mir_void()
-            if returned.kind == phi_ty.kind and not self._says_all(phi_ty):
-                phi_ty = returned
+            if full_ty is None and returned.kind == values[0].ty.kind:
+                if not self._says_all(values[0].ty):
+                    full_ty = returned
+            phi_ty = full_ty or values[0].ty
             # A path that no arm handles also gives a value.
             given = {label for label, _ in arm_results}
             assert self._fn is not None
@@ -6046,8 +6055,11 @@ class MIRLowerer:
                 if bb.instructions and bb.label not in given:
                     if merge_bb.label in successors(bb.instructions[-1]):
                         arm_results.append((bb.label, Value(name="zeroinitializer", ty=phi_ty)))
-            arm_results = [(label, self._as_declared(val, phi_ty)) for label, val in arm_results]
             result = self._make_value(ty=phi_ty, prefix="match_result")
+            if full_ty is None:
+                self._guessed.add((id(self._fn), result.name))
+            else:
+                arm_results = [(at, self._as_declared(val, full_ty)) for at, val in arm_results]
             self._emit(Phi(dest=result, incoming=arm_results))
             return result
 
@@ -6056,6 +6068,10 @@ class MIRLowerer:
         result = self._make_value(ty=ret_ty, prefix="match_result")
         self._emit(Const(dest=result, ty=ret_ty, value=None))
         return result
+
+    @staticmethod
+    def _is_value(val: Value | None) -> TypeGuard[Value]:
+        return val is not None and val.ty.kind != TypeKind.VOID and val.name != "%void"
 
     def _one_type(self, values: list[Value]) -> bool:
         """Whether one variable can hold each of these values."""
@@ -6074,10 +6090,17 @@ class MIRLowerer:
                 types.append(TypeInfo(kind=val.ty.kind) if guessed else val.ty.type_info)
         return all(same(types[0], ty) for ty in types[1:])
 
+    def _is_known(self, val: Value) -> bool:
+        """Whether the type of a value names all that it holds, without a guess."""
+        return self._says_all(val.ty) and (id(self._fn), val.name) not in self._guessed
+
+    def _shared_type(self, values: list[Value]) -> MIRType | None:
+        """The type of a variable that holds one of these values, if one of them tells."""
+        return next((val.ty for val in values if self._is_known(val)), None)
+
     def _as_declared(self, val: Value, declared: MIRType) -> Value:
         """Give a value like None, Ok(1) or [] the full type of where it goes."""
-        known = self._says_all(val.ty) and (id(self._fn), val.name) not in self._guessed
-        if declared.kind != val.ty.kind or known or not self._says_all(declared):
+        if declared.kind != val.ty.kind or self._is_known(val) or not self._says_all(declared):
             return val
         val = Value(name=val.name, ty=declared)
         self._patch_wrap_inst(val, declared)

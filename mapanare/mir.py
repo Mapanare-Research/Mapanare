@@ -1249,6 +1249,18 @@ class VerifyError:
         return f"VerifyError({loc}: {self.message})"
 
 
+_INPUT_FIELDS: dict[type, tuple[str, ...]] = {}
+
+
+def input_fields(inst: Instruction) -> tuple[str, ...]:
+    """The names of the fields of ``inst``, except its result."""
+    names = _INPUT_FIELDS.get(type(inst))
+    if names is None:
+        names = tuple(f.name for f in fields(inst) if f.name != "dest")
+        _INPUT_FIELDS[type(inst)] = names
+    return names
+
+
 def operands(inst: Instruction) -> list[Value]:
     """Every value that ``inst`` reads."""
 
@@ -1259,9 +1271,7 @@ def operands(inst: Instruction) -> list[Value]:
             return [v for part in item for v in values(part)]
         return []
 
-    return [
-        value for f in fields(inst) if f.name != "dest" for value in values(getattr(inst, f.name))
-    ]
+    return [value for name in input_fields(inst) for value in values(getattr(inst, name))]
 
 
 def is_defined_value(value: Value) -> bool:

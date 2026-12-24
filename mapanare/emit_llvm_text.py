@@ -6787,6 +6787,48 @@ ok:
         self._put(i.dest, tp, PTR)
 
     # --- ListPush ---
+    def _append_int(self, slot: str, value: str) -> None:
+        """Add an Int; the runtime makes, copies and grows the buffer."""
+        if ".mn.list.append" not in self._declared:
+            self._declared.add(".mn.list.append")
+            # Only managed=1 has the ordinary [COWLIST, refs] prefix.
+            self._decls.append(
+                "define private void @.mn.list.append(ptr %slot, i64 %value)" """ alwaysinline {
+  %kept = alloca i64, align 8
+  %managed.at = getelementptr inbounds {ptr, i64, i64, i64, i64}, ptr %slot, i32 0, i32 4
+  %managed = load i64, ptr %managed.at, align 8
+  %cow = icmp eq i64 %managed, 1
+  br i1 %cow, label %count, label %runtime
+count:
+  %data = load ptr, ptr %slot, align 8
+  %refp = getelementptr inbounds i64, ptr %data, i64 -1
+  %refs = load atomic i64, ptr %refp acquire, align 8
+  %sole = icmp eq i64 %refs, 1
+  %len.at = getelementptr inbounds {ptr, i64, i64, i64, i64}, ptr %slot, i32 0, i32 1
+  %len = load i64, ptr %len.at, align 8
+  %cap.at = getelementptr inbounds {ptr, i64, i64, i64, i64}, ptr %slot, i32 0, i32 2
+  %cap = load i64, ptr %cap.at, align 8
+  %room = icmp slt i64 %len, %cap
+  %size.at = getelementptr inbounds {ptr, i64, i64, i64, i64}, ptr %slot, i32 0, i32 3
+  %size = load i64, ptr %size.at, align 8
+  %fits = icmp eq i64 %size, 8
+  %free = and i1 %sole, %room
+  %fast = and i1 %free, %fits
+  br i1 %fast, label %add, label %runtime
+add:
+  %at = getelementptr inbounds i64, ptr %data, i64 %len
+  store i64 %value, ptr %at, align 8
+  %more = add nuw nsw i64 %len, 1
+  store i64 %more, ptr %len.at, align 8
+  ret void
+runtime:
+  store i64 %value, ptr %kept, align 8
+  call void @__mn_list_push(ptr %slot, ptr %kept)
+  ret void
+}"""
+            )
+        self._L(f"call void @.mn.list.append(ptr {slot}, i64 {value})")
+
     def _do_list_push(self, i: ListPush) -> None:
         # Get the source list's alloca and push directly to it
         src = i.list_val.name
@@ -6798,9 +6840,11 @@ ok:
             a, t = pi
             # Push directly to the source alloca (modifies in-place)
             ev, et = self._get(i.element)
-            ea = self._alloca(et, "ea")
-            self._L(f"store {et} {ev}, ptr {ea}")
-            ep = ea  # opaque ptr, no bitcast
+            whole = t == LIST and et == I64 and i.element.ty.kind == TypeKind.INT
+            if not whole:
+                ea = self._alloca(et, "ea")
+                self._L(f"store {et} {ev}, ptr {ea}")
+                ep = ea  # opaque ptr, no bitcast
             # v4.101.0: move semantics — the element's ownership is
             # transferred to the list. Zero out the element's tracking
             # slot so drop glue does not free a buffer the list now
@@ -6822,7 +6866,9 @@ ok:
                 self._move_resource(i.element.name)
             self._ensure("__mn_list_push", VOID, ["ptr", PTR])
             # Use the SOURCE alloca directly for push (not a copy)
-            if t != LIST:
+            if whole:
+                self._append_int(a, ev)
+            elif t != LIST:
                 bc = a  # opaque ptr, no bitcast
                 self._L(f"call void @__mn_list_push(ptr {bc}, ptr {ep})")
             else:

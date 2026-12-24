@@ -19,6 +19,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Appending to a string grows it in place when nothing else holds it, so
   building text in a loop takes linear time in both compilers.
+- Adding an `Int` to a list with free room, and storing one in the native
+  compiler, no longer calls the runtime.
 - `mnc build` checks its cache with less work and links with GCC when it is
   installed, which starts faster than Clang.
 - Cascabel moved from the compiler examples into the independent
@@ -59,6 +61,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   return ignored leaked.
 - A `match` or `if` whose branches give values of different types no longer
   overwrites memory at `-O0` when nothing uses its value.
+- An `if` without a value before `return Ok(...)` no longer overwrites memory in
+  the Python compiler, and an `if` or `match` between `Ok` and `Err` keeps the
+  type of both.
+- Setting a variable to the `Result` that it already holds no longer frees the
+  enum in it. That enum is not released yet.
 - The C backend defines a struct before the `Result` that holds it.
 - `x?` passes the error on when the two `Result` types have different `Ok`
   types. Before, the Python compiler read the error from the wrong place.

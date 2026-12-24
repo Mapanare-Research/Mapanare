@@ -483,12 +483,80 @@ fn main():
 2
 """,
     ),
+    "an-if-or-match-that-chooses-ok-or-err": (
+        """fn choose(n: Int) -> String:
+    let r: Result<String, String> = match n:
+        2 => Err("stop" + str(n))
+        _ => Ok("go" + str(n))
+    match r:
+        Ok(s) => return s
+        Err(e) => return e
+fn later(n: Int) -> String:
+    let mut r: Result<String, List<Int>> = Err([n])
+    r = if n > 1 { if n == 2 { Err([5, 6]) } else { Ok("three" + str(n)) } } else { Ok("o") }
+    match r:
+        Ok(s) => return s
+        Err(l) => return str(len(l))
+fn main():
+    for n in 0..4: print(choose(n) + " " + later(n))
+""",
+        "go0 o\ngo1 o\nstop2 2\ngo3 three3\n",
+    ),
+    "an-if-without-a-value-before-a-result": (
+        """enum Bad:
+    Missing(String)
+    Empty
+fn f(i: Int) -> Result<Int, Bad>:
+    if i % 2 == 0:
+        print("-")
+    return Ok(i)
+fn main():
+    for i in 0..3:
+        match f(i):
+            Ok(n) => print(n)
+            Err(_) => print("bad")
+""",
+        "-\n0\n1\n-\n2\n",
+    ),
+    "a-variable-set-to-its-own-contents": (
+        """enum Bad:
+    Range(Int, String)
+    Empty
+fn show(v: Result<Int, Bad>) -> String:
+    match v:
+        Ok(x) => return str(x)
+        Err(e) => match e:
+            Range(n, s) => return s + str(n)
+            Empty => return "em"
+fn itself(i: Int) -> Result<Int, Bad>:
+    let mut v: Result<Int, Bad> = Err(Range(i, "a" + str(i)))
+    v = v
+    return v
+fn maybe(i: Int) -> Result<Int, Bad>:
+    let mut v: Result<Int, Bad> = Err(Range(i, "b" + str(i)))
+    v = if i == 1 { v } else { Ok(i) }
+    return v
+fn around(i: Int) -> Result<Int, Bad>:
+    let mut v: Result<Int, Bad> = Err(Range(i, "c" + str(i)))
+    let w = v
+    v = w
+    return v
+fn main():
+    for i in 0..3: print(show(itself(i)) + show(maybe(i)) + show(around(i)))
+""",
+        "a000c00\na11b11c11\na222c22\n",
+    ),
 }
 
 # The box of an enum has no reference count. A list does not release the enums
 # in it, on either compiler. The Python compiler does not release an enum that
 # two Results hold, or one from a variable that later gets another Result.
-LEAKS = {"enums-as-errors", "enum-in-two-results", "read-after-the-container-changed"}
+LEAKS = {
+    "a-variable-set-to-its-own-contents",
+    "enums-as-errors",
+    "enum-in-two-results",
+    "read-after-the-container-changed",
+}
 
 
 @pytest.fixture(scope="module")

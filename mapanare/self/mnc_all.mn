@@ -18567,6 +18567,8 @@ fn element_type(list_ty: MIRType, fallback: MIRType) -> MIRType:
 
 fn emit_list_append(st: EmitState, list_addr: String, elem: Value) -> EmitState:
     let ty: MIRType = value_type(st, elem)
+    if ty.kind == TK_INT():
+        return emit_line(st, "  call void @.mn.list.append(ptr " + list_addr + ", i64 " + scalar_text(elem) + ")")
     let mut s: EmitState = want_element_ops(st, ty)
     let slot: String = "%elem." + toString(s.counter)
     s.counter = s.counter + 1
@@ -18661,6 +18663,8 @@ fn emit_index_set(st: EmitState, obj: Value, idx: Value, val: Value) -> EmitStat
     if is_managed(s, vt):
         s = emit_spill_if_scalar(s, "%set.val." + id, val)
         return emit_line(s, "  call void @__mn_list_set(ptr " + base + ", i64 " + idx.name + ", ptr " + spill_addr(s, "%set.val." + id, val) + ")")
+    if vt.kind == TK_INT():
+        return emit_line(s, "  call void @.mn.list.put(ptr " + base + ", i64 " + idx.name + ", i64 " + scalar_text(val) + ")")
     s = emit_element_addr(s, "%set.at." + id, ty, base, idx, llvm_type_of(s, vt), true)
     return emit_init_at(s, "%set.at." + id, val)
 
@@ -19833,26 +19837,38 @@ fn bounds_check_lines() -> List<String>:
     out.push("in:")
     return out
 
+// Continues in "ready" if the list is the only owner of its buffer, and in
+// "shared" otherwise. The count of shares sits right before the first element.
+fn sole_owner_lines(counted: String) -> List<String>:
+    let mut out: List<String> = []
+    out.push("  %managed.at = getelementptr inbounds " + llvm_list_rt() + ", ptr %list, i32 0, i32 4")
+    out.push("  %managed = load i64, ptr %managed.at")
+    out.push("  %counted = icmp " + counted)
+    out.push("  br i1 %counted, label %count, label %shared")
+    out.push("count:")
+    out.push("  %buffer = load ptr, ptr %list")
+    out.push("  %shares.at = getelementptr inbounds i64, ptr %buffer, i64 -1")
+    out.push("  %shares = load atomic i64, ptr %shares.at acquire, align 8")
+    out.push("  %sole = icmp eq i64 %shares, 1")
+    out.push("  br i1 %sole, label %ready, label %shared")
+    out.push("shared:")
+    return out
+
+// `put` writes an Int. The runtime finishes the write to a shared list, so the
+// new value does not take a register across a call in every loop that writes.
 fn emit_list_helpers(st: EmitState) -> EmitState:
     let mut read: List<String> = ["define internal ptr @.mn.list.at(ptr %list, i64 %i, i64 %size) nounwind {"]
     let mut write: List<String> = ["define internal ptr @.mn.list.slot(ptr %list, i64 %i, i64 %size) nounwind {"]
+    let mut put: List<String> = ["define internal void @.mn.list.put(ptr %list, i64 %i, i64 %value) nounwind {", "  %kept = alloca i64, align 8"]
     let check: List<String> = bounds_check_lines()
     for i in 0..len(check):
         read.push(check[i])
         write.push(check[i])
-    // A write needs sole ownership of the buffer. The count of shares sits
-    // right before the first element.
-    write.push("  %managed.at = getelementptr inbounds " + llvm_list_rt() + ", ptr %list, i32 0, i32 4")
-    write.push("  %managed = load i64, ptr %managed.at")
-    write.push("  %counted = icmp ne i64 %managed, 0")
-    write.push("  br i1 %counted, label %count, label %detach")
-    write.push("count:")
-    write.push("  %buffer = load ptr, ptr %list")
-    write.push("  %shares.at = getelementptr inbounds i64, ptr %buffer, i64 -1")
-    write.push("  %shares = load atomic i64, ptr %shares.at acquire, align 8")
-    write.push("  %sole = icmp eq i64 %shares, 1")
-    write.push("  br i1 %sole, label %ready, label %detach")
-    write.push("detach:")
+        put.push(check[i])
+    let owner: List<String> = sole_owner_lines("ne i64 %managed, 0")
+    for i in 0..len(owner):
+        write.push(owner[i])
+        put.push(owner[i])
     write.push("  call void @__mn_list_detach(ptr %list)")
     write.push("  br label %ready")
     write.push("ready:")
@@ -19865,7 +19881,47 @@ fn emit_list_helpers(st: EmitState) -> EmitState:
     for i in 0..len(tail):
         read.push(tail[i])
         write.push(tail[i])
-    return emit_fixed_helper(emit_fixed_helper(st, read), write)
+    put.push("  store i64 %value, ptr %kept, align 8")
+    put.push("  call void @__mn_list_set(ptr %list, i64 %i, ptr %kept)")
+    put.push("  ret void")
+    put.push("ready:")
+    put.push("  %data = load ptr, ptr %list")
+    put.push("  %at = getelementptr inbounds i64, ptr %data, i64 %i")
+    put.push("  store i64 %value, ptr %at, align 8")
+    put.push("  ret void")
+    put.push("}")
+    let s: EmitState = emit_fixed_helper(emit_fixed_helper(emit_fixed_helper(st, read), write), put)
+    return emit_append_helper(s)
+
+// Adds an Int to a list. The runtime makes, copies and grows the buffer.
+fn emit_append_helper(st: EmitState) -> EmitState:
+    let list: String = "getelementptr inbounds " + llvm_list_rt() + ", ptr %list, i32 0, i32 "
+    let mut out: List<String> = ["define internal void @.mn.list.append(ptr %list, i64 %value) nounwind {", "  %kept = alloca i64, align 8"]
+    // 1 marks a counted buffer whose elements need no cleanup.
+    let owner: List<String> = sole_owner_lines("eq i64 %managed, 1")
+    for i in 0..len(owner): out.push(owner[i])
+    out.push("  store i64 %value, ptr %kept, align 8")
+    out.push("  call void @__mn_list_push_typed(ptr %list, ptr %kept, i64 8, ptr null)")
+    out.push("  ret void")
+    out.push("ready:")
+    out.push("  %len.at = " + list + "1")
+    out.push("  %len = load i64, ptr %len.at")
+    out.push("  %cap.at = " + list + "2")
+    out.push("  %cap = load i64, ptr %cap.at")
+    out.push("  %room = icmp slt i64 %len, %cap")
+    out.push("  %size.at = " + list + "3")
+    out.push("  %size = load i64, ptr %size.at")
+    out.push("  %fits = icmp eq i64 %size, 8")
+    out.push("  %fast = and i1 %room, %fits")
+    out.push("  br i1 %fast, label %add, label %shared")
+    out.push("add:")
+    out.push("  %at = getelementptr inbounds i64, ptr %buffer, i64 %len")
+    out.push("  store i64 %value, ptr %at, align 8")
+    out.push("  %more = add nuw nsw i64 %len, 1")
+    out.push("  store i64 %more, ptr %len.at")
+    out.push("  ret void")
+    out.push("}")
+    return emit_fixed_helper(st, out)
 
 fn emit_map_helper(st: EmitState) -> EmitState:
     let mut s: EmitState = open_function(st, "")

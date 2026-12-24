@@ -310,14 +310,14 @@ def owned_enum_results(
                 return False
         return True
 
-    def makes(inst: Instruction, seen: frozenset[str]) -> bool:
+    def makes(inst: Instruction) -> bool:
         """Whether ``inst`` gives its variable a Result that alone holds its enum."""
         if isinstance(inst, (Const, WrapNone)):
             return True
         if isinstance(inst, Call):
             return inst.fn_name.lstrip("%") in fresh
         if isinstance(inst, Copy):
-            return inst.src.name in plan.taken and holds(inst.src.name, seen)
+            return inst.src.name in plan.taken and plan.owner[inst.src.name] in kept
         if not isinstance(inst, (WrapErr, WrapOk)):
             return False
         if inst.val.ty.kind != TypeKind.ENUM:
@@ -329,13 +329,14 @@ def owned_enum_results(
         if flow.repeats(read[name][0][0], maker):
             return False
         if isinstance(source, EnumPayload) and name in moved:
-            return holds(source.enum_val.name, seen)
+            return plan.owner.get(source.enum_val.name) in kept
         return isinstance(source, EnumInit)
 
     def lends(inst: Instruction, name: str) -> bool:
         """Whether ``inst`` leaves the enum in the Result ``name``, or takes both."""
         if isinstance(inst, Copy):
-            return name in plan.taken or plan.owner.get(inst.dest.name) == plan.owner[name]
+            taker = plan.owner.get(inst.dest.name)
+            return taker in kept if name in plan.taken else taker == plan.owner[name]
         if isinstance(inst, Call):
             return only_reads(inst, name)
         if isinstance(inst, (EnumPayload, Unwrap)):
@@ -345,15 +346,19 @@ def owned_enum_results(
             return plan.owner[name] not in plan.changing and only_read(inst.dest.name)
         return isinstance(inst, Return)
 
-    def holds(name: str, seen: frozenset[str] = frozenset()) -> bool:
-        top = plan.owner.get(name)
-        if top is None or top in seen:
-            return top is not None
-        return all(makes(inst, seen | {top}) for _, inst in made[top]) and all(
-            lends(inst, other) for other in names[top] for _, inst in read[other]
-        )
-
-    return {top for top in names if holds(top)}
+    # Handing a Result over needs an owner on both sides, so losing one can
+    # rule out others.
+    kept = set(names)
+    while True:
+        still = {
+            top
+            for top in kept
+            if all(makes(inst) for _, inst in made[top])
+            and all(lends(inst, name) for name in names[top] for _, inst in read[name])
+        }
+        if still == kept:
+            return kept
+        kept = still
 
 
 def fresh_enum_results(

@@ -69,7 +69,7 @@ class _Pattern:
         self.seen.add(label)
         self.ops = []
         for inst in self.blocks[label].instructions:
-            if isinstance(inst, Phi):
+            if isinstance(inst, Phi) or isinstance(inst, Const) and inst.ty.kind == TypeKind.VOID:
                 # Assignment expressions leave a result at a join. Its name
                 # must not alias a live input, a local or an escaping value.
                 _need(inst.dest not in self.defs)

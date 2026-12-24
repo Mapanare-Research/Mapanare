@@ -727,6 +727,54 @@ fn main():
         """8
 """,
     ),
+    "int-lists-and-their-copies": (
+        """struct Box:
+    n: Int
+    items: List<Int>
+fn text(xs: List<Int>) -> String:
+    let mut out: String = str(len(xs)) + ":"
+    for i in 0..len(xs): out = out + str(xs[i]) + ","
+    return out
+fn grow(xs: List<Int>, n: Int):
+    for i in 0..n: xs.push(i)
+fn main():
+    let mut a: List<Int> = []
+    for i in 0..7: a.push(i * i)
+    let mut b: List<Int> = a
+    a.push(100)
+    b.push(200)
+    b.push(b[0] + 1)
+    a[0] = a[7]
+    print(text(a))
+    print(text(b))
+    let mut kept: List<List<Int>> = []
+    for i in 0..3:
+        kept.push(a)
+        a.push(i)
+        a[1] = 0 - i
+    for i in 0..3: print(text(kept[i]))
+    let mut box: Box = new Box { n: 1, items: a }
+    box.items.push(7)
+    box.items[2] = 9
+    grow(a, 2)
+    print(text(box.items))
+    print(text(a))
+    kept[1].push(5)
+    kept[1][0] = 6
+    print(text(kept[0]))
+    print(text(kept[1]))
+""",
+        """8:100,1,4,9,16,25,36,100,
+9:0,1,4,9,16,25,36,200,1,
+8:100,1,4,9,16,25,36,100,
+9:100,0,4,9,16,25,36,100,0,
+10:100,-1,4,9,16,25,36,100,0,1,
+12:100,-2,9,9,16,25,36,100,0,1,2,7,
+11:100,-2,4,9,16,25,36,100,0,1,2,
+8:100,1,4,9,16,25,36,100,
+10:6,0,4,9,16,25,36,100,0,5,
+""",
+    ),
     "append-to-a-string": (
         """struct Doc:
     text: String
