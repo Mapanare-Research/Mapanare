@@ -13,6 +13,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The `fixture` AI provider reads a reply from a file, so programs that ask a
   model can be tested offline.
 
+### Changed
+
+- Cascabel moved from the compiler examples into the independent
+  [Mapanare-Research/cascabel](https://github.com/Mapanare-Research/cascabel)
+  repository. Its chess execution tests moved with it; the former example
+  README now points to the standalone project.
+
 ### Fixed
 
 - A typed AI result is checked against its struct. Malformed JSON, a missing

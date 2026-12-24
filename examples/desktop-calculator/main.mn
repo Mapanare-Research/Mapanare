@@ -1,0 +1,88 @@
+// Calculator layout, state, and behavior use the shared desktop window module.
+
+import desktop::window { open, label, button, set_text, next_event, key_code }
+
+fn main():
+    if open("Mapanare Calculator", 320, 430) == 0:
+        return
+
+    label(100, "0", 20, 20, 270, 48)
+    button(7, "7", 20, 86, 58, 48)
+    button(8, "8", 88, 86, 58, 48)
+    button(9, "9", 156, 86, 58, 48)
+    button(13, "/", 224, 86, 58, 48)
+    button(4, "4", 20, 144, 58, 48)
+    button(5, "5", 88, 144, 58, 48)
+    button(6, "6", 156, 144, 58, 48)
+    button(12, "*", 224, 144, 58, 48)
+    button(1, "1", 20, 202, 58, 48)
+    button(2, "2", 88, 202, 58, 48)
+    button(3, "3", 156, 202, 58, 48)
+    button(11, "-", 224, 202, 58, 48)
+    button(15, "C", 20, 260, 58, 48)
+    button(0, "0", 88, 260, 58, 48)
+    button(14, "=", 156, 260, 58, 48)
+    button(10, "+", 224, 260, 58, 48)
+    button(16, "Back", 20, 318, 262, 42)
+
+    let mut current: Int = 0
+    let mut left: Int = 0
+    let mut pending: Int = -1
+    let mut fresh: Bool = true
+    let mut running: Bool = true
+    while running:
+        let mut event: Int = next_event()
+        let key: Int = key_code(event)
+        if key >= 0:
+            if key >= 48 && key <= 57:
+                event = key - 48
+            if key == 43: event = 10
+            if key == 45: event = 11
+            if key == 42: event = 12
+            if key == 47: event = 13
+            if key == 61 || key == 13: event = 14
+            if key == 8: event = 16
+            if key == 27 || key == 67 || key == 99: event = 15
+        if event < 0:
+            running = false
+        if event >= 0 && event <= 9:
+            if fresh:
+                current = event
+                fresh = false
+            else:
+                current = current * 10 + event
+            set_text(100, str(current))
+        if event == 15:
+            current = 0
+            left = 0
+            pending = -1
+            fresh = true
+            set_text(100, "0")
+        if event == 16:
+            if fresh:
+                current = 0
+            else:
+                current = current / 10
+            fresh = false
+            set_text(100, str(current))
+        if event >= 10 && event <= 13:
+            left = current
+            pending = event
+            fresh = true
+        if event == 14:
+            if pending == 10:
+                current = left + current
+            if pending == 11:
+                current = left - current
+            if pending == 12:
+                current = left * current
+            if pending == 13:
+                if current == 0:
+                    set_text(100, "Cannot divide by zero")
+                    pending = -1
+                    fresh = true
+                    continue
+                current = left / current
+            pending = -1
+            fresh = true
+            set_text(100, str(current))
