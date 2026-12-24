@@ -1,6 +1,6 @@
 # Mapanare Language Specification
 
-**Version:** 5.62.0
+**Version:** 5.63.0
 **Status:** Live. Both LLVM compilers recognize guarded lower-bound searches, stable integer merge passes and 3 × 3 grayscale averages.
 
 > **v5.53.0 — Te.3.F — nested single-line stmt-block recursive

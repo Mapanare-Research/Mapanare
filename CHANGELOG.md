@@ -7,13 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [5.63.0] - 2026-12-24
+
 ### Added
 
 - `from_json::<T>` and `decode_to::<T>` work in the native compiler.
 - The `fixture` AI provider reads a reply from a file, so programs that ask a
   model can be tested offline.
-- `app_bench.py` and `rebuild_bench.py` compare two compiler builds on whole
-  programs and on repeated builds of a small project.
+- `benchmarks/cross_language/matched/app_bench.py` compares two compiler builds
+  on whole programs, and `benchmarks/cross_language/matched/rebuild_bench.py`
+  compares them on repeated builds of a small project.
 
 ### Changed
 
@@ -13593,7 +13596,8 @@ The v4.0.0 release marks Mapanare as production-ready. All v3.x milestones are c
 - **Tensor operations** (`tensor.py`) — experimental
 - `CONTRIBUTING.md`, `LICENSE` (MIT), and project scaffolding
 
-[Unreleased]: https://github.com/Mapanare-Research/Mapanare/compare/v5.56.0...HEAD
+[Unreleased]: https://github.com/Mapanare-Research/Mapanare/compare/v5.63.0...HEAD
+[5.63.0]: https://github.com/Mapanare-Research/Mapanare/compare/v5.54.1...v5.63.0
 [5.56.0]: https://github.com/Mapanare-Research/Mapanare/compare/v5.55.0...v5.56.0
 [5.55.0]: https://github.com/Mapanare-Research/Mapanare/compare/v5.54.2...v5.55.0
 [5.54.2]: https://github.com/Mapanare-Research/Mapanare/compare/v5.54.1...v5.54.2
