@@ -7,6 +7,266 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [5.63.0] - 2026-12-24
+
+### Added
+
+- `from_json::<T>` and `decode_to::<T>` work in the native compiler.
+- The `fixture` AI provider reads a reply from a file, so programs that ask a
+  model can be tested offline.
+- `benchmarks/cross_language/matched/app_bench.py` compares two compiler builds
+  on whole programs, and `benchmarks/cross_language/matched/rebuild_bench.py`
+  compares them on repeated builds of a small project.
+
+### Changed
+
+- Appending to a string grows it in place when nothing else holds it, so
+  building text in a loop takes linear time in both compilers.
+- Adding an `Int` to a list with free room no longer calls the runtime, and a
+  store into a list needs fewer instructions, in both compilers.
+- The Python compiler skips its map and `Option` analyses for functions that
+  use neither.
+- `mnc build` checks its cache with less work and links with GCC when it is
+  installed, which starts faster than Clang.
+- Cascabel moved from the compiler examples into the independent
+  [Mapanare-Research/cascabel](https://github.com/Mapanare-Research/cascabel)
+  repository. Its chess execution tests moved with it; the former example
+  README now points to the standalone project.
+
+### Fixed
+
+- `pip install mapanare` gives a compiler that works. The package was missing the
+  C runtime sources and all but two standard library modules, so `mapanare run`
+  and most imports failed.
+- A typed AI result is checked against its struct. Malformed JSON, a missing
+  field and a member of the wrong type return an error that names the place.
+  Before, `from_json::<T>` and `decode_to::<T>` trusted the reply, and an
+  absent optional field crashed the program.
+- `__struct_meta::<T>` describes list items, map values, nested structs and
+  enums. Before, it called them all strings or plain arrays.
+- The Python compiler refuses an assignment to a computed signal, as the
+  native one does. Before, it ignored the assignment.
+- JSON integers too large for an `Int` are read as `Float` and no longer wrap.
+- In the native compiler, a module keeps the functions it imports when another
+  file has a public function of the same name. Before, a function in the main
+  file could replace them. Two modules may now share a public name if no file
+  imports both.
+- The native compiler follows the import rules of the Python one. A file sees
+  only the `pub` names of the modules that it imports itself. A program that
+  used another name now gets an error: add `pub` to it, or the missing
+  `import`.
+- The leak gate compiles, links and runs the async golden programs too. It
+  fails when any golden is missing, repeated, not run to completion or printing
+  the wrong output. Before, those cases were notes in a passing run.
+- `scripts/check_struct_registry.py` compares every compiler struct with the
+  type the built compiler emits. Before, it passed after checking nothing.
+- `scripts/verify_fixed_point.py` compares program output byte for byte.
+- A write through a list parameter reaches the caller, and never an earlier
+  copy or another parameter. Both compilers and the C backend follow the same
+  rule, which is in `docs/SPEC.md` §4.5.
+- Shadowed variables, closure captures and results, matches on literals, and
+  functions named like a builtin or a C library function gave wrong output or
+  did not compile in the Python compiler.
+- The Python compiler releases what an `Option` or `Result` holds exactly once.
+  Before, matching the same `Option` twice freed its text twice, a map inside a
+  `Result` was used after it was freed, and payloads that a loop or an early
+  return ignored leaked.
+- A `match` or `if` whose branches give values of different types no longer
+  overwrites memory at `-O0` when nothing uses its value.
+- An `if` without a value before `return Ok(...)` no longer overwrites memory in
+  the Python compiler, and an `if` or `match` between `Ok` and `Err` keeps the
+  type of both.
+- Setting a variable to the `Result` that it already holds no longer frees the
+  enum in it. That enum is not released yet.
+- The C backend defines a struct before the `Result` that holds it.
+- `x?` passes the error on when the two `Result` types have different `Ok`
+  types. Before, the Python compiler read the error from the wrong place.
+- `if` and `match` can choose between `Ok`, `Err`, `Some` and `None` in the
+  native compiler when the result type is known.
+- A list of `Result` values no longer reads past its elements in programs built
+  by the Python compiler.
+- `text[i]` is a one-character `String` in both compilers, and arithmetic or
+  comparison between different types is an error in both, as the specification
+  says.
+- Reading a missing map key stops the program with a message in programs built
+  by the Python compiler. Before, it crashed.
+- `map.contains(key)` and `map.delete(key)` work in both compilers.
+- Two threads that change a shared list at the same time each get their own copy.
+- The paired benchmarks accept two builds of the same version and keep their
+  caches, executables and rows apart.
+
+## [5.62.0] - 2026-12-22
+
+### Added
+
+- Both LLVM compilers recognize a [stable merge pass](docs/guides/reductions.md)
+  over integer lists and a [3 × 3 grayscale average](docs/guides/packed.md)
+  over image bytes. The runtime checks dimensions, buffer overlap and
+  ownership. When a check fails, the original loop runs.
+- The [matched benchmarks](benchmarks/cross_language/matched) compare the
+  unchanged loops, library alternatives and paired development builds
+  against 5.61.0. Raw trials and an interactive report are included.
+
+### Changed
+
+- Both compilers batch cleanup of contiguous list owners at function exit.
+  The self-hosted compiler also visits list owners beyond the previous
+  1,024-slot limit. Rebuild the native runtime with `make build-rt`.
+- The Python compiler shares regular expression groups between lexer
+  states when reading a cached grammar with Lark 1.3.1.
+
+## [5.61.0] - 2026-12-22
+
+### Added
+
+- Both LLVM compilers recognize independent lower-bound searches in
+  ordinary `List<Int>` loops. The runtime checks bounds and ownership
+  before batching up to 32 searches, then runs the remaining iterations
+  through the original loop. See the [supported loop](docs/guides/reductions.md).
+- [`packed.blur3_reserve`](docs/guides/packed.md) prepares one optional
+  output buffer before a grayscale filter call. The reservation is
+  process-wide, single-use and limited to 64 MiB.
+- The [benchmark suite](benchmarks/cross_language/matched) measures
+  preallocated and allocating filters separately and compares fresh
+  development builds of two releases under the same environment.
+
+### Changed
+
+- The self-hosted LLVM emitter visits actual module entries, instructions
+  and parameters. The bootstrap grammar cache shares repeated symbols
+  and rule options and rebuilds older tables on first use.
+
+### Fixed
+
+- Large modules no longer lose external declarations beyond the first
+  500 during self-hosted LLVM emission.
+- Linux sanitizer jobs install the Clang 18 runtime libraries used at link time.
+
+## [5.60.0] - 2026-12-22
+
+### Changed
+
+- Both LLVM emitters share the operations that transfer lists in wide
+  records. Optimized Python and seed builds of the compiler copy large
+  records in bulk and preserve the original LLVM for verification.
+- [Stable integer sorting](docs/guides/reductions.md) uses one allocation
+  for large inputs with a range that fits in 32 bits. Full-width signed
+  keys still use the general radix path.
+- The packed grayscale filter shares pixel sums on AVX2 and SSE2. It still
+  allocates a fresh result and preserves the input and all border pixels.
+
+### Fixed
+
+- Both compilers release scalar list fields on return and replacement.
+  Indexed writes detach shared local copies and preserve borrowed writes.
+- Linux runtime builds request GNU C17 so the Docker builder can link the
+  runtime on Debian Bookworm with a newer build host.
+
+## [5.59.0] - 2026-12-22
+
+### Added
+
+- Both LLVM compilers support [batched lower-bound searches](docs/guides/packed.md)
+  on sorted, packed 32-bit keys.
+- [Incremental LLVM emission](docs/guides/incremental.md) reuses unchanged
+  standalone modules with either compiler.
+
+### Changed
+
+- The grayscale box filter uses AVX2 when available and retains SSE2 and
+  scalar paths. Direct packed wrappers transfer their fresh results without
+  another buffer copy in the bootstrap compiler.
+- Bootstrap groups large sets of owned strings and list fields into arrays
+  and releases them in loops to reduce repeated LLVM at return sites.
+
+### Fixed
+
+- The seed build preserves LLVM string constants when removing internal
+  linkage from function definitions.
+
+## [5.58.0] - 2026-12-22
+
+### Added
+
+- Both LLVM compilers recognize [counted reductions](docs/guides/reductions.md)
+  over bytes and integer lists. They preserve the original loop when a
+  range or buffer fails the runtime checks.
+- [`sort_ints`](stdlib/sort.mn) returns a fresh, stable ascending sort of a
+  signed integer list. Both compilers share the same native implementation.
+- The [matched benchmark suite](benchmarks/cross_language/matched/README.md)
+  measures library sorting separately from the original merge-sort loop.
+
+### Changed
+
+- Bootstrap uses a compact grammar cache and reuses already parsed
+  modules when their source is unchanged. The native compiler scans
+  identifiers in a single pass and skips unnecessary work when looking
+  up types, dispatching instructions and checking range ownership.
+
+### Fixed
+
+- Optimized bootstrap code retains ownership of a file buffer when a
+  read-only integer reduction calls the built-in `byte_at` in a loop.
+
+## [5.57.0] - 2026-12-22
+
+### Added
+
+- Both LLVM compilers support [packed unsigned 32-bit buffers](docs/guides/packed.md)
+  and a grayscale box filter. The native runtime uses SSE2 where available
+  and includes scalar implementations.
+- The [matched benchmarks](benchmarks/cross_language/matched/README.md)
+  compare both compilers with Rust, Rattle, GCC and Clang on the same inputs.
+  Separate trials measure packed storage, vectorization and link settings.
+
+### Changed
+
+- Both LLVM compilers inline checked byte reads and string lengths.
+  Bootstrap also specializes scalar list writes with a copy-on-write fallback.
+- Bootstrap reuses grammar tables across processes. Set
+  `MAPANARE_NO_PARSER_CACHE=1` to disable the cache. The self-hosted compiler
+  resolves imports without fixed scan limits or quadratic duplicate searches.
+
+### Fixed
+
+- The self-hosted checker registers C declarations before checking calls.
+  Both compilers check explicit zero-argument signatures. The benchmark now
+  builds the same source directly with each compiler.
+- Both LLVM paths recognize borrowing through checked byte reads and
+  the packed library wrappers. Stage-one linking preserves internal linkage
+  in embedded LLVM templates.
+- Deep import chains no longer invalidate the parent's visited-file list
+  when a child grows its own list before a sibling import.
+
+## [5.56.0] - 2026-12-21
+
+### Added
+
+- `mapanare prove` checks contracts, assertions, return coverage and signed
+  overflow for a pure subset of `Int` and `Bool` functions. JSON reports
+  include concrete counterexamples when Z3 finds a violation.
+- `mapanare tool register`, `list` and `run` compile and reuse one proved
+  function in a private cache. The native `mnc` driver forwards these
+  commands and `prove` to the installed Python companion.
+- The optional [Prompture integration](docs/guides/verified-tools.md)
+  exposes typed tools to an agent. Registration requires explicit opt-in.
+
+## [5.55.0] - 2026-12-21
+
+### Fixed
+
+- Both compilers and the bootstrap C backend now send typed messages to a
+  local agent's `handle` method and receive its replies in order.
+  They close the worker on return
+  and preserve saved String replies across loop iterations.
+- The self-hosted compiler now tracks scalar signal types and dependencies.
+  Writes through aliases invalidate chained computations, including those
+  that change the result type.
+- The native scheduler distinguishes borrowed Python message tokens from
+  owned worker messages. Shutdown joins the thread and releases unread
+  messages according to their ownership. The shared runtime build includes
+  its core dependencies.
+
 ## [5.54.2] - 2026-10-06
 
 ### Changed
@@ -13339,7 +13599,10 @@ The v4.0.0 release marks Mapanare as production-ready. All v3.x milestones are c
 - **Tensor operations** (`tensor.py`) — experimental
 - `CONTRIBUTING.md`, `LICENSE` (MIT), and project scaffolding
 
-[Unreleased]: https://github.com/Mapanare-Research/Mapanare/compare/v5.54.2...HEAD
+[Unreleased]: https://github.com/Mapanare-Research/Mapanare/compare/v5.63.0...HEAD
+[5.63.0]: https://github.com/Mapanare-Research/Mapanare/compare/v5.54.1...v5.63.0
+[5.56.0]: https://github.com/Mapanare-Research/Mapanare/compare/v5.55.0...v5.56.0
+[5.55.0]: https://github.com/Mapanare-Research/Mapanare/compare/v5.54.2...v5.55.0
 [5.54.2]: https://github.com/Mapanare-Research/Mapanare/compare/v5.54.1...v5.54.2
 [5.54.1]: https://github.com/Mapanare-Research/Mapanare/compare/v5.54.0...v5.54.1
 [5.54.0]: https://github.com/Mapanare-Research/Mapanare/compare/v5.53.0...v5.54.0

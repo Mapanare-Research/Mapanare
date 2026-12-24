@@ -96,7 +96,7 @@ class TestEmitLlvmMnParsing:
             assert name in combined_fn_names
 
     def test_has_control_flow(self, combined_fn_names: set[str]) -> None:
-        for name in ["emit_br", "emit_cbranch", "emit_mir_phi", "emit_switch_case"]:
+        for name in ["emit_br", "emit_cbranch", "emit_phi", "emit_switch_hdr", "emit_terminator"]:
             assert name in combined_fn_names
 
     def test_has_memory_instructions(self, emitter_source: str) -> None:

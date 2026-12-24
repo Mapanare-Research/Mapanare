@@ -160,8 +160,9 @@ BENCHMARKS: list[BenchSpec] = [
 @dataclass
 class SingleRun:
     wall_time_s: float = -1.0
-    cpu_time_s: float = -1.0
-    peak_memory_kb: float = 0.0
+    # None when the program or the system did not report it.
+    cpu_time_s: float | None = None
+    peak_memory_kb: float | None = None
     output: str = ""
 
 
@@ -174,8 +175,8 @@ class LangResult:
     runs: list[SingleRun] = field(default_factory=list)
     wall_median_ms: float = 0.0
     wall_min_ms: float = 0.0
-    cpu_median_ms: float = 0.0
-    mem_peak_kb: float = 0.0
+    cpu_median_ms: float | None = None
+    mem_peak_kb: float | None = None
     correct: bool = False
     error: str = ""
 
@@ -189,8 +190,12 @@ class LangResult:
             walls = walls[1:-1]
         self.wall_median_ms = statistics.median(walls) * 1000.0
         self.wall_min_ms = min(walls) * 1000.0
-        self.cpu_median_ms = statistics.median(r.cpu_time_s for r in valid) * 1000.0
-        self.mem_peak_kb = max(r.peak_memory_kb for r in valid)
+        cpus = [r.cpu_time_s for r in valid if r.cpu_time_s is not None]
+        if len(cpus) == len(valid):
+            self.cpu_median_ms = statistics.median(cpus) * 1000.0
+        peaks = [r.peak_memory_kb for r in valid if r.peak_memory_kb is not None]
+        if len(peaks) == len(valid):
+            self.mem_peak_kb = max(peaks)
         # Correctness: all runs must have produced the expected output.
         self.correct = len(valid) == len(self.runs) and all(
             expected in r.output.splitlines() for r in valid
@@ -310,10 +315,10 @@ def _run_with_metrics(cmd: list[str], cwd: str | None = None, timeout: int = 120
     if use_gnu_time:
         peak_kb, _ = _parse_gnu_time(r.stderr)
     else:
-        peak_kb = metrics.get("peak_memory_kb", 0.0)
+        peak_kb = metrics.get("peak_memory_kb")
     return SingleRun(
         wall_time_s=wall,
-        cpu_time_s=metrics.get("cpu_time_s", wall),
+        cpu_time_s=metrics.get("cpu_time_s"),
         peak_memory_kb=peak_kb,
         output=clean,
     )
@@ -322,9 +327,9 @@ def _run_with_metrics(cmd: list[str], cwd: str | None = None, timeout: int = 120
 _TIME_BIN = "/usr/bin/time"
 
 
-def _parse_gnu_time(stderr: str) -> tuple[float, float]:
+def _parse_gnu_time(stderr: str) -> tuple[float | None, float]:
     """Parse /usr/bin/time -v output; return (peak_kb, cpu_seconds)."""
-    peak_kb = 0.0
+    peak_kb = None
     user_s = 0.0
     sys_s = 0.0
     for raw in stderr.splitlines():
@@ -336,37 +341,6 @@ def _parse_gnu_time(stderr: str) -> tuple[float, float]:
         elif line.startswith("System time"):
             sys_s = float(line.split(":")[-1].strip())
     return peak_kb, user_s + sys_s
-
-
-def _run_external(cmd: list[str], timeout: int = 120) -> SingleRun:
-    """Run a binary that doesn't emit metrics; measure via /usr/bin/time -v.
-
-    Wall time uses perf_counter (includes ~1-3 ms /usr/bin/time overhead plus
-    subprocess spawn). Peak memory and CPU time come from GNU time's
-    structured output, which gives accurate per-process rusage.
-    """
-    use_gnu_time = Path(_TIME_BIN).is_file()
-    wrapped = [_TIME_BIN, "-v", "--"] + cmd if use_gnu_time else cmd
-    try:
-        t0 = time.perf_counter()
-        r = subprocess.run(wrapped, capture_output=True, text=True, timeout=timeout)
-        t1 = time.perf_counter()
-    except subprocess.TimeoutExpired:
-        return SingleRun(output="TIMEOUT")
-
-    if r.returncode != 0:
-        return SingleRun(output=f"ERROR rc={r.returncode}: {r.stderr[:200]}")
-
-    if use_gnu_time:
-        peak_kb, cpu = _parse_gnu_time(r.stderr)
-    else:
-        peak_kb, cpu = 0.0, t1 - t0
-    return SingleRun(
-        wall_time_s=t1 - t0,
-        cpu_time_s=cpu,
-        peak_memory_kb=peak_kb,
-        output=r.stdout.strip(),
-    )
 
 
 # ---------------------------------------------------------------------------
@@ -496,7 +470,11 @@ def run_mapanare_o2(
 
 
 def run_python(spec: BenchSpec, n_runs: int) -> LangResult:
-    """Wrap Python source with tracemalloc + timing, emit __BENCH_METRICS__."""
+    """Wrap Python source with timing, emit __BENCH_METRICS__.
+
+    Memory is the peak of the process, measured from outside as for the other
+    languages; a profiler inside the process would slow the timed code.
+    """
     result = LangResult(
         benchmark=spec.name,
         language="Python 3.12",
@@ -508,11 +486,7 @@ def run_python(spec: BenchSpec, n_runs: int) -> LangResult:
 
     source = spec.py_path.read_text(encoding="utf-8")
     wrapped = (
-        "import time, tracemalloc, sys\n"
-        "tracemalloc.start()\n"
-        "_cpu0 = time.process_time()\n"
-        "_wall0 = time.perf_counter()\n"
-        "try:\n"
+        "import time\n" "_cpu0 = time.process_time()\n" "_wall0 = time.perf_counter()\n" "try:\n"
     )
     for line in source.splitlines():
         if line.strip() == "":
@@ -523,12 +497,9 @@ def run_python(spec: BenchSpec, n_runs: int) -> LangResult:
         "finally:\n"
         "    _wall1 = time.perf_counter() - _wall0\n"
         "    _cpu1 = time.process_time() - _cpu0\n"
-        "    _mem = tracemalloc.get_traced_memory()[1]\n"
-        "    tracemalloc.stop()\n"
         "    print('__BENCH_METRICS__')\n"
         "    print('wall_time_s=' + str(round(_wall1, 6)))\n"
         "    print('cpu_time_s=' + str(round(_cpu1, 6)))\n"
-        "    print('peak_memory_kb=' + str(round(_mem / 1024, 1)))\n"
     )
 
     # Warmup
@@ -735,7 +706,12 @@ def run_all(
                 print(f"  {res.language:<16s} ERR: {res.error[:80]}")
             else:
                 status = "ok" if res.correct else "WRONG CHECKSUM"
-                mem = f"mem={res.mem_peak_kb:>7.0f}KB" if res.mem_peak_kb > 0 else "mem=N/A"
+                mem = f"mem={res.mem_peak_kb:>7.0f}KB" if res.mem_peak_kb else "mem=N/A"
+                cpu = (
+                    f"cpu={res.cpu_median_ms:>8.3f}ms"
+                    if res.cpu_median_ms is not None
+                    else "cpu=N/A"
+                )
                 bin_kb = (
                     f"bin={res.binary_size_bytes / 1024:>6.1f}KB"
                     if res.binary_size_bytes
@@ -744,6 +720,7 @@ def run_all(
                 print(
                     f"  {res.language:<16s} "
                     f"wall={res.wall_median_ms:>8.3f}ms  "
+                    f"{cpu}  "
                     f"{mem}  "
                     f"{bin_kb}  "
                     f"loc={res.lines_of_code:>3d}  "

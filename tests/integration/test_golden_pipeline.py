@@ -20,16 +20,7 @@ GOLDEN_TESTS = discover_golden_tests()
 
 # v4.77.0: known failures — these are tracked, not ignored.
 # Each entry maps test stem → (xfail reason, failing stage).
-KNOWN_FAILURES: dict[str, str] = {
-    # emit-llvm does not yet support the try operator (?) in LLVM backend
-    "47_try_operator": "try operator emits IR with type mismatch (llvm-as rejects)",
-    # emit-llvm does not yet support combined guard+or match patterns
-    "51_match_guards_and_or": "combined guard+or match patterns not yet in emit-llvm",
-    # async/await emit-llvm not yet implemented
-    "55_async_basic": "async/await not yet implemented in emit-llvm",
-    "56_async_await": "async/await not yet implemented in emit-llvm",
-    "57_real_await": "async/await not yet implemented in emit-llvm",
-}
+KNOWN_FAILURES: dict[str, str] = {}
 
 
 @pytest.mark.parametrize(

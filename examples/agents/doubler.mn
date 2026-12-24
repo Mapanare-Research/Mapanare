@@ -1,0 +1,11 @@
+agent Doubler:
+    input messages: Int
+    output results: Int
+    fn handle(x: Int) -> Int:
+        return x * 2
+
+fn main():
+    let d = spawn Doubler()
+    d.messages <- 21
+    let result = sync d.results
+    print(str(result))

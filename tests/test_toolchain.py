@@ -1,7 +1,10 @@
 from __future__ import annotations
 
+import os
 import sys
 from pathlib import Path
+
+import pytest
 
 import mapanare.toolchain as toolchain
 
@@ -125,3 +128,63 @@ def test_unix_ignores_windows_sdk_in_shared_checkout(monkeypatch, tmp_path):
         assert detected.compiler == "/usr/bin/gcc"
         assert detected.bin_dir is None
         assert detected.rt_archive is None
+
+
+@pytest.mark.parametrize("layout", ["sdk/bin", "llvm/bin", "llvm", "toolchain/bin"])
+def test_windows_installer_fallback(monkeypatch, tmp_path, layout):
+    _pyinstaller_root(monkeypatch, tmp_path / "minimal")
+    local = tmp_path / "Local AppData"
+    compiler = _touch(local / "Mapanare" / "bin" / layout / "clang.exe")
+    monkeypatch.setenv("LOCALAPPDATA", str(local))
+    monkeypatch.delenv("MAPANARE_INSTALL_DIR", raising=False)
+    monkeypatch.setattr(toolchain, "_probe_compiler", lambda path: path == str(compiler))
+    monkeypatch.setattr(toolchain.shutil, "which", lambda _: None)
+    original = os.environ.get("PATH")
+    tc = toolchain.detect_toolchain()
+    assert tc is not None and Path(tc.compiler) == compiler
+    assert tc.rt_archive is None
+    assert toolchain.invocation_env(tc)["PATH"].startswith(str(compiler.parent) + os.pathsep)
+    assert os.environ.get("PATH") == original
+
+
+def test_windows_explicit_install_and_path_priority(monkeypatch, tmp_path):
+    _pyinstaller_root(monkeypatch, tmp_path / "minimal")
+    custom = tmp_path / "sdk install"
+    gcc = _touch(custom / "toolchain" / "bin" / "gcc.exe")
+    monkeypatch.setenv("MAPANARE_INSTALL_DIR", str(custom))
+    monkeypatch.setattr(toolchain, "_probe_compiler", lambda _: True)
+    monkeypatch.setattr(toolchain.shutil, "which", lambda name: f"system/{name}.exe")
+    assert toolchain.detect_toolchain().compiler == "system/gcc.exe"
+    monkeypatch.setattr(toolchain.shutil, "which", lambda _: None)
+    assert Path(toolchain.detect_toolchain().compiler) == gcc
+
+
+@pytest.mark.parametrize("encoding", ["utf-8-sig", "utf-16"])
+def test_windows_version_manager_host_selection(monkeypatch, tmp_path, encoding):
+    home = tmp_path / ".mapanare"
+    home.mkdir()
+    (home / "default").write_text("5.56.0\n", encoding=encoding)
+    monkeypatch.setenv("MAPANARE_HOME", str(home))
+    monkeypatch.delenv("MAPANARE_VERSION", raising=False)
+    default = str(home / "versions" / "5.56.0" / "sdk" / "bin")
+    assert default in toolchain._managed_sdk_bins()
+    monkeypatch.setenv("MAPANARE_VERSION", "v5.57.0")
+    assert str(home / "versions" / "5.57.0" / "sdk" / "bin") in toolchain._managed_sdk_bins()
+    assert default not in toolchain._managed_sdk_bins()
+
+
+def test_sdk_lookup_ignores_workspace_and_relative_roots(monkeypatch, tmp_path):
+    monkeypatch.chdir(tmp_path)
+    _touch(tmp_path / "sdk" / "bin" / "gcc.exe")
+    (tmp_path / ".mapanare-version").write_text("5.56.0", encoding="utf-8")
+    monkeypatch.setenv("MAPANARE_INSTALL_DIR", ".")
+    monkeypatch.setenv("MAPANARE_HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("MAPANARE_VERSION", "../outside")
+    monkeypatch.delenv("LOCALAPPDATA", raising=False)
+    monkeypatch.delenv("USERPROFILE", raising=False)
+    assert not toolchain._managed_sdk_bins()
+    monkeypatch.setattr(sys, "platform", "win32")
+    assert all(Path(root).is_absolute() for root in toolchain._candidate_install_paths())
+    monkeypatch.setenv("MAPANARE_INSTALL_DIR", str(tmp_path))
+    monkeypatch.setattr(sys, "platform", "linux")
+    assert not toolchain._candidate_install_paths()

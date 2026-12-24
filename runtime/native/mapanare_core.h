@@ -48,10 +48,7 @@
  * At the LLVM-IR level the second eightbyte is a plain i64 whose
  * high bit is is_heap; Mapanare-generated code reading ``.len`` via
  * ``extractvalue`` must mask bit 63 explicitly, since LLVM does not
- * know about the bitfield layout. The Python bootstrap emitter routes
- * ``.len`` through the ``__mn_str_len`` runtime helper, which reads
- * the bitfield on the C side and therefore returns the masked length.
- * The self-hosted emitter masks inline.
+ * know about the bitfield layout. Both native LLVM emitters mask inline.
  * ----------------------------------------------------------------------- */
 
 typedef struct {
@@ -63,6 +60,10 @@ typedef struct {
 /* Exact-key, best-effort native compiler object cache (1 = hit/stored). */
 MN_EXPORT int64_t __mn_build_cache_lookup(MnString key, MnString output);
 MN_EXPORT int64_t __mn_build_cache_store(MnString key, MnString object_path);
+/** Names one exact build of a compiler without running it: its real path, size
+ *  and time of change. "" when it is missing or is a script, which could run
+ *  anything, and on systems other than Linux. */
+MN_EXPORT MnString __mn_tool_identity(MnString program);
 MN_EXPORT MnString __mn_temp_path(MnString name);
 
 /* Raw-layout constants for LLVM-IR emitters that read the second
@@ -84,8 +85,27 @@ MN_EXPORT MnString __mn_str_from_parts(const char *data, int64_t len);
 /** Create an empty string. */
 MN_EXPORT MnString __mn_str_empty(void);
 
+/* Immutable packed bytes. U32 elements use four little-endian bytes.
+ * Inputs are borrowed. Returned strings follow the ordinary string ABI.
+ * Invalid buffer shapes return an empty string or -1 for scalar queries. */
+MN_EXPORT MnString __mn_packed_u32_fill(int64_t count, int64_t value);
+MN_EXPORT int64_t __mn_packed_u32_at(MnString bytes, int64_t index);
+MN_EXPORT MnString __mn_packed_u32_with(MnString bytes, int64_t index, int64_t value);
+MN_EXPORT MnString __mn_packed_u32_add(MnString a, MnString b);
+/* One little-endian insertion index per query. Keys must be sorted. */
+MN_EXPORT MnString __mn_packed_u32_lower_bounds(MnString keys, MnString queries);
+MN_EXPORT int64_t __mn_packed_u32_sum(MnString bytes);
+/* Optional single-use output storage for the next valid blur, up to 64 MiB.
+ * Pass (0, 0) to release. Returns 1 on success, 0 on failure. */
+MN_EXPORT int64_t __mn_packed_blur3_reserve(int64_t width, int64_t height);
+MN_EXPORT MnString __mn_packed_blur3(MnString pixels, int64_t width, int64_t height);
+
 /** Concatenate two strings. Returns a new heap-allocated string. */
 MN_EXPORT MnString __mn_str_concat(MnString a, MnString b);
+
+/** Add `piece` to the end of a string that its owner may change. A buffer with
+ *  no other owner grows in place, so building a string in steps is linear. */
+MN_EXPORT void __mn_str_append(MnString *s, MnString piece);
 
 /* --- StringBuilder (v4.95.0) --- */
 typedef struct { char *buf; int64_t len; int64_t cap; } MnStringBuilder;
@@ -179,6 +199,10 @@ MN_EXPORT double __mn_str_to_float(MnString s);
  *  on both Win64 (rcx, rdx) and SysV AMD64 (rdi, rsi). */
 MN_EXPORT void __mn_str_free(const char *data, int64_t len_with_heap_bit);
 
+/** Take one more share of a heap string (same decomposed arguments).
+ *  Each share is released with __mn_str_free. Static strings are ignored. */
+MN_EXPORT void __mn_str_retain(const char *data, int64_t len_with_heap_bit);
+
 /** v5.8.3 Wb.1: convenience wrapper for C-side callers that have an
  *  ``MnString`` by value and don't want to spell out the bitfield
  *  reinterpretation themselves. Forwards to the decomposed-args
@@ -229,6 +253,17 @@ typedef struct MnList {
     int64_t managed;      /* 1 if data was allocated via mn_list_alloc_buf (COW header present) */
 } MnList;
 
+/* Guarded loop reductions return the next scalar index. */
+MN_EXPORT int64_t __mn_vec_sum_u8(const MnString *s, int64_t i, int64_t end, int64_t *acc);
+MN_EXPORT int64_t __mn_vec_sum_i64(const MnList *xs, int64_t i, int64_t end, int64_t *acc);
+MN_EXPORT int64_t __mn_vec_hist_u8(const MnString *s, int64_t i, int64_t end, MnList *bins);
+MN_EXPORT int64_t __mn_vec_lower_bounds_i64(const MnList *keys, const MnList *queries, MnList *out,
+                                            int64_t n, int64_t offset, int64_t end);
+MN_EXPORT int64_t __mn_vec_merge_i64(const MnList *src, MnList *dst,
+                                     int64_t count, int64_t width);
+MN_EXPORT int64_t __mn_vec_blur_i64(const MnString *file, MnList *pixels, int64_t w,
+                                    int64_t h, int64_t byte_offset);
+
 /** Split `s` by `delim`. Returns a List<String>. */
 MN_EXPORT MnList __mn_str_split(MnString s, MnString delim);
 
@@ -237,6 +272,10 @@ MN_EXPORT MnString __mn_str_join(MnString sep, MnList *parts);
 
 /** Create an empty list for elements of `elem_size` bytes. */
 MN_EXPORT MnList __mn_list_new(int64_t elem_size);
+
+/** Sort signed 64-bit integers in ascending order. Borrow the source and
+ * return a fresh managed list, including when the input is already sorted. */
+MN_EXPORT MnList __mn_sort_ints(const MnList *values);
 
 /** Opt-in element ownership. copy constructs an independently owned value in
  *  uninitialized dst from borrowed src; drop destroys one owned value. Both
@@ -253,6 +292,8 @@ typedef struct MnElementOps {
     void (*copy)(void *dst, const void *src);
     void (*drop)(void *value);
     const MnOwnedField *fields;
+    /** Number of fields; when fields is NULL, 1 marks callbacks that only
+     *  adjust reference counts (appends may then share a prefix). */
     int64_t field_count;
 } MnElementOps;
 
@@ -287,6 +328,30 @@ MN_EXPORT void __mn_list_retain(MnList *list);
 /** Push an element (copied from `elem_ptr`) onto the end of the list. */
 MN_EXPORT void __mn_list_push(MnList *list, const void *elem_ptr);
 
+/** Policies for String and List elements, shared with compiled code. */
+extern MN_EXPORT const MnElementOps __mn_string_element_ops;
+extern MN_EXPORT const MnElementOps __mn_list_element_ops;
+
+/** Push onto a list of statically known element type. The first push onto an
+ *  unallocated list sets its element size and policy (ops may be NULL). */
+MN_EXPORT void __mn_list_push_typed(MnList *list, const void *elem_ptr,
+                                    int64_t elem_size, const MnElementOps *ops);
+
+/** Make the list the sole owner of its buffer before an in-place write. */
+MN_EXPORT void __mn_list_detach(MnList *list);
+
+/** Reference-counted payload box. `drop` (may be NULL) destroys the contents
+ *  when the last share is released. Retain and release accept NULL. */
+MN_EXPORT void *__mn_box_new(int64_t size, void (*drop)(void *));
+MN_EXPORT void __mn_box_retain(void *payload);
+MN_EXPORT void __mn_box_release(void *payload);
+
+/** Box drop for a String payload: releases the string. */
+MN_EXPORT void __mn_str_drop(void *payload);
+
+/** A new box holding a copy of the string at `value`, freed with the box. */
+MN_EXPORT void *__mn_str_box(const MnString *value);
+
 /** Get pointer to element at index `i`. Returns NULL if out of bounds. */
 MN_EXPORT void *__mn_list_get(MnList *list, int64_t i);
 
@@ -314,6 +379,11 @@ MN_EXPORT void __mn_list_clear(MnList *list);
 /** Release a list handle. Raw lists free only the buffer; the last owner of an
  *  owned list also drops its elements. */
 MN_EXPORT void __mn_list_free(MnList *list);
+
+/** Drop a dense array of private list owners at end of lifetime. */
+MN_EXPORT void __mn_drop_many_lists(MnList *slots, int64_t count);
+/** __mn_list_free with the signature that a box uses to drop its contents. */
+MN_EXPORT void __mn_list_drop(void *list);
 
 /** Concatenate two lists into a new list. Both must have the same elem_size. */
 MN_EXPORT MnList __mn_list_concat(MnList *a, MnList *b);
@@ -566,6 +636,9 @@ MN_EXPORT void __mn_map_set(MnMap *map, const void *key, const void *val);
 
 /** Look up a key. Returns pointer to value, or NULL if not found. */
 MN_EXPORT void *__mn_map_get(MnMap *map, const void *key);
+
+/** The value `map[key]` that __mn_map_get found; stops the program if there is none. */
+MN_EXPORT void *__mn_map_found(void *value);
 
 /** Delete a key. Returns 1 if deleted, 0 if not found. */
 MN_EXPORT int64_t __mn_map_del(MnMap *map, const void *key);

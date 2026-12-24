@@ -816,6 +816,30 @@ TEST(test_agent_metrics) {
     mapanare_agent_destroy(&agent);
 }
 
+static void worker_double(void *slot) {
+    int64_t value;
+    memcpy(&value, slot, sizeof(value));
+    value *= 2;
+    memcpy(slot, &value, sizeof(value));
+}
+
+TEST(test_worker_queue) {
+    mapanare_agent_t *worker = mapanare_agent_new_worker(worker_double, sizeof(int64_t));
+    mapanare_agent_spawn_worker(worker);
+    /* Reuse the same input variable. Every send must take its own snapshot. */
+    for (int64_t i = 0; i < 256; i++)
+        mapanare_agent_send_copy(worker, &i, sizeof(i));
+    for (int64_t i = 0; i < 256; i++) {
+        int64_t result = -1;
+        mapanare_agent_recv_blocking_copy(worker, &result, sizeof(result));
+        ASSERT_EQ(result, i * 2);
+    }
+    /* Leave pending messages in either queue. Shutdown must own both. */
+    for (int64_t i = 0; i < 256; i++)
+        mapanare_agent_send_copy(worker, &i, sizeof(i));
+    mapanare_agent_close(worker);
+}
+
 TEST(test_agent_new_heap) {
     mapanare_agent_t *agent = mapanare_agent_new("heap_agent", echo_handler, NULL, 256, 256);
     ASSERT_NE(agent, NULL);
@@ -1234,6 +1258,7 @@ int main(void) {
     RUN_TEST(test_agent_failing_handler);
     RUN_TEST(test_agent_metrics);
     RUN_TEST(test_agent_new_heap);
+    RUN_TEST(test_worker_queue);
     printf("\n");
 
     printf("[Registry Tests]\n");

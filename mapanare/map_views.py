@@ -44,6 +44,8 @@ def connected_view_maps(fn: MIRFunction, aliases: dict[str, set[str]]) -> list[s
 
 def retained_map_views(fn: MIRFunction, maps: set[str]) -> MapViewPlan | None:
     """Reject escaping views and unknown origins; private cursors cannot alias."""
+    if not maps:
+        return MapViewPlan(frozenset(), frozenset())
     instructions = [inst for block in fn.blocks for inst in block.instructions]
     definitions: dict[str, list[object]] = {}
     aliases: dict[str, set[str]] = {}
@@ -96,8 +98,8 @@ def retained_map_views(fn: MIRFunction, maps: set[str]) -> MapViewPlan | None:
         if not origins:
             return None
         for origin in origins:
-            dest = getattr(origin, "dest", None)
-            if not isinstance(dest, Value) or dest.ty.kind != TypeKind.STRING:
+            origin_dest = getattr(origin, "dest", None)
+            if not isinstance(origin_dest, Value) or origin_dest.ty.kind != TypeKind.STRING:
                 return None
             if id(origin) in reads or isinstance(origin, Const) and isinstance(origin.value, str):
                 continue

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import pytest
+
 from mapanare.mir import (
     AgentSend,
     AgentSpawn,
@@ -21,11 +23,14 @@ from mapanare.mir import (
     Jump,
     ListInit,
     MapInit,
+    MIRAgentInfo,
     MIRFunction,
     MIRModule,
+    MIRParam,
     MIRType,
     Phi,
     Return,
+    StreamInit,
     StreamOp,
     StreamOpKind,
     StructInit,
@@ -53,8 +58,8 @@ from mapanare.mir_opt import (
     dead_code_elimination,
     dead_function_elimination,
     escape_analysis_promotion,
+    optimize_function,
     optimize_module,
-    stream_fusion,
     unreachable_block_elimination,
 )
 from mapanare.types import TypeInfo, TypeKind
@@ -753,18 +758,52 @@ class TestDeadFunctionElimination:
         assert stats.dead_fns_removed == 3
 
 
+@pytest.mark.parametrize("sends", [1, 2])
+@pytest.mark.parametrize("local_spawn", [True, False])
+def test_optimizer_preserves_agent_dispatch(sends: int, local_spawn: bool) -> None:
+    """A channel name is not a method, even for a single send and sync."""
+    agent_ty = MIRType(TypeInfo(kind=TypeKind.AGENT, name="Worker"))
+    worker = _v("%agent", agent_ty)
+    block = BasicBlock(label="bb0")
+    if local_spawn:
+        block.instructions.append(AgentSpawn(dest=worker, agent_type=agent_ty, args=[]))
+    for i in range(sends):
+        block.instructions.append(_const_int(f"%v{i}", i))
+        block.instructions.append(AgentSend(agent=worker, channel="messages", val=_v(f"%v{i}")))
+    block.instructions.append(AgentSync(dest=_v("%result"), agent=worker, channel="replies"))
+    block.instructions.append(Return(val=_v("%result")))
+    fn = _simple_fn("test", [block])
+    if not local_spawn:
+        fn.params.append(MIRParam(name=worker.name, ty=agent_ty))
+    optimize_function(fn, MIROptLevel.O3, MIRPassStats())
+    dispatch = [
+        type(inst)
+        for inst in fn.blocks[0].instructions
+        if isinstance(inst, (AgentSpawn, AgentSend, AgentSync, Call))
+    ]
+    assert dispatch == ([AgentSpawn] if local_spawn else []) + [AgentSend] * sends + [AgentSync]
+
+
 # ===================================================================
 # Task 6: Agent Inlining
 # ===================================================================
 
 
 class TestAgentInlining:
-    """Test agent inlining on MIR."""
+    """An agent spawned for one message becomes a direct call to its handler."""
 
-    def test_inline_simple_agent(self) -> None:
-        """Single spawn + send + sync should be inlined to a direct call."""
+    @staticmethod
+    def _agents() -> dict[str, MIRAgentInfo]:
+        return {
+            "Worker": MIRAgentInfo(
+                name="Worker", inputs=["ch"], outputs=["out"], method_names=["Worker_handle"]
+            )
+        }
+
+    @staticmethod
+    def _fn(*middle: object) -> MIRFunction:
         agent_ty = MIRType(TypeInfo(kind=TypeKind.AGENT, name="Worker"))
-        fn = _simple_fn(
+        return _simple_fn(
             "test",
             [
                 BasicBlock(
@@ -772,231 +811,109 @@ class TestAgentInlining:
                     instructions=[
                         _const_int("%val", 42),
                         AgentSpawn(dest=_v("%agent"), agent_type=agent_ty, args=[]),
-                        AgentSend(agent=_v("%agent"), channel="process", val=_v("%val")),
-                        AgentSync(dest=_v("%result"), agent=_v("%agent"), channel="process"),
+                        *middle,  # type: ignore[list-item]
                         Return(val=_v("%result")),
                     ],
                 )
             ],
         )
+
+    @staticmethod
+    def _send() -> AgentSend:
+        return AgentSend(agent=_v("%agent"), channel="ch", val=_v("%val"))
+
+    @staticmethod
+    def _sync() -> AgentSync:
+        return AgentSync(dest=_v("%result"), agent=_v("%agent"), channel="out")
+
+    def test_inline_one_message(self) -> None:
+        fn = self._fn(self._send(), self._sync())
         stats = MIRPassStats()
-        changed = agent_inlining(fn, stats)
-        assert changed
+        assert agent_inlining(fn, stats, self._agents())
         assert stats.agents_inlined == 1
-        # The sync should have been replaced with a Call
         insts = fn.blocks[0].instructions
-        call_found = False
-        for inst in insts:
-            if isinstance(inst, Call) and inst.fn_name == "Worker_process":
-                call_found = True
-                break
-        assert call_found
+        calls = [i for i in insts if isinstance(i, Call)]
+        assert len(calls) == 1
+        assert calls[0].fn_name == "Worker_handle"
+        assert [a.name for a in calls[0].args] == ["%val"]
+        assert calls[0].dest.name == "%result"
+        assert not any(isinstance(i, (AgentSpawn, AgentSend, AgentSync)) for i in insts)
+
+    def test_no_inline_without_agent_info(self) -> None:
+        assert not agent_inlining(self._fn(self._send(), self._sync()), MIRPassStats())
+
+    def test_no_inline_agent_with_state(self) -> None:
+        agents = self._agents()
+        agents["Worker"].state = [("count", 0)]
+        assert not agent_inlining(self._fn(self._send(), self._sync()), MIRPassStats(), agents)
 
     def test_no_inline_multiple_sends(self) -> None:
-        """Agent with multiple sends should not be inlined."""
-        agent_ty = MIRType(TypeInfo(kind=TypeKind.AGENT, name="Worker"))
-        fn = _simple_fn(
-            "test",
-            [
-                BasicBlock(
-                    label="bb0",
-                    instructions=[
-                        _const_int("%v1", 1),
-                        _const_int("%v2", 2),
-                        AgentSpawn(dest=_v("%agent"), agent_type=agent_ty, args=[]),
-                        AgentSend(agent=_v("%agent"), channel="ch", val=_v("%v1")),
-                        AgentSend(agent=_v("%agent"), channel="ch", val=_v("%v2")),
-                        AgentSync(dest=_v("%result"), agent=_v("%agent"), channel="ch"),
-                        Return(val=_v("%result")),
-                    ],
-                )
-            ],
-        )
-        stats = MIRPassStats()
-        changed = agent_inlining(fn, stats)
-        assert not changed
+        fn = self._fn(self._send(), self._send(), self._sync())
+        assert not agent_inlining(fn, MIRPassStats(), self._agents())
+
+    def test_no_inline_when_agent_escapes(self) -> None:
+        keep = Call(dest=_v("%kept"), fn_name="keep", args=[_v("%agent")])
+        fn = self._fn(self._send(), self._sync(), keep)
+        assert not agent_inlining(fn, MIRPassStats(), self._agents())
+
+    def test_no_inline_reply_before_message(self) -> None:
+        fn = self._fn(self._sync(), self._send())
+        assert not agent_inlining(fn, MIRPassStats(), self._agents())
 
     def test_no_inline_without_spawn(self) -> None:
-        """No spawn instruction means no inlining."""
         fn = _simple_fn(
             "test",
-            [
-                BasicBlock(
-                    label="bb0",
-                    instructions=[
-                        _const_int("%0", 42),
-                        Return(val=_v("%0")),
-                    ],
-                )
-            ],
+            [BasicBlock(label="bb0", instructions=[_const_int("%0", 42), Return(val=_v("%0"))])],
         )
-        stats = MIRPassStats()
-        changed = agent_inlining(fn, stats)
-        assert not changed
+        assert not agent_inlining(fn, MIRPassStats(), self._agents())
 
 
 # ===================================================================
-# Task 7: Stream Fusion
+# Task 7: Stream chains
 # ===================================================================
 
 
-class TestStreamFusion:
-    """Test stream fusion on MIR."""
+class TestStreamChains:
+    """Every stage of a stream chain survives optimization.
 
-    def test_fuse_map_map(self) -> None:
-        """Adjacent map+map should be fused."""
-        fn = _simple_fn(
-            "test",
-            [
-                BasicBlock(
-                    label="bb0",
-                    instructions=[
-                        StreamOp(
-                            dest=_v("%s1"),
-                            op_kind=StreamOpKind.MAP,
-                            source=_v("%stream"),
-                            args=[_v("%f")],
-                        ),
-                        StreamOp(
-                            dest=_v("%s2"),
-                            op_kind=StreamOpKind.MAP,
-                            source=_v("%s1"),
-                            args=[_v("%g")],
-                        ),
-                        Return(val=_v("%s2")),
-                    ],
-                )
-            ],
-        )
-        stats = MIRPassStats()
-        changed = stream_fusion(fn, stats)
-        assert changed
-        assert stats.streams_fused == 1
-        # Should now have only one StreamOp + Return
-        stream_ops = [i for i in fn.blocks[0].instructions if isinstance(i, StreamOp)]
-        assert len(stream_ops) == 1
-        assert stream_ops[0].source.name == "%stream"
+    Stream fusion used to merge map+map and map+filter into one operation
+    that called only the last stage's function, and dead-code elimination
+    did not count a stream's source list as used.
+    """
 
-    def test_fuse_map_filter(self) -> None:
-        fn = _simple_fn(
-            "test",
-            [
-                BasicBlock(
-                    label="bb0",
-                    instructions=[
-                        StreamOp(
-                            dest=_v("%s1"),
-                            op_kind=StreamOpKind.MAP,
-                            source=_v("%stream"),
-                            args=[_v("%f")],
-                        ),
-                        StreamOp(
-                            dest=_v("%s2"),
-                            op_kind=StreamOpKind.FILTER,
-                            source=_v("%s1"),
-                            args=[_v("%g")],
-                        ),
-                        Return(val=_v("%s2")),
-                    ],
+    def test_o3_keeps_every_stage(self) -> None:
+        int_ti = TypeInfo(kind=TypeKind.INT)
+        list_ty = MIRType(TypeInfo(kind=TypeKind.LIST, args=[int_ti]))
+        stream_ty = MIRType(TypeInfo(kind=TypeKind.STREAM, args=[int_ti]))
+        stages = [("%s1", StreamOpKind.MAP, "f"), ("%s2", StreamOpKind.FILTER, "g")]
+        stages.append(("%s3", StreamOpKind.MAP, "h"))
+        insts: list[object] = [
+            _const_int("%one", 1),
+            ListInit(dest=_v("%xs", list_ty), elem_type=mir_int(), elements=[_v("%one")]),
+            StreamInit(dest=_v("%s0", stream_ty), source=_v("%xs", list_ty), elem_type=list_ty),
+        ]
+        source = "%s0"
+        for dest, kind, fn_name in stages:
+            insts.append(
+                StreamOp(
+                    dest=_v(dest, stream_ty),
+                    op_kind=kind,
+                    source=_v(source, stream_ty),
+                    fn_name=fn_name,
                 )
-            ],
+            )
+            source = dest
+        insts.append(
+            StreamOp(
+                dest=_v("%out", list_ty), op_kind=StreamOpKind.COLLECT, source=_v(source, stream_ty)
+            )
         )
-        stats = MIRPassStats()
-        changed = stream_fusion(fn, stats)
-        assert changed
-        assert stats.streams_fused == 1
-
-    def test_fuse_filter_filter(self) -> None:
-        fn = _simple_fn(
-            "test",
-            [
-                BasicBlock(
-                    label="bb0",
-                    instructions=[
-                        StreamOp(
-                            dest=_v("%s1"),
-                            op_kind=StreamOpKind.FILTER,
-                            source=_v("%stream"),
-                            args=[_v("%f")],
-                        ),
-                        StreamOp(
-                            dest=_v("%s2"),
-                            op_kind=StreamOpKind.FILTER,
-                            source=_v("%s1"),
-                            args=[_v("%g")],
-                        ),
-                        Return(val=_v("%s2")),
-                    ],
-                )
-            ],
-        )
-        stats = MIRPassStats()
-        changed = stream_fusion(fn, stats)
-        assert changed
-        assert stats.streams_fused == 1
-
-    def test_no_fuse_non_adjacent(self) -> None:
-        """Non-adjacent stream ops should not be fused."""
-        fn = _simple_fn(
-            "test",
-            [
-                BasicBlock(
-                    label="bb0",
-                    instructions=[
-                        StreamOp(
-                            dest=_v("%s1"),
-                            op_kind=StreamOpKind.MAP,
-                            source=_v("%stream"),
-                            args=[_v("%f")],
-                        ),
-                        Call(dest=_v("%side"), fn_name="print", args=[_v("%s1")]),
-                        StreamOp(
-                            dest=_v("%s2"),
-                            op_kind=StreamOpKind.MAP,
-                            source=_v("%s1"),
-                            args=[_v("%g")],
-                        ),
-                        Return(val=_v("%s2")),
-                    ],
-                )
-            ],
-        )
-        stats = MIRPassStats()
-        # The second map source is %s1 which IS in stream_defs, so it will fuse.
-        # This is actually correct — SSA means the value is available regardless of
-        # intervening instructions. The fusion is source-chain based, not position based.
-        stream_fusion(fn, stats)
-        # Should still fuse because we track by source value name
-        assert stats.streams_fused == 1
-
-    def test_no_fuse_fold(self) -> None:
-        """fold should not be fused with map."""
-        fn = _simple_fn(
-            "test",
-            [
-                BasicBlock(
-                    label="bb0",
-                    instructions=[
-                        StreamOp(
-                            dest=_v("%s1"),
-                            op_kind=StreamOpKind.MAP,
-                            source=_v("%stream"),
-                            args=[_v("%f")],
-                        ),
-                        StreamOp(
-                            dest=_v("%s2"),
-                            op_kind=StreamOpKind.FOLD,
-                            source=_v("%s1"),
-                            args=[_v("%g"), _v("%init")],
-                        ),
-                        Return(val=_v("%s2")),
-                    ],
-                )
-            ],
-        )
-        stats = MIRPassStats()
-        stream_fusion(fn, stats)
-        assert stats.streams_fused == 0
+        insts.append(Return(val=_v("%out", list_ty)))
+        fn = _simple_fn("main", [BasicBlock(label="bb0", instructions=insts)])  # type: ignore[arg-type]
+        module, _ = optimize_module(MIRModule(name="test", functions=[fn]), MIROptLevel.O3)
+        kept = module.functions[0].blocks[0].instructions
+        assert [i.fn_name for i in kept if isinstance(i, StreamOp) and i.fn_name] == ["f", "g", "h"]
+        assert any(isinstance(i, ListInit) for i in kept), "the stream's source list was removed"
 
 
 # ===================================================================
@@ -1554,6 +1471,7 @@ class TestPassCombinations:
                 ),
             ],
         )
+        fn.params = [MIRParam(name="param", ty=mir_bool())]
         module = MIRModule(name="test", functions=[fn])
         module, stats = optimize_module(module, MIROptLevel.O2)
         errors = verify(module)
@@ -1562,35 +1480,6 @@ class TestPassCombinations:
         fn = module.functions[0]
         phis = [inst for bb in fn.blocks for inst in bb.instructions if isinstance(inst, Phi)]
         assert len(phis) == 1
-
-    def test_o3_stream_fusion_integration(self) -> None:
-        """O3 should fuse stream operations."""
-        fn = _simple_fn(
-            "main",
-            [
-                BasicBlock(
-                    label="bb0",
-                    instructions=[
-                        StreamOp(
-                            dest=_v("%s1"),
-                            op_kind=StreamOpKind.MAP,
-                            source=_v("%stream"),
-                            args=[_v("%f")],
-                        ),
-                        StreamOp(
-                            dest=_v("%s2"),
-                            op_kind=StreamOpKind.MAP,
-                            source=_v("%s1"),
-                            args=[_v("%g")],
-                        ),
-                        Return(val=_v("%s2")),
-                    ],
-                )
-            ],
-        )
-        module = MIRModule(name="test", functions=[fn])
-        module, stats = optimize_module(module, MIROptLevel.O3)
-        assert stats.streams_fused >= 1
 
     def test_dead_fn_after_inlining(self) -> None:
         """Functions only called from dead code should be eliminated."""
@@ -1977,3 +1866,40 @@ class TestEscapeAnalysis:
         )
         _, stats = optimize_module(module, MIROptLevel.O2)
         assert stats.allocations_promoted >= 1
+
+
+# ---------------------------------------------------------------------------
+# Tests: Float arithmetic keeps its special values
+# ---------------------------------------------------------------------------
+
+
+class TestFloatIdentities:
+    """``x * 0.0``, ``x - x`` and ``x + 0.0`` depend on ``x`` when it is a float."""
+
+    @staticmethod
+    def _optimized(op: BinOpKind, rhs: str, kind: MIRType) -> list[type]:
+        zero = _const_float if kind.kind == TypeKind.FLOAT else _const_int
+        operation = BinOp(
+            dest=Value(name="%r", ty=kind),
+            op=op,
+            lhs=Value(name="%x", ty=kind),
+            rhs=Value(name=rhs, ty=kind),
+        )
+        block = BasicBlock(
+            label="entry",
+            instructions=[zero("%zero", 0), operation, Return(val=Value(name="%r", ty=kind))],
+        )
+        fn = MIRFunction(
+            name="main", params=[MIRParam(name="x", ty=kind)], return_type=kind, blocks=[block]
+        )
+        module, _ = optimize_module(MIRModule(name="t", functions=[fn]), MIROptLevel.O2)
+        assert verify(module) == []
+        return [type(i) for i in module.functions[0].blocks[0].instructions]
+
+    @pytest.mark.parametrize(
+        ("op", "rhs"),
+        [(BinOpKind.MUL, "%zero"), (BinOpKind.SUB, "%x"), (BinOpKind.ADD, "%zero")],
+    )
+    def test_only_integers_are_simplified(self, op: BinOpKind, rhs: str) -> None:
+        assert BinOp in self._optimized(op, rhs, mir_float())
+        assert BinOp not in self._optimized(op, rhs, mir_int())

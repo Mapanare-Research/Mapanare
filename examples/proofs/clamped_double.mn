@@ -1,0 +1,9 @@
+@requires(x >= 0)
+@ensures(result >= 0 && result <= 100)
+@ensures(result == x * 2 || (x > 50 && result == 100))
+fn clamped_double(x: Int) -> Int:
+    if x > 50:
+        return 100
+    let doubled = x * 2
+    assert doubled <= 100
+    return doubled

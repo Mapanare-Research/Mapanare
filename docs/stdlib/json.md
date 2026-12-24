@@ -30,7 +30,7 @@ loop {
 
 // Typed serde (compile-time monomorphized)
 let s: String = to_json::<MyStruct>(my_value)        // working
-let r: Result<MyStruct, JsonError> = from_json::<MyStruct>(text)  // see "Js.4 status"
+let r: Result<MyStruct, JsonError> = from_json::<MyStruct>(text)  // checked, see below
 ```
 
 ## Types
@@ -182,14 +182,18 @@ not yet supported: `List<T>`, `Map<String, T>`, nested struct,
 enum variants. Calls on these types fall back to `str()` and
 produce best-effort output.
 
-**`from_json::<T>` ships compile-tested at v5.36.0; runtime is
-deferred to v5.36.1.** The IR shape is correct and the build
-links successfully, but the runtime path SEGVs in the field-
-extraction step (a pre-existing v5.x drop-glue bug uncovered
-by the v5.36.0 type-args propagation fix). The fix lands in
-v5.36.1 — see Js.4.B in the v5.36.0 SESSION_REPORT for
-investigation notes. Workaround for v5.36.0 callers: parse via
-`decode(s)`, then construct the struct manually.
+**`from_json::<T>` checks the text before it builds the struct.** So does
+`decode_to::<T>(value)`, which takes a `JsonValue`. Malformed JSON, a missing
+field and a member of the wrong type each return `Err(JsonError)`; a field is
+never given a default. The message names the place, as in
+`steps[1].hours: expected integer, got string`. The rules and the supported
+field types are listed under [typed output](ai.md#what-is-checked). Both
+compilers support the two functions; both need `import encoding::json`.
+
+`json_check_value(value, schema)` and `json_decode_checked(text, schema)` run
+the same check with a schema of your own. They read `type`, `properties`,
+`required`, `additionalProperties`, `items`, `prefixItems`, `enum` and
+`anyOf`, and ignore other keywords.
 
 ## Implementation notes
 

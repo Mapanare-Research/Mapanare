@@ -1,5 +1,75 @@
 # Memory ownership work log
 
+## Status — 2026-12-24 (branches integrated)
+
+The typed AI and native ownership branch, the list-parameter work, the desktop
+examples and the 5.62.0 performance line are one branch now.
+
+- Every bug in the December 23 review has a regression test. The tests fail on
+  the branch that each bug was reported on and pass here.
+- Random programs with nested options, results, lists, maps, structs and enums
+  ran under AddressSanitizer and LeakSanitizer against a Python model. The
+  native compiler had no failures. The Python compiler had no wrong output and
+  no memory errors after the last fixes. It still leaks in about one program in
+  ten, all for the reasons listed in the next section.
+- An enum belongs to a `Result` only if every variable that takes the `Result`
+  over can own the enum too. `owned_enum_results` in
+  `mapanare/payload_ownership.py` drops variables until that holds.
+- An `if` gives a value only when every way through it gives one of the same
+  type. Before, an `if` with no value could overwrite memory.
+
+Repeat the checks from the repository root on Linux:
+
+```bash
+make build-rt && MNC_BUILD_OPT=-Oz python3 scripts/build_stage1.py
+python3 -m pytest -q tests/integration tests/mir tests/llvm tests/native
+bash scripts/verify_fixed_point.sh
+ASAN_LEAK_OUTDIR="$(mktemp -d)/out" bash scripts/run_asan_leak_goldens.sh
+```
+
+Next: give enum boxes a reference count in the Python compiler, as the native
+runtime has. That removes most of the remaining leaks.
+
+## Status — 2026-12-23 (strict fixed point, seed, agents and streams)
+
+This section supersedes the gate limits in the 2026-10-10 status below. The
+native compiler now passes the strict gate at O2, so the slow O0 build is no
+longer needed to certify it.
+
+- Strict fixed point: a first generation built from the current source at O2
+  emits the compiler's LLVM. Generations 2, 3 and 4 then emit byte-identical
+  LLVM. Generations 1 and 2 each pass all 104 golden fixtures.
+- The checked-in seed under `bootstrap/seed/` is refreshed from that compiler.
+  `scripts/build_from_seed.sh --verify` builds the compiler with no Python.
+- Native signals, agents and finite streams are implemented and specified in
+  `docs/SPEC.md` §9–§11. Agents have a bounded queue, `try_send`,
+  `recv_timeout`, `stop()` and release on the last reference.
+- The Python compiler builds a documented subset of agents and streams with
+  its LLVM and C backends and refuses the rest. The WebAssembly backend
+  refuses agents and streams instead of emitting wrong programs.
+- The Python LLVM backend now frees a loop's strings, closures and boxes when
+  the loop body has more than one block.
+- The Python LLVM and C backends follow the native rule for list parameters
+  (`docs/SPEC.md` §4.5). `mapanare/param_writes.py` makes the rule explicit in
+  MIR before the optimizer runs, and `tests/integration/test_list_parameters.py`
+  covers it. A temporary list literal built inside a loop no longer leaks.
+- Known Python compiler gaps: the WebAssembly backend shares a list's elements
+  between all of its copies. In the LLVM backend a list stored in a map is
+  released only if the map never leaves the function that made it.
+- The Python LLVM backend releases what an `Option` or `Result` holds:
+  strings, lists, maps, structs, another `Option` or `Result`, and an enum whose
+  payloads are numbers and strings. The variable it is made for owns it. A
+  function gives its caller what it returns and never releases a parameter, and
+  any other variable takes references of its own.
+  `mapanare/payload_ownership.py` finds the owner, and
+  `tests/integration/test_option_result_ownership.py` covers it. These still
+  leak: an `Option` or `Result` inside a list, struct, enum or closure, and an
+  enum that a list or two Results hold, or that is in a variable which later
+  gets another Result. The box of an enum has no reference count.
+
+The release plan and the rest of the audit work are tracked in
+`docs/audits/2026-12-16/REMEDIATION.md`.
+
 ## Final status — 2026-10-10 (tasks 4 and 5 closed for the supported subset)
 
 Tasks 1–3 were already committed before this session. Tasks 4 and 5 are now

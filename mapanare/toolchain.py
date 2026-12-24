@@ -13,6 +13,7 @@ On Linux and macOS the helpers just look at PATH — nothing is bundled.
 from __future__ import annotations
 
 import os
+import re
 import shutil
 import sys
 from dataclasses import dataclass
@@ -106,12 +107,48 @@ def _runtime_archive_for(root: Path, bin_dir: Path) -> Path | None:
     return None
 
 
+def _managed_sdk_bins() -> list[str]:
+    """Locate Windows SDKs installed by install.ps1 or mapanare-up.ps1."""
+    roots: list[Path] = []
+    custom = os.environ.get("MAPANARE_INSTALL_DIR")
+    if custom:
+        roots.append(Path(custom))
+    local = os.environ.get("LOCALAPPDATA")
+    if local:
+        roots.append(Path(local) / "Mapanare" / "bin")
+
+    # Use host settings only. Never select executables using a workspace's
+    # .mapanare-version file or a relative installation directory.
+    profile = Path(os.environ.get("USERPROFILE", ""))
+    home = Path(os.environ.get("MAPANARE_HOME") or profile / ".mapanare")
+    if home.is_absolute():
+        version = os.environ.get("MAPANARE_VERSION", "")
+        if not version:
+            try:
+                with (home / "default").open("rb") as f:
+                    raw = f.read(256)
+                # Windows PowerShell 5.1 can write a UTF-16 default file.
+                encoding = "utf-16" if raw.startswith((b"\xff\xfe", b"\xfe\xff")) else "utf-8-sig"
+                version = raw.decode(encoding).strip()
+            except (OSError, UnicodeError):
+                pass
+        if re.fullmatch(r"v?[0-9]+\.[0-9]+\.[0-9]+(?:[-.][A-Za-z0-9.-]+)?", version):
+            roots.append(home / "versions" / version.removeprefix("v"))
+
+    bins: list[str] = []
+    for root in roots:
+        if root.is_absolute():
+            bins.extend(str(path) for path in _bundled_sdk_candidates(root))
+            bins.append(str(root / "llvm"))  # Legacy layout with llvm/clang.exe
+    return bins
+
+
 def _candidate_install_paths() -> list[str]:
     """Common Windows install locations for third-party toolchains.
 
     Checked in order. First gcc.exe or clang.exe wins.
     """
-    if os.name != "nt":
+    if sys.platform != "win32":
         return []
 
     local = os.environ.get("LOCALAPPDATA", "")
@@ -119,6 +156,7 @@ def _candidate_install_paths() -> list[str]:
     program_files = os.environ.get("ProgramFiles", r"C:\Program Files")
 
     roots = [
+        *_managed_sdk_bins(),
         # User-initiated `mapanare install-toolchain` location (future).
         os.path.join(local, "mapanare", "toolchain", "bin"),
         # winget: LLVM-MinGW UCRT variants land here, exact version suffix varies.
@@ -139,7 +177,7 @@ def _candidate_install_paths() -> list[str]:
         # LLVM installer default
         os.path.join(program_files, "LLVM", "bin"),
     ]
-    return roots
+    return [root for root in roots if os.path.isabs(root)]
 
 
 def _winget_glob(winget_root: str) -> list[str]:

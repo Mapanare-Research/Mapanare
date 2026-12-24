@@ -92,6 +92,12 @@ FIXTURES: list[tuple[str, str]] = [
     ("colon_fn_main", "fn main():\n    print(1)\n"),
     ("colon_if_else", "fn main():\n    if 1 == 1:\n        print(1)\n    else:\n        print(2)\n"),
     ("colon_struct", "struct Point:\n    x: Int\n    y: Int\n"),
+    ("colon_pub_struct", "pub struct Point:\n    x: Int\n    y: Int\n"),
+    ("colon_pub_enum", "pub enum Color:\n    Red\n    Green\n"),
+    ("colon_let_match", "let n: Int = match c:\n    Red => 1\n    _ => 2\n"),
+    ("colon_return_match", "return match c:\n    Red => 1\n    _ => 2\n"),
+    ("colon_arm_match", "match c:\n    Red => match d:\n        1 => 1\n        _ => 2\n    _ => 3\n"),
+    ("match_in_text", 'let s: String = "x = match y":\n    a\n    b\n'),
     ("colon_enum", "enum Color:\n    Red\n    Green\n    Blue\n"),
     (
         "colon_match",

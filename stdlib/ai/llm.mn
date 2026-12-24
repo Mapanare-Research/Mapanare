@@ -38,6 +38,7 @@ extern "C" fn __mn_tls_read_str(tls_ctx: Int, max_len: Int) -> String
 extern "C" fn __mn_tls_close_fd(tls_ctx: Int, fd: Int) -> Int
 
 usa text::string_utils
+usa encoding::json
 
 // ---------------------------------------------------------------------------
 // Provider enum
@@ -49,6 +50,7 @@ pub tipo Provider {
     | Groq
     | Ollama
     | Custom
+    | Fixture
 }
 
 fn provider_to_string(p: Provider) -> String {
@@ -57,7 +59,8 @@ fn provider_to_string(p: Provider) -> String {
         Anthropic => { da "anthropic" },
         Groq => { da "groq" },
         Ollama => { da "ollama" },
-        Custom => { da "custom" }
+        Custom => { da "custom" },
+        Fixture => { da "fixture" }
     }
     da "unknown"
 }
@@ -271,6 +274,12 @@ pub fn ollama_at(host: String, port: Int, model: String) -> LLMConfig {
 
 pub fn custom(base_host: String, port: Int, path: String, api_key: String, model: String) -> LLMConfig {
     da new_config(Custom(), api_key, model, base_host, port, path)
+}
+
+// Replies come from a file and nothing is sent, so a program that asks a model
+// can be tested offline. `path` holds the text of the reply.
+pub fn fixture(path: String) -> LLMConfig {
+    da new_config(Fixture(), "", "fixture", "", 0, path)
 }
 
 pub fn openai_compatible(host: String, port: Int, path: String, api_key: String, model: String) -> LLMConfig {
@@ -1046,7 +1055,22 @@ fn prepend_system(config: LLMConfig, messages: List<ChatMessage>) -> List<ChatMe
     da messages
 }
 
+fn is_fixture(config: LLMConfig) -> Bool {
+    match config.provider {
+        Fixture => { da true },
+        _ => { da false }
+    }
+}
+
+fn read_fixture(config: LLMConfig) -> Result<LLMResponse, LLMError> {
+    pon reply: String = __mn_file_read_or_empty(config.path)
+    si len(reply) == 0 { da Err(new_invalid_request("the fixture file is missing or empty: " + config.path)) }
+    da Ok(new_llm_response(reply, config.model, empty_usage(), "stop", reply))
+}
+
 pub fn chat(config: LLMConfig, messages: List<ChatMessage>) -> Result<LLMResponse, LLMError> {
+    si is_fixture(config) { da read_fixture(config) }
+
     // Build provider-specific request
     pon mut body: String = ""
     pon mut headers: Map<String, String> = #{}
@@ -1075,7 +1099,8 @@ pub fn chat(config: LLMConfig, messages: List<ChatMessage>) -> Result<LLMRespons
             pon msgs: List<ChatMessage> = prepend_system(config, messages)
             body = build_openai_body(config, msgs)
             headers = openai_headers(config)
-        }
+        },
+        Fixture => {}
     }
 
     // Send request
@@ -1095,7 +1120,8 @@ pub fn chat(config: LLMConfig, messages: List<ChatMessage>) -> Result<LLMRespons
                 Anthropic => { da parse_anthropic_response(resp_body) },
                 Groq => { da parse_openai_response(resp_body) },
                 Ollama => { da parse_ollama_response(resp_body) },
-                Custom => { da parse_openai_response(resp_body) }
+                Custom => { da parse_openai_response(resp_body) },
+                Fixture => {}
             }
         }
     }
@@ -1742,6 +1768,13 @@ fn final_chunk(reason: String) -> ChatChunk {
 // ---------------------------------------------------------------------------
 
 pub fn chat_stream(config: LLMConfig, messages: List<ChatMessage>) -> List<ChatChunk> {
+    si is_fixture(config) {
+        match read_fixture(config) {
+            Ok(resp) => { da [content_chunk(resp.content), final_chunk("stop")] },
+            Err(e) => { da [final_chunk("error: " + error_message(e))] }
+        }
+    }
+
     // Build provider-specific request body (same as chat, but streaming)
     pon mut body: String = ""
     pon mut headers: Map<String, String> = #{}
@@ -1770,7 +1803,8 @@ pub fn chat_stream(config: LLMConfig, messages: List<ChatMessage>) -> List<ChatC
             pon msgs: List<ChatMessage> = prepend_system(config, messages)
             body = build_openai_body(config, msgs)
             headers = openai_headers(config)
-        }
+        },
+        Fixture => {}
     }
 
     // Send request via existing HTTP helper
@@ -1949,79 +1983,137 @@ fn build_extraction_prompt(schema: String, text: String) -> String {
 }
 
 fn build_retry_prompt(schema: String, text: String, prev_response: String, err_msg: String) -> String {
-    da "Your previous response was not valid JSON. Error: " + err_msg + "\nPrevious: " + prev_response + "\n\nPlease try again. Return ONLY a valid JSON object matching this schema:\n" + schema + "\n\nText: " + text + "\n\nRespond with ONLY the JSON object."
+    da "Your previous response could not be used. " + err_msg + "\nPrevious: " + prev_response + "\n\nPlease try again. Return ONLY a valid JSON object matching this schema:\n" + schema + "\n\nText: " + text + "\n\nRespond with ONLY the JSON object."
 }
 
-fn validate_json_shape(json_str: String) -> Result<String, String> {
-    si len(json_str) < 2 {
-        da Err("Response too short to be valid JSON")
+// The end of the JSON string, number or word that starts at `start` in a
+// reply, or `start` itself if the text there is none of these.
+fn skip_json_scalar(reply: String, start: Int) -> Int {
+    pon size: Int = len(reply)
+    pon first: Int = reply.byte_at(start)
+    pon mut i: Int = start + 1
+    si first == 34 {
+        mien i < size {
+            pon b: Int = reply.byte_at(i)
+            si b == 34 { da i + 1 }
+            si b == 92 { i = i + 1 }        // a backslash hides the next byte
+            i = i + 1
+        }
+        da start
     }
+    si first == 45 || (first >= 48 && first <= 57) {
+        mien i < size {
+            pon b: Int = reply.byte_at(i)
+            pon digit: Bool = b >= 48 && b <= 57
+            si digit == false && b != 43 && b != 45 && b != 46 && b != 69 && b != 101 { sal }
+            i = i + 1
+        }
+        da i
+    }
+    si reply.substr(start, 4) == "true" || reply.substr(start, 4) == "null" { da start + 4 }
+    si reply.substr(start, 5) == "false" { da start + 5 }
+    da start
+}
+
+// The first JSON object in a reply, which may have text around it. Braces
+// inside strings do not count, and neither does an object inside an array.
+fn find_json_object(reply: String) -> Result<String, String> {
+    pon size: Int = len(reply)
     pon mut start: Int = 0
-    pon mut found_start: Bool = false
-    mien start < len(json_str) {
-        si json_str.char_at(start) == "{" {
-            found_start = true
-            sal
+    // How many JSON arrays are open. Brackets around prose are not arrays.
+    pon mut arrays: Int = 0
+    mien start < size {
+        pon b: Int = reply.byte_at(start)
+        si b == 123 { sal }                 // {
+        pon mut next: Int = start + 1
+        si b == 91 {                        // [
+            arrays = arrays + 1
+        } sino {
+            si arrays > 0 {
+                si b == 93 {                // ]
+                    arrays = arrays - 1
+                } sino {
+                    si b > 32 && b != 44 {  // anything but a space or a comma
+                        next = skip_json_scalar(reply, start)
+                        si next == start {
+                            arrays = 0
+                            next = start + 1
+                        }
+                    }
+                }
+            }
         }
-        start = start + 1
+        start = next
     }
-    si found_start == false {
-        da Err("No JSON object found in response")
-    }
-    pon mut end: Int = len(json_str) - 1
-    pon mut found_end: Bool = false
-    mien end >= start {
-        si json_str.char_at(end) == "}" {
-            found_end = true
-            sal
+    si start >= size { da Err("the reply has no JSON object") }
+    si arrays > 0 { da Err("the reply is a JSON array, not an object") }
+
+    pon mut depth: Int = 0
+    pon mut in_string: Bool = false
+    pon mut i: Int = start
+    mien i < size {
+        pon b: Int = reply.byte_at(i)
+        si in_string {
+            si b == 92 { i = i + 1 }        // a backslash hides the next byte
+            si b == 34 { in_string = false }
+        } sino {
+            si b == 34 { in_string = true }
+            si b == 123 { depth = depth + 1 }
+            si b == 125 { depth = depth - 1 }
+            si depth == 0 { da Ok(reply.substr(start, i + 1 - start)) }
         }
-        end = end - 1
+        i = i + 1
     }
-    si found_end == false {
-        da Err("No closing brace found in response")
+    da Err("the JSON object in the reply is not closed")
+}
+
+// The JSON object in a reply, if it is well formed and fits the schema.
+pub fn validate_json_shape(reply: String, schema: String) -> Result<String, ExtractError> {
+    match find_json_object(reply) {
+        Err(why) => { da Err(ParseFailed(why)) },
+        Ok(text) => {
+            match decode(text) {
+                Err(e) => { da Err(ParseFailed("line " + str(e.line) + ", column " + str(e.col) + ": " + e.message)) },
+                Ok(value) => {
+                    match json_check_value(value, schema) {
+                        Err(e) => { da Err(ValidationFailed(e.message)) },
+                        Ok(checked) => { da Ok(text) }
+                    }
+                }
+            }
+        }
     }
-    pon trimmed: String = json_str.substr(start, end + 1)
-    da Ok(trimmed)
+}
+
+// What to report once no attempt is left. A reply of the wrong shape keeps its
+// own error, so a caller can tell it from one that is not JSON at all.
+fn give_up(problem: ExtractError, retries: Int) -> ExtractError {
+    match problem {
+        ValidationFailed(msg) => { da ValidationFailed(msg) },
+        _ => {}
+    }
+    da RetriesExhausted("Failed after " + str(retries) + " retries: " + extract_error_message(problem))
 }
 
 pub fn extract_with_schema(config: LLMConfig, schema: String, text: String, max_retries: Int) -> Result<String, ExtractError> {
     pon extract_config: LLMConfig = with_temperature(config, 0.0)
-    pon prompt: String = build_extraction_prompt(schema, text)
-    pon messages: List<ChatMessage> = [system_msg("You are a structured data extraction assistant. Always respond with valid JSON."), user_msg(prompt)]
-    pon first_result: Result<LLMResponse, LLMError> = chat(extract_config, messages)
-    match first_result {
-        Err(e) => { da Err(LlmFailed(error_message(e))) },
-        Ok(resp) => {
-            pon validation: Result<String, String> = validate_json_shape(resp.content)
-            match validation {
-                Ok(json) => { da Ok(json) },
-                Err(err) => {
-                    pon mut attempts: Int = 0
-                    pon mut last_error: String = err
-                    pon mut last_response: String = resp.content
-                    mien attempts < max_retries {
-                        attempts = attempts + 1
-                        pon retry_prompt: String = build_retry_prompt(schema, text, last_response, last_error)
-                        pon retry_messages: List<ChatMessage> = [system_msg("You are a structured data extraction assistant. Always respond with valid JSON."), user_msg(retry_prompt)]
-                        pon retry_result: Result<LLMResponse, LLMError> = chat(extract_config, retry_messages)
-                        match retry_result {
-                            Err(e2) => { da Err(LlmFailed(error_message(e2))) },
-                            Ok(retry_resp) => {
-                                pon retry_validation: Result<String, String> = validate_json_shape(retry_resp.content)
-                                match retry_validation {
-                                    Ok(json2) => { da Ok(json2) },
-                                    Err(err2) => {
-                                        last_error = err2
-                                        last_response = retry_resp.content
-                                    }
-                                }
-                            }
-                        }
+    pon mut prompt: String = build_extraction_prompt(schema, text)
+    pon mut attempt: Int = 0
+    mien true {
+        pon messages: List<ChatMessage> = [system_msg("You are a structured data extraction assistant. Always respond with valid JSON."), user_msg(prompt)]
+        match chat(extract_config, messages) {
+            Err(e) => { da Err(LlmFailed(error_message(e))) },
+            Ok(resp) => {
+                match validate_json_shape(resp.content, schema) {
+                    Ok(json) => { da Ok(json) },
+                    Err(problem) => {
+                        si attempt >= max_retries { da Err(give_up(problem, max_retries)) }
+                        prompt = build_retry_prompt(schema, text, resp.content, extract_error_message(problem))
                     }
-                    da Err(RetriesExhausted("Failed after " + str(max_retries) + " retries: " + last_error))
                 }
             }
         }
+        attempt = attempt + 1
     }
     da Err(ParseFailed("Unreachable"))
 }

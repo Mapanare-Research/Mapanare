@@ -1,0 +1,5 @@
+// Stable ascending sort of signed 64-bit integers. The input is borrowed
+// and the result owns fresh storage, even when the input is already sorted.
+extern "C" fn __mn_sort_ints(values: List<Int>) -> List<Int>
+
+pub fn sort_ints(values: List<Int>) -> List<Int> = __mn_sort_ints(values)

@@ -1,0 +1,36 @@
+// Library variant. Include output allocation in both timers.
+// The reference loops in tasks.mn intentionally keep the original data layout.
+import packed {u32_at, u32_lower_bounds, blur3_u8}
+
+extern "C" fn bench_write_u8(value: Int) -> Int
+extern "C" fn bench_read_u32() -> Int
+extern "C" fn bench_write_u32(value: Int) -> Int
+extern "C" fn bench_start() -> Int
+extern "C" fn bench_stop() -> Int
+
+fn main():
+    let task: Int = bench_read_u32()
+    let n: Int = bench_read_u32()
+    let m: Int = bench_read_u32()
+    let file: String = read_file("input.bin")
+    if task == 4:
+        if n < 3 || m < 3 || n > 134217728 || m > 16777216: return
+        if len(file) != 12 + n * m: return
+        let pixels: String = file.substr(12, n * m)
+        bench_start()
+        let filtered: String = blur3_u8(pixels, n, m)
+        bench_stop()
+        for i in 0..len(filtered):
+            bench_write_u8(filtered.byte_at(i))
+    else if task == 1:
+        if n < 1 || m < 1 || len(file) != 12 + (n + m) * 4: return
+        // Prepare the two input buffers before starting the timer, just
+        // as the other builds decode the fixture header and input arrays.
+        let keys: String = file.substr(12, n * 4)
+        let queries: String = file.substr(12 + n * 4, m * 4)
+        bench_start()
+        let found: String = u32_lower_bounds(keys, queries)
+        bench_stop()
+        if len(found) != m * 4: return
+        for j in 0..m:
+            bench_write_u32(u32_at(found, j))

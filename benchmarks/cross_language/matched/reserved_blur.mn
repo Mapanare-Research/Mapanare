@@ -1,0 +1,25 @@
+// Like the reference programs, prepare output storage before the clock.
+// The filter still copies all four edges and writes every interior pixel.
+import packed {blur3_reserve, blur3_u8}
+
+extern "C" fn bench_write_u8(value: Int) -> Int
+extern "C" fn bench_read_u32() -> Int
+extern "C" fn bench_write_u32(value: Int) -> Int
+extern "C" fn bench_start() -> Int
+extern "C" fn bench_stop() -> Int
+
+fn main():
+    let task: Int = bench_read_u32()
+    let w: Int = bench_read_u32()
+    let h: Int = bench_read_u32()
+    if task != 4 || w < 3 || h < 3 || w > 134217728 || h > 16777216: return
+    if w * h > 134217728: return
+    let file: String = read_file("input.bin")
+    if len(file) != 12 + w * h: return
+    let pixels: String = file.substr(12, w * h)
+    if blur3_reserve(w, h) != 1: return
+    bench_start()
+    let filtered: String = blur3_u8(pixels, w, h)
+    bench_stop()
+    for i in 0..len(filtered):
+        bench_write_u8(filtered.byte_at(i))

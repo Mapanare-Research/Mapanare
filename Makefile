@@ -64,13 +64,15 @@ build-rt: check-runtime-sources  ## Pre-compile C runtime into static library (f
 	# added to the archive. Previously only mapanare_core.c + mn_user_main.c
 	# were included, which left mapanare_db.c (1,130 lines) and
 	# mapanare_html.c (812 lines) and several other modules orphaned.
+	# GCC 15 defaults to C23. On recent glibc headers this redirects strtoll
+	# to __isoc23_strtoll, which the Debian Bookworm builder cannot link.
 	@set -eu; \
 	build_dir=$$(mktemp -d "$$(dirname "$(RT_OUTPUT)")/.mapanare-rt.XXXXXX"); \
 	trap 'rm -rf "$$build_dir"' EXIT; \
 	for src in $(RUNTIME_SOURCES); do \
 		obj="$$build_dir/mapanare_rt_$${src%.c}.o"; \
-		echo "  gcc -O2 -fPIC -c runtime/native/$$src -o $$obj"; \
-		gcc -O2 -fPIC '-DMAPANARE_VERSION="$(MAPANARE_VERSION)"' -c -I runtime/native "runtime/native/$$src" -o "$$obj"; \
+		echo "  gcc -std=gnu17 -O2 -fPIC -c runtime/native/$$src -o $$obj"; \
+		gcc -std=gnu17 -O2 -fPIC '-DMAPANARE_VERSION="$(MAPANARE_VERSION)"' -c -I runtime/native "runtime/native/$$src" -o "$$obj"; \
 	done; \
 	if [ "$$(uname -s)" = "Darwin" ]; then \
 		clang -O2 -fPIC -fobjc-arc '-DMAPANARE_VERSION="$(MAPANARE_VERSION)"' -c -I runtime/native runtime/native/mapanare_metal.m -o "$$build_dir/mapanare_rt_mapanare_metal.o"; \

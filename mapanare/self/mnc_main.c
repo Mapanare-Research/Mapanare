@@ -9,12 +9,19 @@
  *   - mapanare_core.o (C runtime: strings, lists, file I/O)
  */
 
+#if !defined(_WIN32) && !defined(_POSIX_C_SOURCE)
+#define _POSIX_C_SOURCE 200809L
+#endif
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <stdint.h>
 #ifndef _WIN32
 #include <pthread.h>
+#include <unistd.h>
+#else
+#include <wchar.h>
+#include <windows.h>
 #endif
 
 /* v4.105.0 Phase 4 — crash breadcrumbs.
@@ -86,8 +93,9 @@ extern CompileResult compile_and_print(MnString source, MnString filename);
 extern void __mn_argv_init(int argc, char **argv);
 extern void mn_main(void);
 
-/* Stack size for compiler thread: 32 MB (self-compilation needs ~16 MB) */
-#define MNC_STACK_SIZE (32 * 1024 * 1024)
+/* The worker has its own stack, independent of the linker's reservation.
+ * Match the 64 MiB budget used for recursive lowering in the native build. */
+#define MNC_STACK_SIZE (64 * 1024 * 1024)
 
 #ifndef _WIN32
 /* Passed to compiler_thread so the breadcrumb lives on the same thread
@@ -108,7 +116,71 @@ static void *compiler_thread(void *arg) {
 }
 #endif
 
+static int is_companion_command(const char *name) {
+    return strcmp(name, "prove") == 0 || strcmp(name, "tool") == 0;
+}
+
+/* Preserve argv, stdio and the companion's exact exit code. In particular,
+ * file names and JSON arguments must never pass through a command shell. */
+static int run_proof_companion(char **argv, const char *help) {
+    const char *guard = "MAPANARE_MNC_FORWARDING";
+    if (getenv(guard)) {
+        fputs("mnc: recursive delegation to mapanare. Check PATH.\n", stderr);
+        return 126;
+    }
+#ifndef _WIN32
+    if (setenv(guard, "1", 1) != 0) {
+        perror("mnc: setting companion environment");
+        return 126;
+    }
+    char *usage[] = {"mapanare", (char *)help, "--help", NULL};
+    argv[0] = "mapanare";
+    execvp("mapanare", help ? usage : argv);
+#else
+    /* Keep the original UTF-16 argument tail, including the quoting of
+     * empty strings, embedded quotes and trailing backslashes. */
+    const wchar_t *tail = GetCommandLineW();
+    int quoted = 0;
+    while (*tail && (quoted || (*tail != L' ' && *tail != L'\t'))) {
+        if (*tail == L'"') quoted = !quoted;
+        ++tail;
+    }
+    if (help) tail = strcmp(help, "prove") == 0 ? L" prove --help" : L" tool --help";
+    wchar_t command[32768] = L"mapanare.exe";
+    wchar_t program[32768];
+    size_t prefix = wcslen(command), remaining = wcslen(tail);
+    if (prefix + remaining >= 32768 || !SetEnvironmentVariableA(guard, "1")) {
+        fputs("mnc: cannot prepare companion command\n", stderr);
+        return 126;
+    }
+    memcpy(command + prefix, tail, (remaining + 1) * sizeof(wchar_t));
+    const wchar_t *path = _wgetenv(L"PATH");
+    DWORD n = path && *path ? SearchPathW(path, L"mapanare.exe", NULL, 32768, program, NULL) : 0;
+    STARTUPINFOW si = {0};
+    PROCESS_INFORMATION pi = {0};
+    si.cb = sizeof(si);
+    if (n && n < 32768 &&
+        CreateProcessW(program, command, NULL, NULL, TRUE, 0, NULL, NULL, &si, &pi)) {
+        DWORD status = 126;
+        CloseHandle(pi.hThread);
+        if (WaitForSingleObject(pi.hProcess, INFINITE) == WAIT_OBJECT_0)
+            GetExitCodeProcess(pi.hProcess, &status);
+        CloseHandle(pi.hProcess);
+        return (int)status;
+    }
+    (void)argv;
+#endif
+    fputs("mnc: install the mapanare companion CLI and add it to PATH\n", stderr);
+    return 127;
+}
+
 int main(int argc, char *argv[]) {
+    if (argc > 1 && is_companion_command(argv[1]))
+        return run_proof_companion(argv, NULL);
+    if (argc > 2 && is_companion_command(argv[2]) &&
+        (!strcmp(argv[1], "help") || !strcmp(argv[1], "-h") || !strcmp(argv[1], "--help")))
+        return run_proof_companion(argv, argv[2]);
+
     __mn_install_crash_handler();
     __mn_set_current_phase("startup");
     if (argc > 1) {

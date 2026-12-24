@@ -54,7 +54,12 @@ def _load_lib() -> ctypes.CDLL:
         )
     if not _probe_library(str(lib_path)):
         raise OSError(f"Native library failed to load (corrupt or incompatible): {lib_path}")
-    return ctypes.CDLL(str(lib_path))
+    lib = ctypes.CDLL(str(lib_path))
+    if not hasattr(lib, "mapanare_agent_set_message_dtor"):
+        raise OSError("Outdated native runtime. Run python runtime/native/build_native.py")
+    lib.mapanare_agent_set_message_dtor.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+    lib.mapanare_agent_set_message_dtor.restype = None
+    return lib
 
 
 try:
@@ -271,6 +276,9 @@ class NativeAgent:
         )
         if rc != 0:
             raise RuntimeError("Failed to init agent")
+        # send() and the Python handlers use integer tokens cast to void*.
+        # The C default free() would treat any unread token as a heap pointer.
+        _lib.mapanare_agent_set_message_dtor(self._buf, None)
 
     def spawn(self) -> None:
         rc = _lib.mapanare_agent_spawn(self._buf)

@@ -41,13 +41,16 @@ _SQL_MN = (Path(__file__).resolve().parent.parent.parent / "stdlib" / "db" / "sq
 
 
 def _stub_externs(src: str) -> str:
-    """Replace extern declarations with stub functions returning 0."""
+    """Replace extern declarations with stub functions that return a zero value
+    of the declared type (0 when there is none)."""
     lines = src.splitlines()
     result: list[str] = []
     for line in lines:
         if line.startswith("extern "):
             stub = line.replace('extern "C" ', "")
-            result.append(stub.rstrip() + " { return 0 }")
+            declared = stub.rsplit("->", 1)[1].strip() if "->" in stub else ""
+            zero = {"String": '""', "Bool": "false", "Float": "0.0"}.get(declared, "0")
+            result.append(stub.rstrip() + " { return " + zero + " }")
         else:
             result.append(line)
     return "\n".join(result)

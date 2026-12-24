@@ -521,9 +521,8 @@ MAPANARE_EXPORT uint32_t mapanare_pool_thread_count(mapanare_thread_pool_t *pool
 /* =======================================================================
  * Global lazy-initialized thread pool
  *
- * The pool is created on first use (when the first agent is spawned)
- * rather than eagerly at startup. This saves resources on mobile targets
- * and programs that never spawn agents.
+ * Dedicated agent threads do not submit work to this pool. Initialize
+ * it only for clients that explicitly request pooled workers.
  * ======================================================================= */
 
 static mapanare_thread_pool_t mn_global_pool;
@@ -636,8 +635,17 @@ static void *agent_thread_fn(void *arg) {
 
             /* Send output if handler produced one */
             if (out_msg != NULL) {
-                mapanare_ring_push(&agent->outbox, out_msg);
-                mapanare_sem_post(&agent->outbox_ready);
+                /* Keep the reply until a consumer makes room, or shutdown
+                 * transfers it to the same destructor used for queued mail. */
+                while (mapanare_ring_push(&agent->outbox, out_msg) != 0) {
+                    if (!atomic_load_i32(&agent->running)) {
+                        if (agent->message_dtor) agent->message_dtor(out_msg);
+                        out_msg = NULL;
+                        break;
+                    }
+                    mapanare_sleep_ms(1);
+                }
+                if (out_msg) mapanare_sem_post(&agent->outbox_ready);
             }
         } else {
             /* No message — wait on semaphore instead of polling */
@@ -707,10 +715,12 @@ MAPANARE_EXPORT int mapanare_agent_init(mapanare_agent_t *agent, const char *nam
     return 0;
 }
 
-MAPANARE_EXPORT int mapanare_agent_spawn(mapanare_agent_t *agent) {
-    /* Ensure the global thread pool is initialized on first agent spawn */
-    mapanare_ensure_pool();
+MAPANARE_EXPORT void mapanare_agent_set_message_dtor(mapanare_agent_t *agent,
+                                                    void (*dtor)(void *)) {
+    agent->message_dtor = dtor;
+}
 
+MAPANARE_EXPORT int mapanare_agent_spawn(mapanare_agent_t *agent) {
     atomic_store_i32(&agent->running, 1);
     int rc = mapanare_thread_create(&agent->thread, agent_thread_fn, agent);
     if (rc == 0) {
@@ -731,22 +741,13 @@ MAPANARE_EXPORT int mapanare_agent_send(mapanare_agent_t *agent, void *msg) {
      * the MPSC side of the ring (the ring itself is still lock-free on
      * the consumer side, which remains single-threaded). */
     mapanare_mutex_lock(&agent->inbox_producer_lock);
-    /* v4.150.0 (E6-A): snapshot ring emptiness before push. If the ring
-     * was non-empty, the worker is either dispatching or about to loop
-     * back to ring_pop — it will find our new item without a wake.
-     * Only post the semaphore when the ring was empty, meaning the
-     * worker is (or is about to be) parked in sem_wait. Safe because:
-     * (1) single-consumer ring — worker always retries ring_pop after
-     * dispatch before sem_wait, so it can't miss a pushed item;
-     * (2) spurious wakes are harmless — worker re-checks ring_pop. */
-    int was_empty = mapanare_ring_is_empty(&agent->inbox);
     int rc = mapanare_ring_push(&agent->inbox, msg);
     mapanare_mutex_unlock(&agent->inbox_producer_lock);
     if (rc == 0) {
         mapanare_bp_increment(&agent->bp);
-        if (was_empty) {
-            mapanare_sem_post(&agent->inbox_ready);
-        }
+        /* The consumer may empty the ring and park between a producer's
+         * emptiness check and the push. Always notify after publishing. */
+        mapanare_sem_post(&agent->inbox_ready);
         trace_emit(MAPANARE_TRACE_SEND, agent, msg, 0);
     }
     return rc;
@@ -873,11 +874,343 @@ MAPANARE_EXPORT int mapanare_agent_recv_blocking(mapanare_agent_t *agent, void *
     }
 }
 
+/* The worker owns one envelope from successful enqueue through receive.
+ * The discriminant follows the current payload, including during shutdown. */
+typedef struct {
+    int64_t size;
+    union { MnString str; int64_t i; double f; } value;
+} worker_message_t;
+
+typedef struct {
+    mapanare_worker_fn handler;
+    int64_t result_size;
+    /* Only the owning function sends and receives. The worker thread
+     * accesses the immutable handler and result_size fields only. */
+    uint32_t outstanding;
+} worker_context_t;
+
+enum { WORKER_CAPACITY = 256 };
+
+static void worker_error(const char *reason) {
+    fprintf(stderr, "mapanare: agent %s\n", reason);
+    exit(EXIT_FAILURE);
+}
+
+static void worker_message_destroy(void *ptr) {
+    worker_message_t *msg = ptr;
+    if (msg->size == -1) __mn_str_free_v(msg->value.str);
+    free(msg);
+}
+
+static int worker_dispatch(void *ctx, void *ptr, void **out) {
+    worker_context_t *worker = ctx;
+    worker_message_t *msg = ptr;
+    int is_string = msg->size == -1;
+    MnString input = {0};
+    if (is_string) input = msg->value.str;
+    worker->handler(&msg->value);
+    msg->size = worker->result_size;
+    if (is_string && (msg->size != -1 || msg->value.str.data != input.data))
+        __mn_str_free_v(input);
+    *out = msg;
+    return 0;
+}
+
+MAPANARE_EXPORT mapanare_agent_t *mapanare_agent_new_worker(mapanare_worker_fn handler,
+                                                           int64_t result_size) {
+    if (!handler || (result_size != -1 && result_size != 1 && result_size != 8))
+        worker_error("invalid handler signature");
+    worker_context_t *worker = malloc(sizeof(*worker));
+    if (!worker) worker_error("allocation failed");
+    worker->handler = handler;
+    worker->result_size = result_size;
+    worker->outstanding = 0;
+    mapanare_agent_t *agent = mapanare_agent_new("worker", worker_dispatch, worker,
+                                                 WORKER_CAPACITY, WORKER_CAPACITY);
+    if (!agent) {
+        free(worker);
+        worker_error("initialization failed");
+    }
+    agent->message_dtor = worker_message_destroy;
+    return agent;
+}
+
+MAPANARE_EXPORT void mapanare_agent_close(mapanare_agent_t *agent) {
+    if (!agent) return;
+    void *ctx = agent->agent_data;
+    mapanare_agent_destroy(agent);
+    free(ctx);
+    free(agent);
+}
+
+MAPANARE_EXPORT void mapanare_agent_spawn_worker(mapanare_agent_t *agent) {
+    if (mapanare_agent_spawn(agent) != 0) {
+        mapanare_agent_close(agent);
+        worker_error("thread creation failed");
+    }
+}
+
+MAPANARE_EXPORT void mapanare_agent_send_copy(mapanare_agent_t *agent,
+                                             const void *value, int64_t size) {
+    if (size != -1 && size != 1 && size != 8) worker_error("invalid input size");
+    worker_context_t *worker = agent->agent_data;
+    if (worker->outstanding >= WORKER_CAPACITY) worker_error("too many pending replies");
+    worker_message_t *msg = calloc(1, sizeof(*msg));
+    if (!msg) worker_error("message allocation failed");
+    msg->size = size;
+    if (size == -1) msg->value.str = __mn_str_copy(*(const MnString *)value);
+    else memcpy(&msg->value, value, (size_t)size);
+    if (mapanare_agent_send(agent, msg) != 0) {
+        worker_message_destroy(msg);
+        worker_error("inbox full");
+    }
+    worker->outstanding++;
+}
+
+MAPANARE_EXPORT void mapanare_agent_recv_blocking_copy(mapanare_agent_t *agent,
+                                                       void *dest, int64_t size) {
+    worker_context_t *worker = agent->agent_data;
+    if (!worker->outstanding) worker_error("sync without a pending reply");
+    void *ptr = NULL;
+    if (mapanare_agent_recv_blocking(agent, &ptr) != 0) worker_error("stopped before reply");
+    worker->outstanding--;
+    worker_message_t *msg = ptr;
+    if (size != msg->size) worker_error("reply type mismatch");
+    /* Transfer a string's allocation to the receiving compiler's drop slot. */
+    memcpy(dest, &msg->value, size == -1 ? sizeof(MnString) : (size_t)size);
+    free(msg);
+}
+
 MAPANARE_EXPORT void mapanare_agent_set_restart_policy(mapanare_agent_t *agent,
                                                         mapanare_restart_policy_t policy,
                                                         int32_t max_restarts) {
     agent->restart_policy = policy;
     agent->max_restarts = max_restarts;
+}
+
+/* -----------------------------------------------------------------------
+ * Agents as compiled code uses them. One lock guards everything below it in
+ * the struct; `state` belongs to the agent's thread.
+ * ----------------------------------------------------------------------- */
+
+typedef struct MnAgent {
+    const char       *name;
+    MnAgentStepFn     step;
+    MnAgentStopFn     on_stop;
+    void             *state;
+    mapanare_thread_t thread;
+
+    mapanare_mutex_t  lock;
+    mapanare_cond_t   work;      /* a message arrived, or the agent must stop */
+    mapanare_cond_t   progress;  /* room in the queue, a reply, or it ended   */
+    void             *queue[MAPANARE_DEFAULT_AGENT_QUEUE];
+    int64_t           queue_head, queue_len;
+    void            **replies;
+    int64_t           reply_head, reply_len, reply_cap;
+    int               closing;   /* no handles left: finish the queue, then end */
+    int               stopping;  /* accept and start no more messages */
+    int               ended;     /* the thread is past its last use of the agent */
+    int               joined;
+    int               orphaned;  /* the thread dropped the last handle itself */
+} MnAgent;
+
+/* Waits are bounded only because the wrapper needs a limit; callers loop. */
+#define MN_AGENT_WAIT_MS 60000
+
+static _Thread_local MnAgent *mn_agent_self = NULL;
+
+static void mn_agent_fail(const MnAgent *agent, const char *what) {
+    fflush(stdout);
+    fprintf(stderr, "mapanare: agent %s %s\n", agent->name, what);
+    exit(1);
+}
+
+static void *mn_agent_dequeue(MnAgent *agent) {
+    void *message = agent->queue[agent->queue_head];
+    agent->queue_head = (agent->queue_head + 1) % MAPANARE_DEFAULT_AGENT_QUEUE;
+    agent->queue_len--;
+    return message;
+}
+
+static void mn_agent_push_reply(MnAgent *agent, void *reply) {
+    if (agent->reply_len == agent->reply_cap) {
+        int64_t cap = agent->reply_cap ? agent->reply_cap * 2 : 16;
+        void **grown = (void **)__mn_alloc(cap * (int64_t)sizeof(void *));
+        for (int64_t i = 0; i < agent->reply_len; i++)
+            grown[i] = agent->replies[(agent->reply_head + i) % agent->reply_cap];
+        if (agent->replies) __mn_free(agent->replies);
+        agent->replies = grown;
+        agent->reply_head = 0;
+        agent->reply_cap = cap;
+    }
+    agent->replies[(agent->reply_head + agent->reply_len++) % agent->reply_cap] = reply;
+}
+
+static void mn_agent_free(MnAgent *agent) {
+    for (; agent->reply_len > 0; agent->reply_len--) {
+        __mn_box_release(agent->replies[agent->reply_head]);
+        agent->reply_head = (agent->reply_head + 1) % agent->reply_cap;
+    }
+    if (agent->replies) __mn_free(agent->replies);
+    mapanare_cond_destroy(&agent->work);
+    mapanare_cond_destroy(&agent->progress);
+    mapanare_mutex_destroy(&agent->lock);
+    __mn_free(agent);
+}
+
+static void mn_agent_run(MnAgent *agent) {
+    mn_agent_self = agent;
+    mapanare_mutex_lock(&agent->lock);
+    for (;;) {
+        while (!agent->stopping && !agent->closing && agent->queue_len == 0)
+            mapanare_cond_wait_ms(&agent->work, &agent->lock, MN_AGENT_WAIT_MS);
+        if (agent->stopping || agent->queue_len == 0) break;
+        void *message = mn_agent_dequeue(agent);
+        mapanare_cond_broadcast(&agent->progress);
+        mapanare_mutex_unlock(&agent->lock);
+
+        void *reply = agent->step(agent->state, message);
+        __mn_box_release(message);
+
+        mapanare_mutex_lock(&agent->lock);
+        if (reply) {
+            mn_agent_push_reply(agent, reply);
+            mapanare_cond_broadcast(&agent->progress);
+        }
+    }
+    mapanare_mutex_unlock(&agent->lock);
+
+    if (agent->on_stop) agent->on_stop(agent->state);
+    __mn_box_release(agent->state);
+
+    mapanare_mutex_lock(&agent->lock);
+    agent->ended = 1;
+    int orphaned = agent->orphaned;
+    mapanare_cond_broadcast(&agent->progress);
+    mapanare_mutex_unlock(&agent->lock);
+    if (orphaned) mn_agent_free(agent);
+}
+
+#ifdef _WIN32
+static DWORD WINAPI mn_agent_thread(LPVOID arg) {
+    mn_agent_run((MnAgent *)arg);
+    return 0;
+}
+#else
+static void *mn_agent_thread(void *arg) {
+    mn_agent_run((MnAgent *)arg);
+    return NULL;
+}
+#endif
+
+static MnAgent *mn_agent_of(void *box) {
+    return *(MnAgent **)box;
+}
+
+/* Wait for the thread to end, unless this is that thread. */
+static void mn_agent_join(MnAgent *agent) {
+    if (agent == mn_agent_self) return;
+    mapanare_mutex_lock(&agent->lock);
+    while (!agent->ended)
+        mapanare_cond_wait_ms(&agent->progress, &agent->lock, MN_AGENT_WAIT_MS);
+    int join = !agent->joined;
+    agent->joined = 1;
+    mapanare_mutex_unlock(&agent->lock);
+    if (join) mapanare_thread_join(agent->thread);
+}
+
+static void mn_agent_drop(void *box) {
+    MnAgent *agent = mn_agent_of(box);
+    mapanare_mutex_lock(&agent->lock);
+    agent->closing = 1;
+    mapanare_cond_broadcast(&agent->work);
+    mapanare_mutex_unlock(&agent->lock);
+    if (agent == mn_agent_self) {
+        /* The thread cannot join itself, so it frees the agent as it ends. */
+        mapanare_thread_detach(agent->thread);
+        agent->orphaned = 1;
+        return;
+    }
+    mn_agent_join(agent);
+    mn_agent_free(agent);
+}
+
+MN_EXPORT void *__mn_agent_start(const char *name, MnAgentStepFn step,
+                                 MnAgentStopFn on_stop, void *state) {
+    MnAgent *agent = (MnAgent *)__mn_alloc((int64_t)sizeof(MnAgent));
+    memset(agent, 0, sizeof(*agent));
+    agent->name = name;
+    agent->step = step;
+    agent->on_stop = on_stop;
+    agent->state = state;
+    __mn_box_retain(state);
+    mapanare_mutex_init(&agent->lock);
+    mapanare_cond_init(&agent->work);
+    mapanare_cond_init(&agent->progress);
+    if (mapanare_thread_create(&agent->thread, mn_agent_thread, agent) != 0)
+        mn_agent_fail(agent, "could not start a thread");
+    void *box = __mn_box_new((int64_t)sizeof(MnAgent *), mn_agent_drop);
+    *(MnAgent **)box = agent;
+    return box;
+}
+
+MN_EXPORT int64_t __mn_agent_put(void *box, void *message, int64_t wait) {
+    MnAgent *agent = mn_agent_of(box);
+    mapanare_mutex_lock(&agent->lock);
+    while (wait && !agent->stopping && agent->queue_len == MAPANARE_DEFAULT_AGENT_QUEUE) {
+        if (agent == mn_agent_self) mn_agent_fail(agent, "filled its own queue");
+        mapanare_cond_wait_ms(&agent->progress, &agent->lock, MN_AGENT_WAIT_MS);
+    }
+    int stopped = agent->stopping;
+    int64_t queued = !stopped && agent->queue_len < MAPANARE_DEFAULT_AGENT_QUEUE;
+    if (queued) {
+        __mn_box_retain(message);
+        agent->queue[(agent->queue_head + agent->queue_len++) % MAPANARE_DEFAULT_AGENT_QUEUE] =
+            message;
+        mapanare_cond_signal(&agent->work);
+    }
+    mapanare_mutex_unlock(&agent->lock);
+    if (wait && stopped) mn_agent_fail(agent, "was sent a message after it stopped");
+    return queued;
+}
+
+MN_EXPORT void *__mn_agent_take(void *box, int64_t timeout_ms) {
+    MnAgent *agent = mn_agent_of(box);
+    int64_t deadline = timeout_ms < 0 ? 0 : mapanare_time_us() / 1000 + timeout_ms;
+    void *reply = NULL;
+    mapanare_mutex_lock(&agent->lock);
+    while (agent->reply_len == 0 && !agent->ended) {
+        int64_t left = MN_AGENT_WAIT_MS;
+        if (timeout_ms >= 0) {
+            left = deadline - mapanare_time_us() / 1000;
+            if (left <= 0) break;
+            if (left > MN_AGENT_WAIT_MS) left = MN_AGENT_WAIT_MS;
+        }
+        mapanare_cond_wait_ms(&agent->progress, &agent->lock, (int)left);
+    }
+    if (agent->reply_len > 0) {
+        reply = agent->replies[agent->reply_head];
+        agent->reply_head = (agent->reply_head + 1) % agent->reply_cap;
+        agent->reply_len--;
+    }
+    mapanare_mutex_unlock(&agent->lock);
+    if (!reply && timeout_ms < 0) mn_agent_fail(agent, "stopped without a reply");
+    return reply;
+}
+
+MN_EXPORT void __mn_agent_halt(void *box) {
+    MnAgent *agent = mn_agent_of(box);
+    void *dropped[MAPANARE_DEFAULT_AGENT_QUEUE];
+    int64_t count = 0;
+    mapanare_mutex_lock(&agent->lock);
+    agent->stopping = 1;
+    while (agent->queue_len > 0) dropped[count++] = mn_agent_dequeue(agent);
+    mapanare_cond_broadcast(&agent->work);
+    mapanare_cond_broadcast(&agent->progress);
+    mapanare_mutex_unlock(&agent->lock);
+    /* Outside the lock: a message can hold the last handle to another agent. */
+    for (int64_t i = 0; i < count; i++) __mn_box_release(dropped[i]);
+    mn_agent_join(agent);
 }
 
 /* -----------------------------------------------------------------------
@@ -2256,7 +2589,8 @@ static void *mn_async_file_read_thread(void *arg) {
 }
 
 MN_EXPORT void *__mn_file_read_async(MnString path) {
-    /* Allocate a Future {i8 state, ptr payload}.
+    /* Allocate a Future {i8 state, ptr payload, ptr coroutine}. The NULL
+     * coroutine tells the awaiting side that C code completes this one.
      *
      * v4.113.0 (docket #11): calloc / malloc / pthread_create all
      * check on the happy path; each failure mode gets a specific
@@ -2265,11 +2599,11 @@ MN_EXPORT void *__mn_file_read_async(MnString path) {
      * produced either a SIGSEGV (from dereferencing NULL future /
      * ctx) or a silent hang (detached thread never started, Future
      * state byte never set to Ready). */
-    void *future = calloc(1, 16);  /* 16 bytes = {i8, padding[7], ptr} */
+    void *future = calloc(1, 8 + 2 * sizeof(void *));
     if (!future) {
         fprintf(stderr,
                 "mapanare: async runtime: cannot start file_read_async "
-                "— out of memory allocating Future (16 bytes).\n");
+                "— out of memory allocating Future.\n");
         exit(1);
     }
 

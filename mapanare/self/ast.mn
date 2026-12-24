@@ -21,10 +21,16 @@ struct ASTNode:
 struct Program:
     span: Span
     definitions: List<Definition>
+    // Where each definition was written; empty for a generated program.
+    origins: List<SourcePos>
+
+struct SourcePos:
+    file: String
+    span: Span
 
 fn make_span(line: Int, column: Int, end_line: Int, end_column: Int) -> Span = new Span { line: line, column: column, end_line: end_line, end_column: end_column }
 
-fn start(defs: List<Definition>) -> Program = new Program { span: make_span(1, 0, 1, 0), definitions: defs }
+fn start(defs: List<Definition>) -> Program = new Program { span: make_span(1, 0, 1, 0), definitions: defs, origins: [] }
 
 // ---------------------------------------------------------------------------
 // Type annotations
@@ -77,7 +83,8 @@ struct IndexItem:
 
 enum Expr:
     IntLit(Int)
-    FloatLit(Float)
+    // Kept as written, so that no digit is lost on the way to the output.
+    FloatLit(String)
     StringLit(String)
     CharLit(String)
     BoolLit(Bool)
@@ -151,8 +158,6 @@ enum Stmt:
     Continue
     Pass
     Assert(Expr, Option<String>)
-    SignalDecl(String, Bool, Option<TypeExpr>, Expr, Bool)
-    StreamDecl(String, Option<TypeExpr>, Expr)
     // v5.20.1 Te.5.F.D — `let Point { x, y } = expr`. Outer `mutable`
     // applies to every bound name without its own `mut`. The pattern's
     // shape matches Python's StructPattern; nested patterns supported.
@@ -167,6 +172,8 @@ enum Stmt:
 struct Block:
     span: Span
     stmts: List<Stmt>
+    // Where each statement starts; empty for a generated block.
+    starts: List<Span>
 
 // ---------------------------------------------------------------------------
 // Patterns (for match)
@@ -239,6 +246,15 @@ struct FnDefData:
     return_type: Option<TypeExpr>
     body: Block
     decorators: List<Decorator>
+    // Names that mean something else in the module this was written in.
+    aliases: List<Alias>
+
+// Two modules may each have a function or constant of the same name. The
+// compiler renames one of them, and the module it belongs to keeps an alias.
+// Imported modules and what they offer are aliases too: "module::name".
+struct Alias:
+    name: String
+    target: String
 
 struct AgentInput:
     span: Span
@@ -332,9 +348,9 @@ fn make_string_type() -> TypeExpr = TypeExpr::Named("String")
 
 fn new_span(line: Int, col: Int, end_line: Int, end_col: Int) -> Span = new Span { line: line, column: col, end_line: end_line, end_column: end_col }
 
-fn new_block(span: Span, stmts: List<Stmt>) -> Block = new Block { span: span, stmts: stmts }
+fn new_block(span: Span, stmts: List<Stmt>) -> Block = new Block { span: span, stmts: stmts, starts: [] }
 
-fn new_fn_def_data(span: Span, name: String, public: Bool, type_params: List<String>, params: List<Param>, return_type: Option<TypeExpr>, body: Block, decorators: List<Decorator>) -> FnDefData = new FnDefData { span: span, name: name, public: public, type_params: type_params, params: params, return_type: return_type, body: body, decorators: decorators }
+fn new_fn_def_data(span: Span, name: String, public: Bool, type_params: List<String>, params: List<Param>, return_type: Option<TypeExpr>, body: Block, decorators: List<Decorator>) -> FnDefData = new FnDefData { span: span, name: name, public: public, type_params: type_params, params: params, return_type: return_type, body: body, decorators: decorators, aliases: [] }
 
 // ---------------------------------------------------------------------------
 // String-tagged dispatch: kind functions + field accessors
@@ -403,8 +419,8 @@ pub fn expr_interp_parts(e: Expr) -> List<Expr>:
 // Literal accessors
 pub fn expr_int_val(e: Expr) -> Int:
     match e { IntLit(n) => return n, _ => return 0 }
-pub fn expr_float_val(e: Expr) -> Float:
-    match e { FloatLit(f) => return f, _ => return 0.0 }
+pub fn expr_float_text(e: Expr) -> String:
+    match e { FloatLit(text) => return text, _ => return "0.0" }
 pub fn expr_string_val(e: Expr) -> String:
     match e { StringLit(s) => return s, _ => return "" }
 pub fn expr_char_val(e: Expr) -> String:
@@ -643,8 +659,6 @@ pub fn stmt_kind(s: Stmt) -> String:
         Continue => return "continue"
         Pass => return "pass"
         Assert(_, _) => return "assert"
-        SignalDecl(_, _, _, _, _) => return "signal_decl"
-        StreamDecl(_, _, _) => return "stream_decl"
         LetDestructure(_, _, _, _) => return "let_destructure"
         LetElse(_, _, _) => return "let_else"
         WhileLet(_, _, _) => return "while_let"
@@ -675,22 +689,6 @@ pub fn stmt_assert_expr(s: Stmt) -> Expr:
     match s { Assert(e, _) => return e, _ => return Expr::NoneLit }
 pub fn stmt_assert_msg(s: Stmt) -> Option<String>:
     match s { Assert(_, m) => return m, _ => return none }
-pub fn stmt_signal_name(s: Stmt) -> String:
-    match s { SignalDecl(n, _, _, _, _) => return n, _ => return "" }
-pub fn stmt_signal_mutable(s: Stmt) -> Bool:
-    match s { SignalDecl(_, m, _, _, _) => return m, _ => return false }
-pub fn stmt_signal_type(s: Stmt) -> Option<TypeExpr>:
-    match s { SignalDecl(_, _, t, _, _) => return t, _ => return none }
-pub fn stmt_signal_value(s: Stmt) -> Expr:
-    match s { SignalDecl(_, _, _, v, _) => return v, _ => return Expr::NoneLit }
-pub fn stmt_signal_computed(s: Stmt) -> Bool:
-    match s { SignalDecl(_, _, _, _, c) => return c, _ => return false }
-pub fn stmt_stream_name(s: Stmt) -> String:
-    match s { StreamDecl(n, _, _) => return n, _ => return "" }
-pub fn stmt_stream_type(s: Stmt) -> Option<TypeExpr>:
-    match s { StreamDecl(_, t, _) => return t, _ => return none }
-pub fn stmt_stream_value(s: Stmt) -> Expr:
-    match s { StreamDecl(_, _, v) => return v, _ => return Expr::NoneLit }
 
 // v5.20.1 Te.5.F.D — LetDestructure accessors
 pub fn stmt_letdest_pattern(s: Stmt) -> StructPattern:
@@ -719,6 +717,16 @@ pub fn stmt_whilelet_scrutinee(s: Stmt) -> Expr:
     match s { WhileLet(_, e, _) => return e, _ => return Expr::NoneLit }
 pub fn stmt_whilelet_body(s: Stmt) -> Block:
     match s { WhileLet(_, _, b) => return b, _ => let st: List<Stmt> = []; return new_block(make_span(0,0,0,0), st) }
+
+// Type of a plain literal, or "" for any other expression.
+pub fn literal_type_name(e: Expr) -> String:
+    let kind: String = expr_kind(e)
+    if kind == "int_lit": return "Int"
+    if kind == "float_lit": return "Float"
+    if kind == "bool_lit": return "Bool"
+    if kind == "string_lit" || kind == "interp_string": return "String"
+    if kind == "unary": return literal_type_name(expr_unary_operand(e))
+    return ""
 
 // ---- Definition kind + accessors ------------------------------------------
 

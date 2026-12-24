@@ -39,7 +39,15 @@ from mapanare.semantic import SemanticErrors, check_or_raise
 from mapanare.targets import get_target, host_target_name, list_targets
 
 _VERSION_FILE = Path(__file__).resolve().parent.parent / "VERSION"
-__version__ = _VERSION_FILE.read_text().strip() if _VERSION_FILE.exists() else "unknown"
+if _VERSION_FILE.exists():
+    __version__ = _VERSION_FILE.read_text().strip()
+else:
+    from importlib.metadata import PackageNotFoundError, version
+
+    try:
+        __version__ = version("mapanare")
+    except PackageNotFoundError:
+        __version__ = "unknown"
 
 
 # v5.31.0 Bn.1: subcommands that don't compile or execute Mapanare code never
@@ -258,8 +266,8 @@ def _is_release_install() -> bool:
 
     Primary signal: ``MAPANARE_RELEASE=1`` env var (set by the PyInstaller
     entry and SDK launchers). Fallback: dev clones have ``pyproject.toml`` and
-    a ``.git`` directory at the repo root (parent of ``mapanare/``); release
-    installs do not.
+    ``.git`` at the repo root (parent of ``mapanare/``); release installs do
+    not. ``.git`` is a file rather than a directory in a git worktree.
     """
     if os.environ.get("MAPANARE_RELEASE") == "1":
         return True
@@ -267,7 +275,7 @@ def _is_release_install() -> bool:
     repo_root_candidate = pkg_dir.parent
     return not (
         (repo_root_candidate / "pyproject.toml").exists()
-        and (repo_root_candidate / ".git").is_dir()
+        and (repo_root_candidate / ".git").exists()
     )
 
 
@@ -409,20 +417,30 @@ def _compile_to_llvm_ir(
     ast = parse(source, filename=filename)
 
     from mapanare.ast_nodes import FnDef, ImportDef
+    from mapanare.types import program_function_name
 
     if ffi_mode:
         for defn in ast.definitions:
             if isinstance(defn, FnDef) and defn.name != "main" and not defn.name.startswith("_"):
                 defn.public = True
 
+    def with_exports(ir: str) -> str:
+        """Give the functions that the compiler renamed the names that callers use."""
+        names = [d.name for d in ast.definitions if isinstance(d, FnDef) and d.public]
+        renamed = [(n, own) for n in names if (own := program_function_name(n)) != n]
+        aliases = [f"@{n} = alias void (), ptr @{own}\n" for n, own in renamed]
+        return ir + "\n" + "".join(aliases) if ffi_mode and aliases else ir
+
     has_imports = any(isinstance(d, ImportDef) for d in ast.definitions)
     if has_imports:
         from mapanare.multi_module import compile_multi_module_mir
 
-        return compile_multi_module_mir(
+        ir = compile_multi_module_mir(
             root_source=source,
             root_file=filename,
-            root_program=ast if ffi_mode else None,
+            # Reuse the parsed root for normal builds as well as FFI builds.
+            # Imported modules still go through the current resolver.
+            root_program=ast,
             opt_level=opt_level.value,
             target_name=target_name,
             debug=debug,
@@ -430,6 +448,7 @@ def _compile_to_llvm_ir(
             no_verify=no_verify,
             resolver=resolver,
         )
+        return with_exports(ir)
     if not skip_check:
         check_or_raise(ast, filename=filename, resolver=resolver, werror=werror)
 
@@ -459,7 +478,7 @@ def _compile_to_llvm_ir(
         data_layout=target.data_layout,
         debug=debug,
     )
-    return emitter.emit(mir_module)
+    return with_exports(emitter.emit(mir_module))
 
 
 def _compile_multi_module_text(
@@ -1168,7 +1187,6 @@ def cmd_build(args: argparse.Namespace) -> None:
             c_path_tmp = c_file.name
 
         runtime_dir = _runtime_native_dir()
-        runtime_c = os.path.join(runtime_dir, "mapanare_core.c")
         try:
             gcc_cmd = [
                 host_tc.compiler,
@@ -1191,9 +1209,6 @@ def cmd_build(args: argparse.Namespace) -> None:
                     file=sys.stderr,
                 )
                 sys.exit(1)
-            # Stash runtime path on host_tc so the link step below folds it in.
-            # (pre-built archive wins if present, else we link mapanare_core.c fresh.)
-            args._cbackend_runtime_c = runtime_c
         finally:
             os.unlink(c_path_tmp)
 
@@ -1287,39 +1302,15 @@ def cmd_build(args: argparse.Namespace) -> None:
             )
     else:
         # Host compilation: find runtime archive for linking
-        rt_flags_unix: list[str] = []
         rt_flags_msvc: list[str] = []
 
-        # Prefer the toolchain's shipped runtime archive (CI builds one per
-        # platform). Fall back to the in-tree libmapanare_rt.a only on non-
-        # Windows — the checked-in archive is ELF x86_64 and unusable from
-        # MinGW on Windows.
-        rt_archive: str | None = None
-        if host_tc and host_tc.rt_archive and os.path.isfile(host_tc.rt_archive):
-            rt_archive = host_tc.rt_archive
-        elif os.name != "nt":
-            cand = os.path.join(_runtime_native_dir(), "libmapanare_rt.a")
-            if os.path.isfile(cand):
-                rt_archive = cand
-
-        rt_flags_unix = [rt_archive] if rt_archive else []
-        # C-backend fallback path: if no pre-built archive, compile & link
-        # mapanare_core.c alongside the user's object file.
-        cbackend_rt = getattr(args, "_cbackend_runtime_c", None)
-        if not rt_archive and cbackend_rt and os.path.isfile(cbackend_rt):
-            rt_flags_unix = [cbackend_rt]
+        rt_flags_unix = _runtime_link_inputs(
+            _runtime_native_dir(), host_tc.rt_archive if host_tc else None
+        )
         if host_tc is None or host_tc.needs_libm_flag:
             rt_flags_unix.append("-lm")
         if host_tc is None or host_tc.needs_pthread_flag:
             rt_flags_unix.append("-lpthread")
-        # The runtime archive bundles mapanare_metal.o on Darwin (per
-        # the v5.8.8 Da.2 Makefile fix); that .o calls into the Metal /
-        # Foundation Objective-C runtimes. Without these frameworks the
-        # link fails with `Undefined symbols for architecture arm64:
-        # _MTLCreateSystemDefaultDevice` etc.
-        if sys.platform == "darwin" and rt_archive:
-            rt_flags_unix += ["-framework", "Metal", "-framework", "Foundation", "-fobjc-arc"]
-
         host_env = invocation_env(host_tc) if host_tc else None
 
         # Preferred compilers: use the detected toolchain first, then common fallbacks.
@@ -1335,21 +1326,9 @@ def cmd_build(args: argparse.Namespace) -> None:
 
         import shutil
 
-        # When the C-backend fallback kicked in, mapanare_core.c is added to
-        # the link line and needs the runtime include path.
-        extra_include: list[str] = []
-        if cbackend_rt:
-            extra_include = [f"-I{_runtime_native_dir()}"]
-
         attempts: list[list[str]] = []
         for linker in preferred:
-            attempts.append(
-                [linker]
-                + extra_include
-                + [obj_path, "-o", out_path]
-                + rt_flags_unix
-                + link_flags_unix
-            )
+            attempts.append([linker, obj_path, "-o", out_path] + rt_flags_unix + link_flags_unix)
         # MSVC path: only consider when a real MSVC toolchain is on PATH
         # (detected via cl.exe). Skipping otherwise avoids collisions with
         # Git Bash's coreutils `link.exe`, which accepts unrelated flags.
@@ -1501,6 +1480,26 @@ def _runtime_native_dir() -> str:
     return os.path.join("runtime", "native")
 
 
+def _runtime_link_inputs(runtime_dir: str, archive: str | None) -> list[str]:
+    """Use the same native core and scheduler for both run and host build."""
+    if not archive or not os.path.isfile(archive):
+        # A Windows checkout can share an ELF archive with WSL. Only use
+        # the archive selected by the Windows toolchain on that platform.
+        local = os.path.join(runtime_dir, "libmapanare_rt.a")
+        archive = local if os.name != "nt" and os.path.isfile(local) else None
+    if archive:
+        flags = [archive]
+        if sys.platform == "darwin":
+            # The archive includes the Objective-C Metal implementation.
+            flags += ["-framework", "Metal", "-framework", "Foundation", "-fobjc-arc"]
+        return flags
+    return [
+        f"-I{runtime_dir}",
+        os.path.join(runtime_dir, "mapanare_core.c"),
+        os.path.join(runtime_dir, "mapanare_runtime.c"),
+    ]
+
+
 def _run_c_source(c_source: str, source_file: str) -> None:
     """Compile C source with a C compiler and run the resulting binary."""
     import tempfile
@@ -1513,7 +1512,6 @@ def _run_c_source(c_source: str, source_file: str) -> None:
 
     # Find runtime headers + source
     runtime_dir = _runtime_native_dir()
-    runtime_c = os.path.join(runtime_dir, "mapanare_core.c")
 
     tc = detect_toolchain()
     if tc is None:
@@ -1538,12 +1536,7 @@ def _run_c_source(c_source: str, source_file: str) -> None:
             f"-I{runtime_dir}",
             c_path,
         ]
-        # Prefer pre-built runtime archive when the bundle shipped one;
-        # otherwise compile mapanare_core.c from source alongside the user program.
-        if tc.rt_archive:
-            cmd.append(tc.rt_archive)
-        else:
-            cmd.append(runtime_c)
+        cmd.extend(_runtime_link_inputs(runtime_dir, tc.rt_archive))
         cmd += ["-o", bin_path]
         if tc.needs_libm_flag:
             cmd.append("-lm")
@@ -1989,6 +1982,9 @@ def cmd_transpile(args: argparse.Namespace) -> None:
         source = f.read()
 
     ext = os.path.splitext(path)[1].lower()
+    if ext not in (".py", ".php"):
+        print(f"error: cannot translate '{ext}' files (supported: .py, .php)", file=sys.stderr)
+        sys.exit(1)
     try:
         if ext == ".php":
             from mapanare.from_php import translate_to_mn
@@ -2199,6 +2195,10 @@ def build_parser() -> argparse.ArgumentParser:
     )
     _add_resolver_args(p_check)
     p_check.set_defaults(func=cmd_check)
+
+    from mapanare.proof_cli import add_proof_commands
+
+    add_proof_commands(subparsers)
 
     # run
     p_run = subparsers.add_parser("run", help="Compile and run .mn source")

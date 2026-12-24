@@ -1,7 +1,7 @@
 """Identify private range temporaries whose cleanup cannot invalidate an alias."""
 
 from mapanare.map_liveness import _uses
-from mapanare.mir import Call, MIRFunction, Value
+from mapanare.mir import Call, Instruction, MIRFunction, Value
 from mapanare.types import TypeKind
 
 
@@ -17,6 +17,7 @@ def private_range_results(fn: MIRFunction) -> set[str]:
             definitions[dest.name] = definitions.get(dest.name, 0) + 1
     parameters = {p.name for p in fn.params}
     safe: set[str] = set()
+    users: dict[str, list[Instruction]] | None = None
     for inst in instructions:
         if not (
             isinstance(inst, Call)
@@ -29,7 +30,12 @@ def private_range_results(fn: MIRFunction) -> set[str]:
         name = inst.dest.name
         if name in parameters or definitions[name] != 1:
             continue
-        uses = [use for use in instructions if name in _uses(use)]
+        if users is None:
+            users = {}
+            for use in instructions:
+                for used in _uses(use):
+                    users.setdefault(used, []).append(use)
+        uses = users.get(name, [])
         if (
             all(
                 isinstance(use, Call)

@@ -23,7 +23,7 @@ output).
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields
 from enum import Enum, auto
 from typing import Any
 
@@ -233,6 +233,11 @@ class Copy(Instruction):
 
     dest: Value = field(default_factory=Value)
     src: Value = field(default_factory=Value)
+    # `dest` is one level of a place. Changes to it are stored back into the
+    # value that `src` was read from.
+    level: bool = False
+    # `src` can change while `dest` is in use, so `dest` must not stand for it.
+    share: bool = False
 
 
 @dataclass(slots=True)
@@ -300,6 +305,11 @@ class FieldSet(Instruction):
     obj: Value = field(default_factory=Value)
     field_name: str = ""
     val: Value = field(default_factory=Value)
+    # `val` was read from this field and then changed, so it already holds the
+    # field's reference.
+    writeback: bool = False
+    # `val` is a changed level of a place, not a new value for the field.
+    level: bool = False
 
     @property
     def has_side_effects(self) -> bool:
@@ -337,6 +347,7 @@ class IndexGet(Instruction):
     dest: Value = field(default_factory=Value)
     obj: Value = field(default_factory=Value)
     index: Value = field(default_factory=Value)
+    level: bool = False  # as in Copy
 
 
 @dataclass(slots=True)
@@ -346,6 +357,7 @@ class IndexSet(Instruction):
     obj: Value = field(default_factory=Value)
     index: Value = field(default_factory=Value)
     val: Value = field(default_factory=Value)
+    level: bool = False  # as in FieldSet
 
     @property
     def has_side_effects(self) -> bool:
@@ -469,6 +481,7 @@ class Call(Instruction):
     dest: Value = field(default_factory=Value)
     fn_name: str = ""
     args: list[Value] = field(default_factory=list)
+    writes: tuple[int, ...] = ()  # arguments passed by address (see param_writes.py)
 
     @property
     def has_side_effects(self) -> bool:
@@ -678,6 +691,7 @@ class ClosureCall(Instruction):
     dest: Value = field(default_factory=Value)
     closure: Value = field(default_factory=Value)  # The closure {fn_ptr, env_ptr}
     args: list[Value] = field(default_factory=list)
+    writes: tuple[int, ...] = ()  # arguments passed by address (see param_writes.py)
 
     @property
     def has_side_effects(self) -> bool:
@@ -692,6 +706,8 @@ class EnvLoad(Instruction):
     env: Value = field(default_factory=Value)  # The env_ptr
     index: int = 0  # Field index in the environment struct
     val_type: MIRType = field(default_factory=mir_unknown)
+    # Types of all captured values, in order. They decide where each one is.
+    capture_types: list[MIRType] = field(default_factory=list)
 
 
 # --- Strings ---
@@ -831,7 +847,7 @@ class MIRParam:
 
     name: str = ""
     ty: MIRType = field(default_factory=mir_unknown)
-    attrs: set[str] = field(default_factory=set)  # v4.147.0 E3: e.g. {"noalias_ok"}
+    attrs: set[str] = field(default_factory=set)  # e.g. {"noalias_ok"}, {"by_ref"}
 
 
 @dataclass(slots=True)
@@ -892,6 +908,8 @@ class MIRAgentInfo:
     outputs: list[str] = field(default_factory=list)
     state: list[tuple[str, Any]] = field(default_factory=list)  # (name, initial_value)
     method_names: list[str] = field(default_factory=list)  # MIR function names
+    input_types: dict[str, MIRType] = field(default_factory=dict)
+    output_types: dict[str, MIRType] = field(default_factory=dict)
 
 
 @dataclass(slots=True)
@@ -939,6 +957,7 @@ class MIRModule:
     imports: list[tuple[list[str], list[str]]] = field(default_factory=list)  # (path, items)
     trait_names: list[str] = field(default_factory=list)
     consts: list[tuple[str, str, Any]] = field(default_factory=list)  # (name, type_name, value)
+    param_writes_settled: bool = False  # settle_parameter_writes has run
 
     def get_function(self, name: str) -> MIRFunction | None:
         for fn in self.functions:
@@ -977,6 +996,9 @@ def pretty_print_instruction(inst: Instruction) -> str:  # noqa: C901
 
     if isinstance(inst, Copy):
         return f"{inst.dest.name} = copy {inst.src.name}"
+
+    if isinstance(inst, Move):
+        return f"move {inst.value.name}"
 
     if isinstance(inst, Cast):
         return f"{inst.dest.name} = cast {inst.src.name} to {_format_type(inst.target_type)}"
@@ -1173,8 +1195,8 @@ def pretty_print_module(module: MIRModule) -> str:
         parts.append("")
 
     # Structs
-    for name, fields in module.structs.items():
-        field_strs = ", ".join(f"{fn}: {_format_type(ft)}" for fn, ft in fields)
+    for name, struct_fields in module.structs.items():
+        field_strs = ", ".join(f"{fn}: {_format_type(ft)}" for fn, ft in struct_fields)
         parts.append(f"struct {name} {{{field_strs}}}")
 
     # Enums
@@ -1227,6 +1249,48 @@ class VerifyError:
         return f"VerifyError({loc}: {self.message})"
 
 
+_INPUT_FIELDS: dict[type, tuple[str, ...]] = {}
+
+
+def input_fields(inst: Instruction) -> tuple[str, ...]:
+    """The names of the fields of ``inst``, except its result."""
+    names = _INPUT_FIELDS.get(type(inst))
+    if names is None:
+        names = tuple(f.name for f in fields(inst) if f.name != "dest")
+        _INPUT_FIELDS[type(inst)] = names
+    return names
+
+
+def operands(inst: Instruction) -> list[Value]:
+    """Every value that ``inst`` reads."""
+
+    def values(item: Any) -> list[Value]:
+        if isinstance(item, Value):
+            return [item]
+        if isinstance(item, (list, tuple)):
+            return [v for part in item for v in values(part)]
+        return []
+
+    return [value for name in input_fields(inst) for value in values(getattr(inst, name))]
+
+
+def is_defined_value(value: Value) -> bool:
+    """False for the placeholders of a path that gives no value."""
+    return value.name not in ("", "%void", "zeroinitializer")
+
+
+def successors(inst: Instruction) -> list[str]:
+    """The labels of the blocks that a terminator can continue with."""
+    if isinstance(inst, Jump):
+        return [inst.target]
+    if isinstance(inst, Branch):
+        return [inst.true_block, inst.false_block]
+    if isinstance(inst, Switch):
+        default = [inst.default_block] if inst.default_block else []
+        return [label for _, label in inst.cases] + default
+    return []
+
+
 class MIRVerifier:
     """Verifies structural correctness of MIR.
 
@@ -1234,10 +1298,10 @@ class MIRVerifier:
     - Every block has exactly one terminator as its last instruction
     - No terminators in the middle of a block
     - All branch/jump targets reference existing blocks
-    - SSA: every value is defined before use (within dominance scope)
+    - Every value is defined on each path that leads to its use
     - SSA: no value is defined more than once in a function
     - Phi nodes only appear at the start of blocks
-    - Phi incoming labels reference existing blocks
+    - Phi nodes have one input for each block that leads to theirs
     - Functions have at least one block (entry)
     - Entry block is the first block
     """
@@ -1274,6 +1338,77 @@ class MIRVerifier:
 
         for bb in fn.blocks:
             self._verify_block(fn.name, bb, block_labels, all_defs)
+        if not self.errors:
+            self._verify_flow(fn)
+
+    def _verify_flow(self, fn: MIRFunction) -> None:
+        """Check phi inputs and definitions along the edges between blocks."""
+        blocks = {bb.label: bb for bb in fn.blocks}
+        sources: dict[str, set[str]] = {label: set() for label in blocks}
+        for bb in fn.blocks:
+            for target in successors(bb.instructions[-1]):
+                sources[target].add(bb.label)
+        reached = [fn.blocks[0].label]
+        seen = set(reached)
+        for label in reached:
+            for target in successors(blocks[label].instructions[-1]):
+                if target not in seen:
+                    seen.add(target)
+                    reached.append(target)
+
+        defined = {
+            label: {d.name for i in blocks[label].instructions if (d := self._get_dest(i))}
+            for label in reached
+        }
+        params = {p.name for p in fn.params} | {f"%{p.name}" for p in fn.params}
+        everything = params.union(*defined.values())
+        after = {label: everything for label in reached}
+        before = {label: everything for label in reached}
+        before[fn.blocks[0].label] = params
+        changed = True
+        while changed:
+            changed = False
+            for label in reached:
+                known = before[label]
+                for source in sources[label]:
+                    if source in after:
+                        known = known & after[source]
+                result = known | defined[label]
+                if known != before[label] or result != after[label]:
+                    before[label], after[label] = known, result
+                    changed = True
+
+        for label in reached:
+            known = set(before[label])
+            for inst in blocks[label].instructions:
+                if isinstance(inst, Phi):
+                    given = {source for source, _ in inst.incoming}
+                    for source in sorted(given ^ sources[label]):
+                        what = "has no input for" if source in sources[label] else "has input from"
+                        self._error(
+                            fn.name,
+                            label,
+                            f"phi '{inst.dest.name}' {what} '{source}'"
+                            + ("" if source in sources[label] else ", which does not lead here"),
+                        )
+                    for source, value in inst.incoming:
+                        if (
+                            is_defined_value(value)
+                            and source in after
+                            and value.name not in after[source]
+                        ):
+                            self._error(
+                                fn.name, label, f"'{value.name}' is not defined in '{source}'"
+                            )
+                else:
+                    for value in operands(inst):
+                        if is_defined_value(value) and value.name not in known:
+                            self._error(
+                                fn.name, label, f"'{value.name}' may be used before it is defined"
+                            )
+                dest = self._get_dest(inst)
+                if dest is not None:
+                    known.add(dest.name)
 
     def _verify_block(
         self,

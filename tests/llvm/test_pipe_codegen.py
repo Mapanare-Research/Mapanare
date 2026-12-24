@@ -1,96 +1,41 @@
-"""Phase 5 — Pipe definition codegen tests for LLVM backend.
+"""Pipe definitions in the Python compiler's LLVM backend.
 
-Tests verify that pipe definitions compile to agent spawn chain functions
-on both LLVM emitters.
+Neither compiler can spawn a pipe yet: a pipe definition compiles, its
+agents are emitted as usual, the pipe itself emits nothing, and ``spawn`` on
+a pipe is an error.
 """
 
 from __future__ import annotations
 
 import textwrap
 
+import pytest
+
 from mapanare.cli import _compile_to_llvm_ir
+from mapanare.semantic import SemanticErrors
 
-
-def _compile_ast(source: str) -> str:
-    return _compile_to_llvm_ir(source, "test.mn")
-
-
-def _compile_mir(source: str) -> str:
-    return _compile_to_llvm_ir(source, "test.mn")
-
-
-_PIPE_SOURCE = textwrap.dedent("""\
-    agent Doubler {
+PIPE = textwrap.dedent("""\
+    agent Doubler:
         input messages: Int
         output results: Int
-        fn handle(x: Int) -> Int {
-            return x * 2
-        }
-    }
+        fn handle(x: Int) -> Int = x * 2
 
-    agent Adder {
+    agent Adder:
         input messages: Int
         output results: Int
-        fn handle(x: Int) -> Int {
-            return x + 1
-        }
-    }
+        fn handle(x: Int) -> Int = x + 1
 
-    pipe Transform {
+    pipe Transform:
         Doubler |> Adder
-    }
 
-    fn main() {
-        print(0)
-    }
-""")
+    """)
 
 
-class TestPipeDef:
-    def test_pipe_def_ast_emits_function(self) -> None:
-        ir = _compile_ast(_PIPE_SOURCE)
-        assert "Transform" in ir
-        assert "mapanare_agent_spawn" in ir or "mapanare_agent_new" in ir
+def test_pipe_definition_compiles() -> None:
+    ir = _compile_to_llvm_ir(PIPE + "fn main():\n    print(str(0))\n", "pipe.mn")
+    assert "Transform" not in ir
 
-    def test_pipe_def_mir_emits_function(self) -> None:
-        ir = _compile_mir(_PIPE_SOURCE)
-        assert "Transform" in ir
-        assert "mapanare_agent_spawn" in ir or "mapanare_agent_new" in ir
 
-    def test_single_stage_pipe_ast(self) -> None:
-        src = textwrap.dedent("""\
-            agent Echo {
-                input messages: Int
-                output results: Int
-                fn handle(x: Int) -> Int {
-                    return x
-                }
-            }
-            pipe Single {
-                Echo
-            }
-            fn main() {
-                print(0)
-            }
-        """)
-        ir = _compile_ast(src)
-        assert "Single" in ir
-
-    def test_single_stage_pipe_mir(self) -> None:
-        src = textwrap.dedent("""\
-            agent Echo {
-                input messages: Int
-                output results: Int
-                fn handle(x: Int) -> Int {
-                    return x
-                }
-            }
-            pipe Single {
-                Echo
-            }
-            fn main() {
-                print(0)
-            }
-        """)
-        ir = _compile_mir(src)
-        assert "Single" in ir
+def test_spawning_a_pipe_is_an_error() -> None:
+    with pytest.raises(SemanticErrors, match="'Transform' is a pipe"):
+        _compile_to_llvm_ir(PIPE + "fn main():\n    let t = spawn Transform()\n", "pipe.mn")

@@ -13,6 +13,9 @@
 Compiles to native binaries via LLVM and WebAssembly.
 **Historical bootstrap benchmarks: ~168x faster than Python.**
 See [current native compiler measurements](docs/guides/performance.md) for workload-specific results.
+Compare [Mapanare, Rust, Rattle and C](benchmarks/cross_language/matched/README.md)
+or try [automatic reductions and native sorting](docs/guides/reductions.md)
+and [packed numeric and image operations](docs/guides/packed.md).
 
 English | [Español](docs/README.es.md) | [中文版](docs/README.zh-CN.md) | [Português](docs/README.pt.md)
 
@@ -25,7 +28,7 @@ English | [Español](docs/README.es.md) | [中文版](docs/README.zh-CN.md) | [P
 [![Discord](https://img.shields.io/discord/1480688663674359810?style=for-the-badge&logo=discord&logoColor=white&label=Discord&color=5865F2)](https://discord.gg/5hpGBm3WXf)
 
 [![License](https://img.shields.io/badge/license-MIT-green.svg?style=flat-square)](LICENSE)
-[![Version](https://img.shields.io/badge/version-5.54.2-blue.svg?style=flat-square)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-5.63.0-blue.svg?style=flat-square)](CHANGELOG.md)
 [![Goldens](https://img.shields.io/badge/goldens-104_fixtures-blue.svg?style=flat-square)](tests/golden)
 [![CI](https://github.com/Mapanare-Research/Mapanare/actions/workflows/ci.yml/badge.svg?branch=dev)](https://github.com/Mapanare-Research/Mapanare/actions/workflows/ci.yml?query=branch%3Adev)
 [![GitHub Stars](https://img.shields.io/github/stars/Mapanare-Research/Mapanare?style=flat-square&color=f5c542)](https://github.com/Mapanare-Research/Mapanare/stargazers)
@@ -139,16 +142,29 @@ mnc build your_script.py -o your_script
 ## Language Features
 
 ```mn
-// Agents — first-class concurrent actors
-agent Counter:
-    state count: Int = 0
-    on increment: count = count + 1
-    on get_count -> Int = count
+agent Doubler:
+    input messages: Int
+    output results: Int
+    fn handle(x: Int) -> Int:
+        return x * 2
 
-// Signals — reactive state
-let temperature = signal(72.0)
-let alert = computed(|| temperature.get() > 100.0)
+fn main():
+    let worker = spawn Doubler()
+    worker.messages <- 21
+    let result = sync worker.results
+    print(result)                    // 42
 
+    let mut count = signal(1)
+    let doubled = signal { count.value * 2 }
+    count.value = 5
+    print(doubled.value)             // 10
+```
+
+Run `mnc run examples/agents/doubler.mn` and `mnc run examples/signals/counter.mn`
+to try the two features. See the [agent](docs/SPEC.md#91-overview) and [signal](docs/SPEC.md#101-overview)
+sections for the native compiler's current limits.
+
+```mn
 // Streams — composable data pipelines
 let results = data_stream
     |> filter(|x| x > 0)
@@ -185,6 +201,26 @@ The [native test corpus](tests/golden) covers the following features. See the [v
 A strict self-hosting check requires byte-for-byte equality of the LLVM output from stages 2 and 3 for the same compiler sources. Compiling the examples alone cannot establish that.
 
 ---
+
+## Verified tools for agents
+
+Give a function a contract, check it with Z3, then reuse the compiled
+function from the CLI or Prompture. From a source checkout with a C compiler
+and Python 3.11 or newer, try the capped reward example.
+
+```bash
+python -m pip install -e ".[proofs]"
+mapanare prove examples/proofs/clamped_double.mn
+mapanare tool register reward examples/proofs/clamped_double.mn
+mapanare tool run reward '{"x":21}'
+```
+
+The last command prints `42`. Proofs cover pure `Int` and `Bool` functions.
+Ordinary builds ignore contracts. The native `mnc prove` and `mnc tool`
+commands use the same `mapanare` companion on your PATH.
+The [guide and offline Prompture demo](docs/guides/verified-tools.md)
+show how an agent can use a counterexample to correct a tool and call it
+again in a later session.
 
 ## Benchmarks
 

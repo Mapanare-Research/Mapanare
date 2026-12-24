@@ -24,6 +24,128 @@ pytest_plugins = ["tests.integration.test_map_return_ownership"]
 ROOT = Path(__file__).resolve().parents[2]
 
 CASES = {
+    # A scalar list still owns its buffer. Both the returned field and the
+    # other local need a release, including early exits and loop overwrites.
+    "scalar-list-return": (
+        """
+struct Numbers:
+    values: List<Int>
+fn make(i: Int) -> Numbers:
+    return new Numbers { values: [i] }
+fn choose(i: Int) -> Numbers:
+    let first: Numbers = make(i)
+    if i == 0:
+        return first
+    let second: Numbers = make(i + 2)
+    return second
+fn main():
+    let mut total: Int = 0
+    for i in 0..100:
+        let selected: Numbers = choose(i)
+        total = total + selected.values[0]
+    print(total)
+""",
+        "5148\n",
+    ),
+    "scalar-list-field-alias": (
+        """
+struct Numbers:
+    values: List<Int>
+fn append(buf: Numbers) -> Numbers:
+    let mut saved: List<Int> = buf.values
+    saved.push(12)
+    buf.values = saved
+    return buf
+fn main():
+    let start: List<Int> = [11]
+    let original: Numbers = new Numbers { values: start }
+    let updated: Numbers = append(original)
+    print(len(start))
+    print(len(original.values))
+    print(updated.values[1])
+""",
+        "1\n1\n12\n",
+    ),
+    # A local copied from a field detaches on write. A write through a list
+    # parameter reaches the caller's variable, but not the struct that took a
+    # copy of the list earlier (SPEC section 4.5).
+    "scalar-list-index-write": (
+        """
+struct Numbers:
+    values: List<Int>
+fn write(values: List<Int>, n: Int):
+    values[0] = n
+fn main():
+    let mut values: List<Int> = [1]
+    write(values, 2)
+    print(values[0])
+    let snapshot: Numbers = new Numbers { values: values }
+    let mut saved: List<Int> = snapshot.values
+    saved[0] = 3
+    print(snapshot.values[0])
+    print(saved[0])
+    write(values, 4)
+    print(values[0])
+    print(snapshot.values[0])
+    print(saved[0])
+""",
+        "2\n2\n3\n4\n2\n3\n",
+    ),
+    "scalar-list-loop-literal": (
+        """
+struct Numbers:
+    values: List<Int>
+fn main():
+    let mut total: Int = 0
+    for i in 0..100:
+        let mut buf: Numbers = new Numbers { values: [i] }
+        total = total + buf.values[0]
+        buf.values = [i + 1]
+        total = total + buf.values[0]
+    print(total)
+""",
+        "10000\n",
+    ),
+    # Each record has two direct list fields and two nested fields. Keep
+    # multiple records alive across a branch and use all four escaped lists.
+    "scalar-list-wide-fields": (
+        """
+struct Pair:
+    first: List<Int>
+    second: List<Int>
+struct Record:
+    left: List<Int>
+    pair: Pair
+    right: List<Int>
+fn make(n: Int) -> Record:
+    let pair: Pair = new Pair { first: [n + 1], second: [n + 2] }
+    return new Record { left: [n], pair: pair, right: [n + 3] }
+fn choose(i: Int) -> Record:
+    let a: Record = make(1)
+    let b: Record = make(5)
+    let c: Record = make(9)
+    let d: Record = make(13)
+    if i == 0:
+        return a
+    if i == 1:
+        return b
+    if i == 2:
+        return c
+    return d
+fn main():
+    for i in 0..4:
+        let original: Record = choose(i)
+        let mut item: Record = original
+        item.left.push(99)
+        print(len(original.left))
+        print(item.left[1])
+        print(item.left[0])
+        print(item.pair.first[0])
+        print(item.pair.second[0])
+        print(item.right[0])
+""",
+        "".join(f"1\n99\n{i}\n{i + 1}\n{i + 2}\n{i + 3}\n" for i in (1, 5, 9, 13)),
+    ),
     # A second list takes the parameter over the native by-reference limit.
     # Appending to either kind of parameter must preserve the caller's view.
     **{
@@ -640,19 +762,340 @@ fn main():
 """,
         "4890\n",
     ),
+    # Assigning or appending to a part of a part, with and without an operator.
+    "nested-places": (
+        """
+struct Item:
+    n: Int
+    name: String
+    tags: List<String>
+
+struct Box:
+    item: Item
+    items: List<Item>
+
+fn make(i: Int) -> Item = new Item { n: i, name: "p" + str(i), tags: ["t" + str(i)] }
+
+fn main():
+    let mut p = make(1)
+    p.n += 4
+    p.n *= 2
+    p.name += "x"
+    print(str(p.n) + " " + p.name)
+    let mut xs: List<Int> = [1, 2, 3]
+    xs[1] += 10
+    xs[2] -= 1
+    print(str(xs[0]) + " " + str(xs[1]) + " " + str(xs[2]))
+    let mut m: Map<String, Int> = #{"a": 1}
+    m["a"] += 5
+    print(m["a"])
+    let mut b = new Box { item: make(2), items: [make(3), make(4)] }
+    b.item.n = 20
+    b.item.n += 1
+    b.items[1].n = 40
+    b.items[1].n += 2
+    print(str(b.item.n) + " " + str(b.items[1].n) + " " + str(b.items[0].n))
+    b.item.name = "new" + str(b.item.n)
+    b.items[0].name = "first" + str(b.item.n)
+    print(b.item.name + " " + b.items[0].name)
+    for i in 0..20:
+        b.items[1].tags.push("pushed" + str(i))
+        b.item.tags.push("more" + str(i))
+    print(str(len(b.items[1].tags)) + " " + b.items[1].tags[20])
+    print(str(len(b.item.tags)) + " " + b.item.tags[20])
+    let mut g: List<List<Int>> = [[1], [2]]
+    g[0].push(5)
+    g[1][0] = 9
+    g[1][0] += 1
+    print(str(len(g[0])) + " " + str(g[0][1]) + " " + str(g[1][0]))
+    let mut names: List<List<String>> = [["a" + str(1)], ["b" + str(2)]]
+    names[0].push("c" + str(3))
+    names[1][0] = "d" + str(4)
+    names[1][0] += "!"
+    print(names[0][1] + " " + names[1][0])
+""",
+        "10 p1x\n1 12 2\n6\n21 42 3\nnew21 first21\n21 pushed19\n21 more19\n2 5 10\nc3 d4!\n",
+    ),
 }
+
+# Assigning an element of a list parameter changes the caller's list. Growing,
+# reassigning or setting a field of the parameter changes only the copy.
+WRITES_THROUGH_PARAMETERS = (
+    """
+struct Bag:
+    items: List<String>
+    rows: List<List<String>>
+    n: Int
+
+impl Bag:
+    fn rename(self, i: Int, to: String):
+        self.items[i] = to
+    fn bumped(self) -> Bag:
+        self.n = self.n + 1
+        self.items[0] = "own"
+        return self
+
+fn s(n: Int) -> String = "s" + str(n)
+
+fn put(xs: List<String>, i: Int, v: String):
+    xs[i] = v
+
+// The second argument is read from the list being written.
+fn put_then_show(xs: List<String>, v: String, n: Int) -> String:
+    xs[0] = s(n)
+    xs[1] = s(n + 1)
+    return v
+
+// Both parameters can be the same list.
+fn cross(a: List<String>, b: List<String>) -> String:
+    let first = b[0]
+    a[0] = s(50)
+    return first + b[0]
+
+fn both(a: List<String>, b: List<String>):
+    a[0] = "a" + s(1)
+    b[0] = "b" + s(2)
+
+fn swap(xs: List<String>, i: Int, j: Int):
+    let t = xs[i]
+    xs[i] = xs[j]
+    xs[j] = t
+
+fn reverse(xs: List<String>):
+    for i in 0..len(xs) / 2:
+        swap(xs, i, len(xs) - 1 - i)
+
+fn sort_down(xs: List<String>, lo: Int, hi: Int):
+    if lo >= hi: return
+    let pivot = xs[hi]
+    let mut at = lo
+    for i in lo..hi:
+        if xs[i] > pivot:
+            swap(xs, i, at)
+            at = at + 1
+    swap(xs, at, hi)
+    sort_down(xs, lo, at - 1)
+    sort_down(xs, at + 1, hi)
+
+fn grow(xs: List<String>) -> List<String>:
+    xs[0] = "grown"
+    xs.push("more")
+    return xs
+
+fn set_row(rows: List<List<String>>, i: Int):
+    rows[i][0] = s(i + 70)
+
+fn into_bag(b: Bag, rows: List<List<String>>):
+    b.rows[0] = rows[1]
+    put(b.items, 1, b.items[0])
+
+fn over(xs: List<String>) -> Int:
+    let mut seen = 0
+    for x in xs:
+        xs[len(xs) - 1] = "late" + str(seen)
+        seen = seen + len(x)
+    return seen
+
+fn show(label: String, xs: List<String>):
+    let mut out = label + ":"
+    for x in xs:
+        out = out + " " + x
+    print(out)
+
+fn count_down(xs: List<Int>, n: Int):
+    if n == 0: return
+    xs[0] = xs[0] + n
+    count_down(xs, n - 1)
+
+fn opt(o: Option<List<String>>) -> Int:
+    match o:
+        Some(xs) =>:
+            put(xs, 0, s(9))
+            return len(xs[0])
+        None => return 0
+    return 0
+
+fn main():
+    for round in 0..3:
+        let mut a: List<String> = [s(1), s(2), s(3)]
+        let keep = a
+        put(a, 1, s(20))
+        show("put", a)
+        show("keep", keep)
+        print(put_then_show(a, a[0], 30) + " " + put_then_show(a, a[1], 40))
+        show("after", a)
+        print("cross " + cross(a, a))
+        both(a, a)
+        show("both", a)
+        reverse(a)
+        show("reverse", a)
+        let mut big: List<String> = []
+        for i in 0..20:
+            big.push(s((i * 7) % 20 + 10))
+        let before = big
+        sort_down(big, 0, len(big) - 1)
+        show("sorted", big)
+        show("before", before)
+        let g = grow(a)
+        show("grow", g)
+        show("a", a)
+        let mut rows: List<List<String>> = [[s(1)], [s(2)], [s(3)]]
+        let old = rows
+        set_row(rows, 1)
+        show("row", rows[1])
+        show("old row", old[1])
+        put(rows[2], 0, "deep")
+        show("deep", rows[2])
+        show("old deep", old[2])
+        let mut bag = new Bag { items: a, rows: rows, n: 0 }
+        bag.rename(0, "renamed")
+        into_bag(bag, bag.rows)
+        show("bag", bag.items)
+        show("bag rows", bag.rows[0])
+        show("a", a)
+        let other = bag.bumped()
+        print(str(bag.n) + " " + str(other.n) + " " + bag.items[0] + " " + other.items[0])
+        print("over " + str(over(a)))
+        show("a", a)
+        put([s(5), s(6)], 0, s(7))
+        let mut nums: List<Int> = [0]
+        count_down(nums, 100)
+        print(str(nums[0]))
+        let o: Option<List<String>> = Some(a)
+        print(str(opt(o)))
+        show("a", a)
+        let mut table: Map<String, List<String>> = #{"k": a}
+        put(table["k"], 0, "in map")
+        show("map", table["k"])
+""",
+    """
+put: s1 s20 s3
+keep: s1 s2 s3
+s1 s31
+after: s40 s41 s3
+cross s40s40
+both: as1 s41 s3
+reverse: s3 s41 as1
+sorted: s29 s28 s27 s26 s25 s24 s23 s22 s21 s20 s19 s18 s17 s16 s15 s14 s13 s12 s11 s10
+before: s10 s17 s24 s11 s18 s25 s12 s19 s26 s13 s20 s27 s14 s21 s28 s15 s22 s29 s16 s23
+grow: grown s41 as1 more
+a: s3 s41 as1
+row: s71
+old row: s2
+deep: deep
+old deep: s3
+bag: renamed renamed as1
+bag rows: s71
+a: s3 s41 as1
+0 1 renamed own
+over 8
+a: s3 s41 late5
+5050
+2
+a: s3 s41 late5
+map: s3 s41 late5
+put: s1 s20 s3
+keep: s1 s2 s3
+s1 s31
+after: s40 s41 s3
+cross s40s40
+both: as1 s41 s3
+reverse: s3 s41 as1
+sorted: s29 s28 s27 s26 s25 s24 s23 s22 s21 s20 s19 s18 s17 s16 s15 s14 s13 s12 s11 s10
+before: s10 s17 s24 s11 s18 s25 s12 s19 s26 s13 s20 s27 s14 s21 s28 s15 s22 s29 s16 s23
+grow: grown s41 as1 more
+a: s3 s41 as1
+row: s71
+old row: s2
+deep: deep
+old deep: s3
+bag: renamed renamed as1
+bag rows: s71
+a: s3 s41 as1
+0 1 renamed own
+over 8
+a: s3 s41 late5
+5050
+2
+a: s3 s41 late5
+map: s3 s41 late5
+put: s1 s20 s3
+keep: s1 s2 s3
+s1 s31
+after: s40 s41 s3
+cross s40s40
+both: as1 s41 s3
+reverse: s3 s41 as1
+sorted: s29 s28 s27 s26 s25 s24 s23 s22 s21 s20 s19 s18 s17 s16 s15 s14 s13 s12 s11 s10
+before: s10 s17 s24 s11 s18 s25 s12 s19 s26 s13 s20 s27 s14 s21 s28 s15 s22 s29 s16 s23
+grow: grown s41 as1 more
+a: s3 s41 as1
+row: s71
+old row: s2
+deep: deep
+old deep: s3
+bag: renamed renamed as1
+bag rows: s71
+a: s3 s41 as1
+0 1 renamed own
+over 8
+a: s3 s41 late5
+5050
+2
+a: s3 s41 late5
+map: s3 s41 late5
+""".lstrip(),
+)
 
 
 @pytest.mark.parametrize("case", CASES)
 @pytest.mark.parametrize("backend", ["bootstrap", "native"])
 @pytest.mark.parametrize("opt", ["-O0", "-O2"])
 def test_nested_containers(
-    case: str, backend: str, opt: str, instrumented_core: Path, tmp_path: Path
+    case: str,
+    backend: str,
+    opt: str,
+    instrumented_core: Path,
+    tmp_path: Path,
 ) -> None:
-    clang = shutil.which("clang")
-    if sys.platform != "linux" or not clang:
+    if sys.platform != "linux" or not shutil.which("clang"):
         pytest.skip("requires Linux/WSL and clang")
     source, expected = CASES[case]
+    _check(source, expected, backend, opt, instrumented_core, tmp_path)
+
+
+# The bootstrap optimizer rewrites the copies that the rule depends on, so its
+# output is checked with and without it.
+@pytest.mark.parametrize(
+    "backend, mir_opt",
+    [
+        ("native", MIROptLevel.O2),
+        ("bootstrap", MIROptLevel.O0),
+        ("bootstrap", MIROptLevel.O2),
+    ],
+)
+@pytest.mark.parametrize("opt", ["-O0", "-O2"])
+def test_writes_through_parameters(
+    opt: str, backend: str, mir_opt: MIROptLevel, instrumented_core: Path, tmp_path: Path
+) -> None:
+    if sys.platform != "linux" or not shutil.which("clang"):
+        pytest.skip("requires Linux/WSL and clang")
+    source, expected = WRITES_THROUGH_PARAMETERS
+    _check(source, expected, backend, opt, instrumented_core, tmp_path, mir_opt)
+
+
+def _check(
+    source: str,
+    expected: str,
+    backend: str,
+    opt: str,
+    instrumented_core: Path,
+    tmp_path: Path,
+    mir_opt: MIROptLevel = MIROptLevel.O2,
+    detect_leaks: bool = True,
+) -> None:
+    clang = shutil.which("clang")
+    assert clang
     path = tmp_path / "nested.mn"
     path.write_text(source)
     if backend == "native":
@@ -670,7 +1113,7 @@ def test_nested_containers(
         # reads inside its list/map operations.
         link_inputs = [str(instrumented_core), str(runtime)]
     else:
-        llvm = _compile_to_llvm_ir(source, str(path), opt_level=MIROptLevel.O2)
+        llvm = _compile_to_llvm_ir(source, str(path), opt_level=mir_opt)
         link_inputs = [str(instrumented_core)]
     ir = path.with_suffix(".ll")
     ir.write_text(llvm)
@@ -697,12 +1140,14 @@ def test_nested_containers(
         timeout=60,
     )
     assert linked.returncode == 0, linked.stderr
+    # The program's own reads are not instrumented, so make freed memory unusable.
+    options = f"detect_leaks={int(detect_leaks)}:halt_on_error=1:max_free_fill_size=65536"
     run = subprocess.run(
         [str(exe)],
         capture_output=True,
         text=True,
         timeout=30,
-        env={**os.environ, "ASAN_OPTIONS": "detect_leaks=1:halt_on_error=1"},
+        env={**os.environ, "ASAN_OPTIONS": options},
     )
     assert run.returncode == 0, run.stdout + run.stderr
     assert run.stdout == expected

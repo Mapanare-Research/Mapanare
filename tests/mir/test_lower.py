@@ -6,6 +6,8 @@ and verifies the resulting MIR structure.
 
 from __future__ import annotations
 
+import pytest
+
 from mapanare.lower import lower
 from mapanare.mir import (
     AgentSend,
@@ -15,6 +17,7 @@ from mapanare.mir import (
     BinOpKind,
     Branch,
     Call,
+    ClosureCreate,
     Const,
     Copy,
     EnumInit,
@@ -30,7 +33,9 @@ from mapanare.mir import (
     Return,
     SignalGet,
     SignalInit,
+    StreamInit,
     StreamOp,
+    StreamOpKind,
     StructInit,
     Switch,
     UnaryOp,
@@ -593,76 +598,160 @@ class TestLowerInterpString:
 
 
 class TestLowerAgents:
-    """Test lowering of agent operations."""
+    """Lowering of the agents this compiler runs (see ``_check_agent``)."""
+
+    _WORKER = (
+        "agent Worker:\n"
+        "    input data: Int\n"
+        "    output result: Int\n"
+        "    fn handle(x: Int) -> Int = x * 2\n"
+        "\n"
+    )
+
+    def _main(self, body: str) -> MIRFunction:
+        return _get_fn(_lower_source(self._WORKER + "fn main():\n" + body), "main")
 
     def test_agent_spawn(self) -> None:
-        mod = _lower_source(
-            "agent Counter {\n"
-            "    input inc: Int\n"
-            "    output value: Int\n"
-            "\n"
-            "    fn handle(self: Counter) {\n"
-            '        print("handling")\n'
-            "    }\n"
-            "}\n"
-            "\n"
-            "fn main() {\n"
-            "    let c = spawn Counter()\n"
-            "}\n"
-        )
-        fn = _get_fn(mod, "main")
-        spawns = _find_inst(fn, AgentSpawn)
-        assert len(spawns) >= 1
+        assert _find_inst(self._main("    let w = spawn Worker()\n"), AgentSpawn)
 
     def test_agent_send(self) -> None:
-        mod = _lower_source(
-            "agent Worker {\n"
-            "    input data: Int\n"
-            "    output result: Int\n"
-            "\n"
-            "    fn handle(self: Worker) { }\n"
-            "}\n"
-            "\n"
-            "fn main() {\n"
-            "    let w = spawn Worker()\n"
-            "    w.data <- 42\n"
-            "}\n"
-        )
-        fn = _get_fn(mod, "main")
-        sends = _find_inst(fn, AgentSend)
-        assert len(sends) >= 1
+        fn = self._main("    let w = spawn Worker()\n    w.data <- 42\n")
+        assert _find_inst(fn, AgentSend)
 
     def test_agent_sync(self) -> None:
+        fn = self._main("    let w = spawn Worker()\n    let r: Int = sync w.result\n")
+        assert _find_inst(fn, AgentSync)
+
+    def test_handle_lowered(self) -> None:
+        mod = _lower_source(self._WORKER + "fn main():\n    let w = spawn Worker()\n")
+        assert mod.get_function("Worker_handle") is not None
+        assert mod.agents["Worker"].method_names == ["Worker_handle"]
+
+    def test_stop_halts_the_agent(self) -> None:
+        fn = self._main("    let w = spawn Worker()\n    w.stop()\n")
+        assert any(c.fn_name == "__mn_agent_halt" for c in _find_inst(fn, Call))
+
+    @pytest.mark.parametrize(
+        "agent, refused",
+        [
+            (
+                "agent A:\n    input x: Int\n    output y: Int\n    let mut n: Int = 0\n"
+                "    fn handle(x: Int) -> Int = x\n",
+                "state",
+            ),
+            (
+                "agent A:\n    input x: Int\n    input z: Int\n    output y: Int\n"
+                "    fn handle(x: Int) -> Int = x\n",
+                "exactly one input",
+            ),
+            (
+                "agent A:\n    input x: Int\n    output y: Int\n"
+                "    fn handle(x: Int) -> Int = x\n    fn other(x: Int) -> Int = x\n",
+                "the method 'other'",
+            ),
+            (
+                "agent A:\n    input x: List<Int>\n    output y: Int\n"
+                "    fn handle(x: List<Int>) -> Int = 0\n",
+                "not supported by the Python compiler",
+            ),
+        ],
+    )
+    def test_unsupported_agents_are_refused(self, agent: str, refused: str) -> None:
+        with pytest.raises(ValueError, match=refused):
+            _lower_source(agent + "\nfn main():\n    let a = spawn A()\n")
+
+
+class TestLowerStreams:
+    """Streams in the subset this compiler runs (see ``_lower_stream_op``)."""
+
+    def test_chain_lowers_to_stream_ops(self) -> None:
         mod = _lower_source(
-            "agent Worker {\n"
-            "    input data: Int\n"
-            "    output result: Int\n"
-            "\n"
-            "    fn handle(self: Worker) { }\n"
-            "}\n"
-            "\n"
-            "fn main() {\n"
-            "    let w = spawn Worker()\n"
-            "    let r = sync w.result\n"
-            "}\n"
+            "fn even(x: Int) -> Bool = x % 2 == 0\n"
+            "fn main():\n"
+            "    let xs: List<Int> = [1, 2, 3]\n"
+            "    let out: List<Int> = stream(xs).filter(even).map((x) => x * 2).take(1).collect()\n"
         )
         fn = _get_fn(mod, "main")
-        syncs = _find_inst(fn, AgentSync)
-        assert len(syncs) >= 1
+        assert len(_find_inst(fn, StreamInit)) == 1
+        ops = _find_inst(fn, StreamOp)
+        assert [op.op_kind for op in ops] == [
+            StreamOpKind.FILTER,
+            StreamOpKind.MAP,
+            StreamOpKind.TAKE,
+            StreamOpKind.COLLECT,
+        ]
+        assert ops[0].fn_name == "even"
+        assert ops[1].fn_name.lstrip("%").startswith("lambda")
+        # The lambda is called directly; no closure value is built for it.
+        assert not _find_inst(fn, ClosureCreate)
 
-    def test_agent_methods_lowered(self) -> None:
+    def test_element_types_follow_the_chain(self) -> None:
         mod = _lower_source(
-            "agent MyAgent {\n"
-            "    input x: Int\n"
-            "    output y: Int\n"
-            "\n"
-            "    fn process(self: MyAgent) -> Int {\n"
-            "        42\n"
-            "    }\n"
-            "}\n"
+            "fn half(x: Int) -> Float = float(x) / 2.0\n"
+            "fn main():\n"
+            "    let hs: List<Float> = stream([1, 2]).map(half).collect()\n"
         )
-        fn = mod.get_function("MyAgent_process")
-        assert fn is not None
+        collect = _find_inst(_get_fn(mod, "main"), StreamOp)[-1]
+        assert collect.dest.ty.type_info.args[0].kind == TypeKind.FLOAT
+
+    @pytest.mark.parametrize(
+        "body, refused",
+        [
+            ("    let a: List<Int> = stream(1..7).collect()\n", "a stream over Range"),
+            (
+                "    let s = stream([1, 2])\n    let a: List<Int> = s.collect()\n"
+                "    let b: List<Int> = s.collect()\n",
+                "using a stream more than once",
+            ),
+            (
+                "    let k = 3\n    let a: List<Int> = stream([1]).map((x) => x + k).collect()\n",
+                "captures variables",
+            ),
+            ('    let a: List<String> = stream(["a"]).collect()\n', "a stream of String"),
+            (
+                "    let mut xs: List<Int> = [1, 2]\n    let s = stream(xs)\n"
+                "    xs.push(3)\n    let a: List<Int> = s.collect()\n",
+                "a list that may change",
+            ),
+            (
+                "    let mut xs: List<Int> = [1, 2]\n    for v in stream(xs):\n"
+                "        xs.push(v)\n",
+                "a loop over a stream of a list that may change",
+            ),
+            ("    stream([1]).for_each((x) => print(str(x)))\n", "the stream method 'for_each'"),
+            (
+                "    let s = stream([1, 2])\n    let mut i = 0\n    while i < 2:\n"
+                "        let a: List<Int> = s.collect()\n        i = i + 1\n",
+                "inside a loop it was not made in",
+            ),
+            (
+                "    let c = true\n    let s = if c { stream([1]) } else { stream([2]) }\n"
+                "    let a: List<Int> = s.collect()\n",
+                "a stream chosen by an if or match",
+            ),
+        ],
+    )
+    def test_unsupported_streams_are_refused(self, body: str, refused: str) -> None:
+        with pytest.raises(ValueError, match=refused) as error:
+            _lower_source("fn main():\n" + body)
+        assert "build with mnc" in str(error.value)
+
+    @pytest.mark.parametrize(
+        "source, refused",
+        [
+            ("fn f(s: Stream<Int>) -> Int = 0\n", "a stream parameter"),
+            ("fn mk() -> Stream<Int> = stream([1])\n", "returning a stream"),
+        ],
+    )
+    def test_streams_stay_in_their_function(self, source: str, refused: str) -> None:
+        with pytest.raises(ValueError, match=refused):
+            _lower_source(source + "fn main():\n    print(str(0))\n")
+
+    def test_filter_needs_a_bool(self) -> None:
+        with pytest.raises(ValueError, match="must return Bool"):
+            _lower_source(
+                "fn main():\n    let a: List<Int> = stream([1]).filter((x) => x * 2).collect()\n"
+            )
 
 
 # ===================================================================
@@ -687,12 +776,12 @@ class TestLowerSignals:
 
 
 # ===================================================================
-# Task 14: Lower stream operations
+# Task 14: Lower list map and filter
 # ===================================================================
 
 
-class TestLowerStreams:
-    """Test lowering of stream operations."""
+class TestLowerListMapFilter:
+    """``map`` and ``filter`` called on a list (streams are TestLowerStreams)."""
 
     def test_stream_map(self) -> None:
         mod = _lower_source(

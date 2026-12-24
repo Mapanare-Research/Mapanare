@@ -1,144 +1,134 @@
 #!/usr/bin/env python3
-"""v5.4.2 Phase 5: baseline-comparison gate for the LSan golden sweep.
+"""Turn the rows of run_asan_leak_goldens.sh into a pass or a failure.
 
-Reads two TSVs:
-  1. The run's summary (default: /tmp/asan-leak/asan-leak-summary.tsv).
-  2. The committed baseline (docs/roadmap/v5/v5.4.2/baseline/
-     asan-leak-baseline.tsv).
+    python3 scripts/check_leak_summary.py [RUN_TSV] [BASELINE_TSV] [--goldens DIR]
 
-Exits 0 iff, for every golden that is CLEAN or LEAK in both files:
-  - A CLEAN-in-baseline golden remains CLEAN in the run.
-  - A LEAK-in-baseline golden's leak_count does NOT exceed baseline.
-  - A LEAK-in-baseline golden may improve (fewer leaks, or CLEAN).
+Every program in tests/golden is required. The gate fails when one of them
 
-Exits non-zero on any regression. New goldens (not in baseline) are
-allowed if CLEAN, flagged if LEAK (the baseline must be updated).
+  - has no row, or more than one;
+  - did not get as far as running to a normal exit under LeakSanitizer;
+  - printed something other than its recorded output, or has none and is not
+    listed in NO_RECORDED_OUTPUT; or
+  - leaks, unless the baseline has it as LEAK with at least as many leaks.
 
-COMPILE_FAIL / LINK_FAIL / RUN_FAIL classes are informational only —
-they live in the UAF / pytest gates, not this leak gate. RUN_FAIL is
-treated as ERROR (the harness couldn't execute the golden at all,
-which likely masked a real leak).
-
-Usage:
-    python3 scripts/check_leak_summary.py [RUN_TSV] [BASELINE_TSV]
+The baseline can only excuse a known leak. It cannot excuse a golden that no
+longer compiles, links or runs. Rows for programs that do not exist fail as well.
 """
 
 from __future__ import annotations
 
+import argparse
 import csv
-import pathlib
 import sys
+from collections import Counter
+from pathlib import Path
 
-ROOT = pathlib.Path(__file__).resolve().parent.parent
-DEFAULT_RUN = pathlib.Path("/tmp/asan-leak/asan-leak-summary.tsv")
+ROOT = Path(__file__).resolve().parent.parent
+DEFAULT_RUN = Path("/tmp/asan-leak/asan-leak-summary.tsv")
 DEFAULT_BASELINE = ROOT / "docs/roadmap/v5/v5.4.2/baseline/asan-leak-baseline.tsv"
+COLUMNS = {"test", "compile_rc", "run_rc", "leak_count", "leak_bytes", "class", "output"}
+
+# Their output depends on the machine, the network or standard input.
+NO_RECORDED_OUTPUT = {"34_file_io", "35_stdin", "38_http", "39_gpu_detect", "40_gpu_tensor"}
 
 
-def load_tsv(path: pathlib.Path) -> dict[str, dict[str, str]]:
-    if not path.exists():
-        sys.exit(f"ERROR: {path} not found")
-    out: dict[str, dict[str, str]] = {}
-    with path.open() as f:
-        for row in csv.DictReader(f, delimiter="\t"):
-            out[row["test"]] = row
-    return out
+def load(path: Path, columns: set[str]) -> list[dict[str, str]]:
+    try:
+        with path.open(newline="") as stream:
+            reader = csv.DictReader(stream, delimiter="\t")
+            lost = columns - set(reader.fieldnames or ())
+            if lost:
+                raise ValueError(f"{path} has no column {', '.join(sorted(lost))}")
+            return list(reader)
+    except OSError as error:
+        raise ValueError(f"cannot read {path}: {error.strerror}") from error
 
 
-def main() -> int:
-    run_path = pathlib.Path(sys.argv[1] if len(sys.argv) > 1 else DEFAULT_RUN)
-    baseline_path = pathlib.Path(sys.argv[2] if len(sys.argv) > 2 else DEFAULT_BASELINE)
+def number(row: dict[str, str], column: str) -> int:
+    try:
+        return int(row[column])
+    except (TypeError, ValueError):
+        raise ValueError(f"{row['test']}: {column} is {row[column]!r}") from None
 
-    run = load_tsv(run_path)
-    baseline = load_tsv(baseline_path)
 
-    regressions: list[str] = []
-    improvements: list[str] = []
-    unknown: list[str] = []
+def duplicates(rows: list[dict[str, str]]) -> list[str]:
+    counts = Counter(row["test"] for row in rows)
+    return sorted(name for name, count in counts.items() if count > 1)
 
-    def _int(v: str) -> int:
-        try:
-            return int(v)
-        except (TypeError, ValueError):
-            return 0
 
-    for name, row in sorted(run.items()):
-        cls = row["class"]
-        leaks = _int(row.get("leak_count", "0"))
+def judge(row: dict[str, str], known: dict[str, str] | None) -> tuple[str | None, str | None]:
+    """Return (failure, note) for one golden. ``known`` is its baseline row."""
+    name, verdict = row["test"], row["class"]
+    if verdict not in ("CLEAN", "LEAK"):
+        where = row.get("detail") or "-"
+        return f"{name}: {verdict or 'no class'} ({where}). It was not leak-checked", None
+    leaks, size = number(row, "leak_count"), number(row, "leak_bytes")
+    if row["compile_rc"] != "0" or (verdict == "CLEAN" and row["run_rc"] != "0"):
+        return f"{name}: {verdict}, but exit codes {row['compile_rc']} and {row['run_rc']}", None
+    if (verdict == "LEAK") != (leaks > 0) or (verdict == "LEAK") != (size > 0):
+        return f"{name}: {verdict}, but {leaks} leaks and {size} bytes", None
+    if row["output"] == "none":
+        if name not in NO_RECORDED_OUTPUT:
+            return f"{name}: no recorded output to compare", None
+    elif row["output"] != "ok":
+        return f"{name}: wrong output", None
 
-        base_row = baseline.get(name)
-        if base_row is None:
-            # New golden — allowed only if CLEAN (or a known fail class)
-            if cls == "LEAK":
-                regressions.append(
-                    f"  NEW LEAK (not in baseline): {name} "
-                    f"({leaks} leaks, {row.get('leak_bytes')} bytes)"
-                )
-            continue
+    allowed = number(known, "leak_count") if known and known["class"] == "LEAK" else 0
+    if leaks > allowed:
+        return f"{name}: {leaks} leaks, {size} bytes. The baseline allows {allowed}", None
+    if leaks < allowed:
+        return None, f"{name}: {allowed} leaks in the baseline, now {leaks}"
+    if known and leaks and size > number(known, "leak_bytes"):
+        return None, f"{name}: still {leaks} leaks, but {known['leak_bytes']} -> {size} bytes"
+    return None, None
 
-        base_cls = base_row["class"]
-        base_leaks = _int(base_row.get("leak_count", "0"))
 
-        if cls == "RUN_FAIL":
-            regressions.append(
-                f"  RUN_FAIL: {name} — run harness couldn't execute " "(masked leak check)"
-            )
-            continue
+def check(run: Path, baseline: Path, goldens: Path) -> tuple[list[str], list[str]]:
+    required = {path.stem for path in goldens.glob("*.mn")}
+    if not required:
+        raise ValueError(f"no programs in {goldens}")
+    rows = load(run, COLUMNS)
+    known = load(baseline, {"test", "leak_count", "leak_bytes", "class"})
+    failures = [f"{name}: more than one row in the run" for name in duplicates(rows)]
+    failures += [f"{name}: more than one row in the baseline" for name in duplicates(known)]
+    seen = {row["test"] for row in rows}
+    failures += [f"{name}: missing from the run" for name in sorted(required - seen)]
+    failures += [f"{name}: no such golden" for name in sorted(seen - required)]
+    failures += [
+        f"{name}: in the baseline, but the program is gone"
+        for name in sorted({row["test"] for row in known} - required)
+    ]
+    by_name = {row["test"]: row for row in known}
+    notes = []
+    for row in rows:
+        failure, note = judge(row, by_name.get(row["test"]))
+        if failure:
+            failures.append(failure)
+        if note:
+            notes.append(note)
+    return failures, notes
 
-        # Regression: was CLEAN, now LEAK.
-        if base_cls == "CLEAN" and cls == "LEAK":
-            regressions.append(
-                f"  REGRESSED CLEAN→LEAK: {name} " f"({leaks} leaks, {row.get('leak_bytes')} bytes)"
-            )
-            continue
 
-        # Regression: was LEAK N, now LEAK > N.
-        if base_cls == "LEAK" and cls == "LEAK" and leaks > base_leaks:
-            regressions.append(f"  WORSENED LEAK: {name} " f"({base_leaks} → {leaks} leaks)")
-            continue
-
-        # Improvement: was LEAK, now CLEAN.
-        if base_cls == "LEAK" and cls == "CLEAN":
-            improvements.append(f"  FIXED: {name} (baseline: {base_leaks} leaks)")
-
-        # Improvement: was LEAK N, now LEAK < N.
-        if base_cls == "LEAK" and cls == "LEAK" and leaks < base_leaks:
-            improvements.append(f"  IMPROVED: {name} ({base_leaks} → {leaks} leaks)")
-
-    # Check for goldens in baseline but missing from run.
-    for name in sorted(set(baseline) - set(run)):
-        unknown.append(f"  MISSING FROM RUN: {name}")
-
-    print(f"Run TSV:      {run_path}")
-    print(f"Baseline TSV: {baseline_path}")
-    print()
-
-    if improvements:
-        print("Improvements (baseline needs update):")
-        for line in improvements:
-            print(line)
-        print()
-
-    if unknown:
-        print("Unknowns:")
-        for line in unknown:
-            print(line)
-        print()
-
-    if regressions:
-        print("=== FAIL: leak regressions ===")
-        for line in regressions:
-            print(line)
-        print()
-        print(f"  {len(regressions)} regression(s) — " "leak-check gate rejects this run.")
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Judge a leak sweep of the compiled goldens.")
+    parser.add_argument("run", nargs="?", type=Path, default=DEFAULT_RUN)
+    parser.add_argument("baseline", nargs="?", type=Path, default=DEFAULT_BASELINE)
+    parser.add_argument("--goldens", type=Path, default=ROOT / "tests/golden")
+    options = parser.parse_args(argv)
+    print(f"Run:      {options.run}\nBaseline: {options.baseline}\n")
+    try:
+        failures, notes = check(options.run, options.baseline, options.goldens)
+    except ValueError as error:
+        print(f"=== FAIL: {error} ===")
         return 1
-
-    print("=== PASS: no leak regressions vs baseline ===")
-    if improvements:
-        print(
-            "  NOTE: consider updating "
-            "docs/roadmap/v5/v5.4.2/baseline/asan-leak-baseline.tsv "
-            "to lock in the improvements."
-        )
+    if notes:
+        print("Changes that do not fail the gate:")
+        print("\n".join(f"  {line}" for line in notes) + "\n")
+    if failures:
+        print(f"=== FAIL: {len(failures)} problem(s) ===")
+        print("\n".join(f"  {line}" for line in failures))
+        return 1
+    print(f"=== PASS: {len(list(options.goldens.glob('*.mn')))} goldens leak-checked ===")
     return 0
 
 

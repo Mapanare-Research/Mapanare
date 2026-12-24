@@ -66,14 +66,18 @@ class Point:
 
 ```mn
 // Mapanare
+import math { mn_sqrt }
+
 struct Point { x: Float, y: Float }
 
 impl Point {
     fn magnitude(self) -> Float {
-        return (self.x * self.x + self.y * self.y)
+        return mn_sqrt(self.x * self.x + self.y * self.y)
     }
 }
 ```
+
+For a point with `x` 3.0 and `y` 4.0, `magnitude()` returns 5.0 in both languages.
 
 ## Error Handling
 
