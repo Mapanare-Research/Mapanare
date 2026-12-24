@@ -19,8 +19,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Appending to a string grows it in place when nothing else holds it, so
   building text in a loop takes linear time in both compilers.
-- Adding an `Int` to a list with free room, and storing one in the native
-  compiler, no longer calls the runtime.
+- Adding an `Int` to a list with free room no longer calls the runtime, and a
+  store into a list needs fewer instructions, in both compilers.
+- The Python compiler skips its map and `Option` analyses for functions that
+  use neither.
 - `mnc build` checks its cache with less work and links with GCC when it is
   installed, which starts faster than Clang.
 - Cascabel moved from the compiler examples into the independent

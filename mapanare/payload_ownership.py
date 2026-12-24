@@ -94,7 +94,13 @@ class _Flow:
 
 
 def repeated_copies(fn: MIRFunction) -> set[str]:
-    """The variables that a Copy in a loop reads again in a later pass."""
+    """The lists that a Copy in a loop reads again in a later pass."""
+    if not any(
+        isinstance(inst, Copy) and inst.src.ty.kind == TypeKind.LIST
+        for block in fn.blocks
+        for inst in block.instructions
+    ):
+        return set()
     made, read = _places(fn)
     flow = _Flow(fn)
     return {
@@ -144,6 +150,12 @@ def _source(name: str, made: Places, read: Places, given: set[str]) -> str | Non
 
 def moved_payloads(fn: MIRFunction, given: set[str]) -> set[str]:
     """The match variables that take the contents out of their container."""
+    if not any(
+        isinstance(inst, (EnumPayload, Unwrap))
+        for block in fn.blocks
+        for inst in block.instructions
+    ):
+        return set()
     made, read = _places(fn)
     flow = _Flow(fn)
     moved: set[str] = set()
@@ -192,7 +204,9 @@ def owned_containers(fn: MIRFunction, given: set[str], borrowed: dict[str, set[i
     release it holds it too. ``borrowed`` tells which arguments a function only
     reads.
     """
-    if fn.is_async:
+    dests = (getattr(inst, "dest", None) for block in fn.blocks for inst in block.instructions)
+    names = {dest.name for dest in dests if isinstance(dest, Value) and dest.ty.kind in _CONTAINERS}
+    if fn.is_async or not names:
         return Containers({}, set(), set())
     made, read = _places(fn)
     params = {name for param in fn.params for name in (param.name, f"%{param.name}")}
@@ -221,12 +235,6 @@ def owned_containers(fn: MIRFunction, given: set[str], borrowed: dict[str, set[i
             owner[name] = (find(source) if source and alias else None) or name
         return owner[name]
 
-    names = {
-        dest.name
-        for places in made.values()
-        for _, inst in places
-        if isinstance(dest := getattr(inst, "dest", None), Value) and dest.ty.kind in _CONTAINERS
-    }
     for name in sorted(names):
         find(name)
     kept_elsewhere: set[str | None] = {None}
@@ -274,6 +282,8 @@ def owned_enum_results(
     nothing may keep a part of the box without a copy. ``fresh`` holds the
     functions that return such a Result.
     """
+    if not plan.owner:
+        return set()
     made, read = _places(fn)
     flow = _Flow(fn)
     names: dict[str, list[str]] = defaultdict(list)

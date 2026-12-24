@@ -35,6 +35,9 @@ def shared_map_aliases(fn: MIRFunction, factories: set[str], recycled: set[str])
     if fn.is_async:
         return set()
     instructions = [inst for block in fn.blocks for inst in block.instructions]
+    dests = (getattr(inst, "dest", None) for inst in instructions)
+    if not any(isinstance(dest, Value) and dest.ty.kind == TypeKind.MAP for dest in dests):
+        return set()
     used = set().union(*(_uses(inst) for inst in instructions))
     valid_phis = _valid_map_phis(fn)
     definitions: dict[str, list[object]] = {}

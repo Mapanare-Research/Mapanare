@@ -1,5 +1,35 @@
 # Memory ownership work log
 
+## Status — 2026-12-24 (branches integrated)
+
+The typed AI and native ownership branch, the list-parameter work, the desktop
+examples and the 5.62.0 performance line are one branch now.
+
+- Every bug in the December 23 review has a regression test. The tests fail on
+  the branch that each bug was reported on and pass here.
+- Random programs with nested options, results, lists, maps, structs and enums
+  ran under AddressSanitizer and LeakSanitizer against a Python model. The
+  native compiler had no failures. The Python compiler had no wrong output and
+  no memory errors after the last fixes. It still leaks in about one program in
+  ten, all for the reasons listed in the next section.
+- An enum belongs to a `Result` only if every variable that takes the `Result`
+  over can own the enum too. `owned_enum_results` in
+  `mapanare/payload_ownership.py` drops variables until that holds.
+- An `if` gives a value only when every way through it gives one of the same
+  type. Before, an `if` with no value could overwrite memory.
+
+Repeat the checks from the repository root on Linux:
+
+```bash
+make build-rt && MNC_BUILD_OPT=-Oz python3 scripts/build_stage1.py
+python3 -m pytest -q tests/integration tests/mir tests/llvm tests/native
+bash scripts/verify_fixed_point.sh
+ASAN_LEAK_OUTDIR="$(mktemp -d)/out" bash scripts/run_asan_leak_goldens.sh
+```
+
+Next: give enum boxes a reference count in the Python compiler, as the native
+runtime has. That removes most of the remaining leaks.
+
 ## Status — 2026-12-23 (strict fixed point, seed, agents and streams)
 
 This section supersedes the gate limits in the 2026-10-10 status below. The

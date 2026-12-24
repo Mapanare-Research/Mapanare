@@ -7006,50 +7006,44 @@ runtime:
             self._put(i.dest, "null", PTR)
 
     def _store_scalar_list_element(self, slot: str, index: str, value: str) -> None:
-        """Write one element, giving the list elements of its own if they are shared."""
+        """Write 8 bytes, giving the list elements of its own if they are shared."""
         if ".mn.list.write8" not in self._declared:
             self._declared.add(".mn.list.write8")
             self._ensure("__mn_list_set", VOID, [PTR, I64, PTR])
-            # Mirror mn_list_rc / mn_list_detach in mapanare_core.c. Only
-            # managed=1 has the ordinary [COWLIST, refs] prefix. Shared
-            # locals and other layouts keep the full runtime write path.
+            # Only managed=1 has the ordinary [COWLIST, refs] prefix. Shared
+            # locals and other layouts keep the full runtime write path. The
+            # value goes to memory only there, so loops keep it in a register.
             self._decls.append(
-                "define private void @.mn.list.write8(ptr %slot, i64 %i, ptr %src)"
+                "define private void @.mn.list.write8(ptr %slot, i64 %i, i64 %value)"
                 """ alwaysinline {
+  %kept = alloca i64, align 8
   %list = load {ptr, i64, i64, i64, i64}, ptr %slot
   %data = extractvalue {ptr, i64, i64, i64, i64} %list, 0
   %len = extractvalue {ptr, i64, i64, i64, i64} %list, 1
   %stride = extractvalue {ptr, i64, i64, i64, i64} %list, 3
   %managed = extractvalue {ptr, i64, i64, i64, i64} %list, 4
-  %nonnull = icmp ne ptr %data, null
   %inside = icmp ult i64 %i, %len
   %size = icmp eq i64 %stride, 8
   %cow = icmp eq i64 %managed, 1
-  %valid = and i1 %nonnull, %inside
   %plain = and i1 %size, %cow
-  %check = and i1 %valid, %plain
-  br i1 %check, label %header, label %runtime
-header:
-  %tagp = getelementptr i64, ptr %data, i64 -2
-  %tag = load i64, ptr %tagp, align 8
-  %marked = icmp eq i64 %tag, 18946059800236884
-  br i1 %marked, label %rc, label %runtime
-rc:
+  %check = and i1 %inside, %plain
+  br i1 %check, label %count, label %runtime
+count:
   %refp = getelementptr i64, ptr %data, i64 -1
   %refs = load atomic i64, ptr %refp acquire, align 8
   %unique = icmp eq i64 %refs, 1
   br i1 %unique, label %write, label %runtime
 write:
   %elem = getelementptr inbounds i64, ptr %data, i64 %i
-  %bits = load i64, ptr %src, align 1
-  store i64 %bits, ptr %elem, align 8
+  store i64 %value, ptr %elem, align 8
   ret void
 runtime:
-  call void @__mn_list_set(ptr %slot, i64 %i, ptr %src)
+  store i64 %value, ptr %kept, align 8
+  call void @__mn_list_set(ptr %slot, i64 %i, ptr %kept)
   ret void
 }"""
             )
-        self._L(f"call void @.mn.list.write8(ptr {slot}, i64 {index}, ptr {value})")
+        self._L(f"call void @.mn.list.write8(ptr {slot}, i64 {index}, i64 {value})")
 
     # --- IndexSet ---
     def _do_idx_set(self, i: IndexSet) -> None:
@@ -7068,11 +7062,15 @@ runtime:
                 self._L(f"store {LIST} {ov}, ptr {la}")
                 temporary = True
             iv = self._coerce(iv, it, I64) if it != I64 else iv
-            ea = self._alloca(vt, "es")
-            self._L(f"store {vt} {vv}, ptr {ea}")
             if vt in (I64, DBL) and self._triple.startswith(("x86_64-", "aarch64-")):
-                self._store_scalar_list_element(la, iv, ea)
+                if vt == DBL:
+                    bits = self._f("bits")
+                    self._L(f"{bits} = bitcast double {vv} to i64")
+                    vv = bits
+                self._store_scalar_list_element(la, iv, vv)
             else:
+                ea = self._alloca(vt, "es")
+                self._L(f"store {vt} {vv}, ptr {ea}")
                 self._rt("__mn_list_set", VOID, [PTR, I64, PTR], [(la, PTR), (iv, I64), (ea, PTR)])
             if temporary:
                 updated = self._f("list.set.updated")
