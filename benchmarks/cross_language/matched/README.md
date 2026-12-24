@@ -173,6 +173,34 @@ python3 "$bench/run.py" "${common[@]}" --out "$work/all.csv"
 Change `--cpu 8` throughout if CPU 8 is unavailable. The runner refuses to
 overwrite an existing output. Columns use nanoseconds. For the development
 build the second column is a trial number and the digest fields are blank.
+A JSON file beside each CSV records the compilers, archives and flags used.
+
+Bootstrap emits at `-O0` for development and `-O3` for release builds. The
+native compiler has no such setting for emitted MIR. Releases up to 5.62.0
+accepted `-O0` and `-O3` and ignored them, and later compilers reject them, so
+the runner passes neither and records `native_mir` as `default`. An explicit
+`--native-mir 3` stops the run unless the compiler accepts the flag and it
+changes the emitted module.
+
+### Comparing two builds of one version
+
+The paired scripts name the checkouts `baseline` (`--previous`) and `candidate`
+(`--current`, by default the working directory). Every home, cache, executable,
+digest and CSV row uses that name, so both may report the same version. Build
+`make build-rt` and `scripts/build_stage1.py` in each checkout first.
+
+```bash
+pair=(--previous "$baseline" --current "$candidate" --cpu 8)
+python3 "$bench/runtime_bench.py" "${pair[@]}" --reference "$work/ref" --pilot --out "$work/pilot4.csv"
+python3 "$bench/runtime_bench.py" "${pair[@]}" --reference "$work/ref" --rounds 4 --out "$work/runtime4.csv"
+python3 "$bench/dev_bench.py" "${pair[@]}" --reference "$work/ref" --trials 32 --out "$work/dev4.csv"
+python3 "$bench/compile_bench.py" "${pair[@]}" --trials 32 --out "$work/emit4.csv"
+```
+
+`runtime_bench.py` times baseline native, baseline bootstrap, candidate native
+and candidate bootstrap on seeds 101 to 808. After four rounds each of them has
+met every seed in every position. `run.py --baseline "$baseline" --rounds 2`
+times the same four beside GCC, Clang, Rust and Rattle in one session.
 
 ## Library sorting
 
@@ -255,7 +283,7 @@ excluded. These separate trials can differ from the six-language comparison.
 each version, warms each compiler once, then rotates all four builds
 through eight fresh processes each. It verifies the warm-up modules with
 `llvm-as` and compares each output digest with its own warm-up. Times
-include startup, parsing, lowering and writing LLVM at `-O0`. The main
+include startup, parsing, lowering and writing LLVM, at `-O0` for Bootstrap. The main
 development benchmark also compiles that LLVM and links an executable.
 
 ```bash

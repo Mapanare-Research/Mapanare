@@ -96,30 +96,47 @@ fn mir_list_of(elem: MIRType) -> MIRType:
     t.args.push(elem)
     t
 
-// Copy-in map policy shared by lowering and emission. Mirrors
-// mapanare/container_policy.py: only supported keys and resource-free or
-// String values have a built-in owned policy; aggregate values keep the
-// legacy raw constructor and transfer markers.
-pub fn map_copies_inputs(key_kind: Int, val_kind: Int) -> Bool:
-    if key_kind != TK_INT() && key_kind != TK_FLOAT() && key_kind != TK_STRING(): return false
-    if val_kind == TK_INT(): return true
-    if val_kind == TK_FLOAT(): return true
-    if val_kind == TK_BOOL(): return true
-    if val_kind == TK_CHAR(): return true
-    if val_kind == TK_STRING(): return true
-    return false
+// A signal is a map that holds its value under key 0. Maps are shared handles,
+// which is how every copy of a signal sees what is written through another.
+fn mir_signal_of(payload: MIRType) -> MIRType = new_mir_type_with_args("Signal", TK_MAP(), [mir_int(), payload])
 
-// Element types with a built-in owned-list copy/drop policy: String elements
-// get independent copies; List elements retain/release the inner COW buffer.
-pub fn list_copies_inputs(elem_kind: Int) -> Bool:
-    return elem_kind == TK_STRING() || elem_kind == TK_LIST() || elem_kind == TK_STRUCT()
-fn mir_signal() -> MIRType: return new_mir_type("Signal", TK_SIGNAL())
-fn mir_signal_of(payload: MIRType) -> MIRType:
-    let mut t: MIRType = mir_signal()
-    t.args.push(payload)
-    return t
+// Whether a value of type `a` can be stored where a `b` is kept. A type that
+// is not known yet goes with any other.
+fn same_type(a: MIRType, b: MIRType) -> Bool:
+    if a.kind == TK_UNKNOWN() || b.kind == TK_UNKNOWN(): return true
+    if a.kind != b.kind: return false
+    if a.kind == TK_STRUCT() || a.kind == TK_ENUM():
+        if a.name != b.name: return false
+    if a.kind == TK_FN() || len(a.args) != len(b.args): return true
+    for i in 0..len(a.args):
+        if !same_type(a.args[i], b.args[i]): return false
+    return true
+
+fn is_signal_type(ty: MIRType) -> Bool = ty.kind == TK_MAP() && ty.name == "Signal"
 fn mir_range() -> MIRType: return new_mir_type("Range", TK_RANGE())
 fn mir_fn_type() -> MIRType: return new_mir_type("<fn>", TK_FN())
+
+// A function type lists its parameters and then its result. A lambda's type
+// also carries the lambda's name.
+fn mir_fn_of(name: String, params: List<MIRType>, ret: MIRType) -> MIRType:
+    let mut parts: List<MIRType> = []
+    for i in 0..len(params): parts.push(params[i])
+    parts.push(ret)
+    return new_mir_type_with_args(name, TK_FN(), parts)
+
+fn fn_type_result(f: MIRType) -> MIRType:
+    if len(f.args) == 0: return mir_unknown()
+    return f.args[len(f.args) - 1]
+
+fn fn_type_param(f: MIRType, index: Int) -> MIRType:
+    if index >= len(f.args) - 1: return mir_unknown()
+    return f.args[index]
+
+fn emit_failure(message: String):
+    __mn_str_eprint("error: cannot generate code: ")
+    __mn_str_eprint(message)
+    __mn_str_eprint("\n")
+    __mn_exit(1)
 
 fn mir_struct(name: String) -> MIRType = new_mir_type(name, TK_STRUCT())
 
@@ -150,9 +167,6 @@ enum BinOpKind:
 
 enum UnaryOpKind:
     Neg, Not
-
-enum StreamOpKind:
-    Map, Filter, Fold, Take, Skip, Collect
 
 // Field pair for struct init
 struct FieldPair:
@@ -224,16 +238,6 @@ enum Instruction:
     // list was freed when the MatchBuildResult went out of scope, leaving
     // the Switch instruction with a dangling list pointer (v5.6.13).
     Switch(Value, String, String)
-    // Agents
-    AgentSpawn(Value, MIRType, List<Value>)
-    AgentSend(Value, String, Value)
-    AgentSync(Value, Value, String)
-    // Signals
-    SignalInit(Value, MIRType, Value)
-    SignalGet(Value, Value)
-    SignalSet(Value, Value)
-    // Streams
-    StreamOp(Value, StreamOpKind, Value, List<Value>)
     // Strings
     InterpConcat(Value, List<Value>)
     // SSA
@@ -248,8 +252,6 @@ enum Instruction:
     // coroutine to completion via __mn_coro_scheduler_run, then extract T.
     AwaitSuspend(Value, Value)
     BlockOn(Value, Value)
-    // Typed scalar helper and the distinct signal handles it reads.
-    SignalComputed(Value, String, List<Value>)
 
 // ---------------------------------------------------------------------------
 // Basic block
@@ -334,10 +336,8 @@ struct AgentInfo:
     inputs: List<String>
     outputs: List<String>
     method_names: List<String>
-    input_type: MIRType
-    output_type: MIRType
 
-fn new_agent_info(name: String, inputs: List<String>, outputs: List<String>, methods: List<String>, input_type: MIRType, output_type: MIRType) -> AgentInfo = new AgentInfo { name: name, inputs: inputs, outputs: outputs, method_names: methods, input_type: input_type, output_type: output_type }
+fn new_agent_info(name: String, inputs: List<String>, outputs: List<String>, methods: List<String>) -> AgentInfo = new AgentInfo { name: name, inputs: inputs, outputs: outputs, method_names: methods }
 
 struct PipeInfo:
     name: String
@@ -426,6 +426,11 @@ struct LambdaEntry:
 
 fn new_lambda_entry(var_name: String, fn_name: String) -> LambdaEntry = new LambdaEntry { var_name: var_name, fn_name: fn_name }
 
+// What a call needs to know about a function that may be lowered later.
+struct FnSig:
+    params: List<MIRType>
+    ret: MIRType
+
 // ---------------------------------------------------------------------------
 // Enum-to-string conversion (used by emit_llvm.mn and pretty-printer)
 // ---------------------------------------------------------------------------
@@ -450,15 +455,6 @@ pub fn unaryop_kind_to_str(op: UnaryOpKind) -> String:
     match op:
         Neg => return "neg"
         Not => return "not"
-
-pub fn streamop_kind_to_str(op: StreamOpKind) -> String:
-    match op:
-        Map => return "map"
-        Filter => return "filter"
-        Fold => return "fold"
-        Take => return "take"
-        Skip => return "skip"
-        Collect => return "collect"
 
 // ---------------------------------------------------------------------------
 // String-tagged dispatch: instr_kind + field accessors
@@ -499,14 +495,6 @@ pub fn instr_kind(i: Instruction) -> String:
         Jump(_) => return "jump"
         Branch(_, _, _) => return "branch"
         Switch(_, _, _) => return "switch"
-        AgentSpawn(_, _, _) => return "agent_spawn"
-        AgentSend(_, _, _) => return "agent_send"
-        AgentSync(_, _, _) => return "agent_sync"
-        SignalInit(_, _, _) => return "signal_init"
-        SignalComputed(_, _, _) => return "signal_computed"
-        SignalGet(_, _) => return "signal_get"
-        SignalSet(_, _) => return "signal_set"
-        StreamOp(_, _, _, _) => return "stream_op"
         InterpConcat(_, _) => return "interp_concat"
         Phi(_, _) => return "phi"
         Move(_) => return "move"
@@ -542,12 +530,6 @@ pub fn instr_dest(i: Instruction) -> Value:
         WrapErr(d, _) => return d
         Unwrap(d, _) => return d
         Call(d, _, _) => return d
-        AgentSpawn(d, _, _) => return d
-        AgentSync(d, _, _) => return d
-        SignalInit(d, _, _) => return d
-        SignalComputed(d, _, _) => return d
-        SignalGet(d, _) => return d
-        StreamOp(d, _, _, _) => return d
         InterpConcat(d, _) => return d
         Phi(d, _) => return d
         AwaitSuspend(d, _) => return d
@@ -693,14 +675,7 @@ pub fn instr_call_args(i: Instruction) -> List<Value>:
 
 // Return
 pub fn instr_return_val(i: Instruction) -> Option<Value>:
-    // Passes own the returned box. Keep the instruction's box alive for the
-    // next pass, including when the inliner decides to leave the call intact.
-    match i:
-        Return(v) =>:
-            match v:
-                Some(value) => return Some(value)
-                _ => return none
-        _ => return none
+    match i { Return(v) => return v, _ => return none }
 
 // Jump
 pub fn instr_jump_target(i: Instruction) -> String:
@@ -721,55 +696,6 @@ pub fn instr_switch_cases(i: Instruction) -> String:
     match i { Switch(_, c, _) => return c, _ => return "" }
 pub fn instr_switch_default(i: Instruction) -> String:
     match i { Switch(_, _, d) => return d, _ => return "" }
-
-// AgentSpawn
-pub fn instr_agent_type(i: Instruction) -> MIRType:
-    match i { AgentSpawn(_, t, _) => return t, _ => return mir_void() }
-pub fn instr_agent_args(i: Instruction) -> List<Value>:
-    match i { AgentSpawn(_, _, a) => return a, _ => let empty: List<Value> = []; return empty }
-
-// AgentSend
-pub fn instr_agentsend_agent(i: Instruction) -> Value:
-    match i { AgentSend(a, _, _) => return a, _ => return void_value() }
-pub fn instr_agentsend_channel(i: Instruction) -> String:
-    match i { AgentSend(_, c, _) => return c, _ => return "" }
-pub fn instr_agentsend_val(i: Instruction) -> Value:
-    match i { AgentSend(_, _, v) => return v, _ => return void_value() }
-
-// AgentSync
-pub fn instr_agentsync_agent(i: Instruction) -> Value:
-    match i { AgentSync(_, a, _) => return a, _ => return void_value() }
-pub fn instr_agentsync_channel(i: Instruction) -> String:
-    match i { AgentSync(_, _, c) => return c, _ => return "" }
-
-// SignalInit
-pub fn instr_signal_type(i: Instruction) -> MIRType:
-    match i { SignalInit(_, t, _) => return t, _ => return mir_void() }
-pub fn instr_signal_val(i: Instruction) -> Value:
-    match i { SignalInit(_, _, v) => return v, _ => return void_value() }
-
-pub fn instr_signal_helper(i: Instruction) -> String:
-    match i { SignalComputed(_, name, _) => return name, _ => return "" }
-pub fn instr_signal_deps(i: Instruction) -> List<Value>:
-    match i { SignalComputed(_, _, deps) => return deps, _ => let empty: List<Value> = []; return empty }
-
-// SignalGet
-pub fn instr_signalget_sig(i: Instruction) -> Value:
-    match i { SignalGet(_, s) => return s, _ => return void_value() }
-
-// SignalSet
-pub fn instr_signalset_sig(i: Instruction) -> Value:
-    match i { SignalSet(s, _) => return s, _ => return void_value() }
-pub fn instr_signalset_val(i: Instruction) -> Value:
-    match i { SignalSet(_, v) => return v, _ => return void_value() }
-
-// StreamOp
-pub fn instr_streamop_kind(i: Instruction) -> StreamOpKind:
-    match i { StreamOp(_, k, _, _) => return k, _ => return StreamOpKind::Map }
-pub fn instr_streamop_source(i: Instruction) -> Value:
-    match i { StreamOp(_, _, s, _) => return s, _ => return void_value() }
-pub fn instr_streamop_args(i: Instruction) -> List<Value>:
-    match i { StreamOp(_, _, _, a) => return a, _ => let empty: List<Value> = []; return empty }
 
 // InterpConcat
 pub fn instr_concat_parts(i: Instruction) -> List<Value>:
@@ -796,8 +722,61 @@ pub fn instr_block_on_future(i: Instruction) -> Value:
 // with coro.id/coro.begin/initial-suspend.
 pub fn fn_is_async(f: MIRFunction) -> Bool:
     let mut i: Int = 0
-    for _ in 0..512:
+    while true:
         if i >= len(f.decorators): return false
         if f.decorators[i] == "async": return true
         i = i + 1
     return false
+
+// ---------------------------------------------------------------------------
+// Name lookup
+// ---------------------------------------------------------------------------
+
+// Chained hash index over a list of names. A later duplicate wins.
+struct NameIndex:
+    buckets: List<Int>
+    nexts: List<Int>
+    names: List<String>
+
+fn name_bucket(name: String, size: Int) -> Int:
+    let mut h: Int = len(name)
+    for i in 0..len(name):
+        h = (h * 31 + name.byte_at(i)) % 1048573
+    return h % size
+
+fn build_name_index(names: List<String>) -> NameIndex:
+    let n: Int = len(names)
+    let mut size: Int = 16
+    while size < n:
+        size = size * 2
+    let mut buckets: List<Int> = []
+    for _ in 0..size:
+        buckets.push(-1)
+    let mut nexts: List<Int> = []
+    for i in 0..n:
+        let b: Int = name_bucket(names[i], size)
+        nexts.push(buckets[b])
+        buckets[b] = i
+    return new NameIndex { buckets: buckets, nexts: nexts, names: names }
+
+fn find_name(ix: NameIndex, name: String) -> Int:
+    let size: Int = len(ix.buckets)
+    if size == 0: return -1
+    let mut i: Int = ix.buckets[name_bucket(name, size)]
+    while i >= 0:
+        if ix.names[i] == name: return i
+        i = ix.nexts[i]
+    return -1
+
+// Same index with one more name. The chains stay short because the table
+// doubles whenever names outnumber buckets.
+fn add_name(ix: NameIndex, name: String) -> NameIndex:
+    let mut next: NameIndex = ix
+    if len(ix.names) >= len(ix.buckets):
+        next.names.push(name)
+        return build_name_index(next.names)
+    let b: Int = name_bucket(name, len(ix.buckets))
+    next.nexts.push(ix.buckets[b])
+    next.buckets[b] = len(ix.names)
+    next.names.push(name)
+    return next

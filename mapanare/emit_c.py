@@ -34,11 +34,7 @@ import os
 import re
 from dataclasses import dataclass, field
 
-from mapanare.agent_ownership import (
-    _agent_string_copies,
-    _private_agent_spawns,
-    _worker_channel_types,
-)
+from mapanare.agent_ownership import agent_makers, agent_owners, takes_reference
 from mapanare.mir import (
     AgentSend,
     AgentSpawn,
@@ -92,8 +88,9 @@ from mapanare.mir import (
     WrapNone,
     WrapOk,
     WrapSome,
+    is_defined_value,
 )
-from mapanare.types import TypeKind
+from mapanare.types import TypeInfo, TypeKind
 
 # ---------------------------------------------------------------------------
 # Constants
@@ -246,6 +243,12 @@ class CEmitter:
         self._local_types: dict[str, str] = {}  # var_name → C type
         self._phi_info: _PhiInfo = _PhiInfo()
         self._declared_locals: set[str] = set()
+        self._agent_owners: dict[str, str] = {}  # variable -> its reference to an agent
+
+        # Agent parameters that never escape, and helpers already written
+        self._agent_makers: set[str] = set()
+        self._agent_callees: set[str] = set()
+        self._helpers_done: set[str] = set()
 
         # Track which types need Option/Result wrappers
         self._option_types: set[str] = set()  # set of inner C type strings
@@ -335,7 +338,7 @@ class CEmitter:
         if kind == TypeKind.STREAM:
             return "MnStream*"
         if kind == TypeKind.AGENT:
-            return "mapanare_agent_t*"
+            return "void*"  # an __mn_agent_start box
         if kind == TypeKind.TENSOR:
             return "mapanare_tensor_t*"
 
@@ -400,6 +403,8 @@ class CEmitter:
         for fn in module.functions:
             self._fn_names.add(fn.name)
             self._fn_map[fn.name] = fn
+        self._agent_makers = agent_makers(module.functions)
+        self._agent_callees = {fn.name.lstrip("%") for fn in module.functions}
 
         # Pre-scan all functions for string constants and Option/Result types
         self._prescan_module(module)
@@ -434,9 +439,6 @@ class CEmitter:
         self._w()
         self._emit_extern_decls(module)
         self._w()
-        self._agents = module.agents
-        self._emit_worker_callbacks(module)
-
         # Emit function bodies
         for fn in module.functions:
             self._emit_function(fn)
@@ -838,6 +840,10 @@ class CEmitter:
                     # Only skip if the Const was for the same variable
                     continue
 
+                if isinstance(inst, Call) and inst.fn_name == "__mn_sb_new":
+                    types[vname] = "MnStringBuilder*"
+                    continue
+
                 # Resolve from MIR type
                 ct = self._c_type(dest.ty)
 
@@ -983,12 +989,6 @@ class CEmitter:
         self._local_types = {}
         self._declared_locals = set()
         self._signal_locals: list[str] = []
-        self._worker_owners = _private_agent_spawns(fn)
-        self._worker_strings = (
-            self._worker_string_owners(fn)
-            if self._worker_owners or fn.name in self._worker_handlers
-            else set()
-        )
         self._signal_adapters: dict[str, str] = {}
         for block in fn.blocks:
             for inst in block.instructions:
@@ -1005,6 +1005,8 @@ class CEmitter:
                 self._w(f"static void {adapter}(void *out, void *ctx) {{")
                 self._w(f"    *({ct} *)out = {self._fn_c_name(helper.name)}({args});")
                 self._w("}")
+
+        self._emit_agent_and_stream_helpers(fn)
 
         # Pre-propagate types
         self._propagated_types = self._propagate_types(fn)
@@ -1033,6 +1035,9 @@ class CEmitter:
 
         # Pre-declare all local variables used in blocks
         self._emit_local_declarations(fn)
+        self._emit_stream_locals(fn)
+        for owner in self._agent_owners.values():
+            self._w(f"void *{owner} = NULL;")
 
         self._w()
 
@@ -1087,6 +1092,7 @@ class CEmitter:
                 pt in self._structs
                 or pt.startswith("MnOption_")
                 or pt.startswith("MnResult_")
+                or pt == "MnStringBuilder*"
                 or pt == "MnString"
                 or pt == "MnList"
             ):
@@ -1160,7 +1166,8 @@ class CEmitter:
                 info.declarations[dest_name] = ctype
                 for pred_label, incoming_val in inst.incoming:
                     stores = info.stores.setdefault(pred_label, [])
-                    stores.append((dest_name, self._val(incoming_val)))
+                    given = self._val(incoming_val) if is_defined_value(incoming_val) else "mn_void"
+                    stores.append((dest_name, given))
         return info
 
     # ------------------------------------------------------------------
@@ -1183,17 +1190,15 @@ class CEmitter:
             self._indent_inc()
 
         for inst in block.instructions:
-            if isinstance(inst, Phi):
-                continue  # Handled by predecessor stores
-            self._emit_instruction(inst, block.label)
+            if not isinstance(inst, Phi):  # Handled by predecessor stores
+                self._emit_instruction(inst, block.label)
+            self._own_agent(inst)
 
     # ------------------------------------------------------------------
     # Instruction dispatch
     # ------------------------------------------------------------------
 
     def _emit_instruction(self, inst: Instruction, block_label: str) -> None:  # noqa: C901
-        if isinstance(inst, (AgentSync, BinOp, Call)) and inst.dest.name in self._worker_strings:
-            self._w(f"__mn_str_free_v({self._val(inst.dest)});")
         if isinstance(inst, Const):
             self._emit_const(inst)
         elif isinstance(inst, Copy):
@@ -1372,11 +1377,6 @@ class CEmitter:
     def _emit_copy(self, inst: Copy) -> None:
         dest_name = self._val(inst.dest)
         src_name = self._val(inst.src)
-        if inst.dest.name in self._worker_strings:
-            self._w(f"{{ MnString __mn_snapshot = __mn_str_copy({src_name});")
-            self._w(f"  __mn_str_free_v({dest_name});")
-            self._w(f"  {dest_name} = __mn_snapshot; }}")
-            return
         dest_ct = self._local_types.get(dest_name, "int64_t")
         src_ct = self._local_types.get(src_name, "int64_t")
         if dest_ct != src_ct and dest_ct not in ("int64_t", "double", "void"):
@@ -1883,10 +1883,7 @@ class CEmitter:
                 elif kind == TypeKind.BOOL:
                     self._w(f"{dest} = __mn_str_from_bool({av});")
                 elif kind == TypeKind.STRING:
-                    if inst.dest.name in self._worker_strings:
-                        self._w(f"{dest} = __mn_str_copy({av});")
-                    else:
-                        self._w(f"{dest} = {av};")
+                    self._w(f"{dest} = {av};")
                 else:
                     self._w(f"{dest} = __mn_str_from_int((int64_t){av});")
             return
@@ -2000,6 +1997,21 @@ class CEmitter:
                 self._w(f"{dest} = {rt_name}({args_str});")
             return
 
+        if fn_name in ("__mn_agent_halt", "__mn_range_free") and inst.args:
+            self._w(f"{fn_name}({args[0]});")
+            return
+        if fn_name == "__mn_stream_free_chain" and inst.args:
+            self._w(f"__mn_stream_free_chain({args[0]}); {args[0]} = NULL;")
+            return
+        if fn_name in ("__iter_has_next", "__iter_next") and inst.args:
+            if inst.args[0].ty.kind == TypeKind.STREAM:
+                out = f"__stream_out_{args[0]}"
+                if fn_name == "__iter_has_next":
+                    self._w(f"{dest} = __mn_stream_next({args[0]}, {out});")
+                else:
+                    self._w(f"memcpy(&{dest}, {out}, sizeof({dest}));")
+                return
+
         # --- Iterator protocol (C runtime functions) ---
         if fn_name == "__iter_has_next":
             # C runtime: int8_t __iter_has_next(void *iter)
@@ -2058,6 +2070,10 @@ class CEmitter:
                     coerced_args[pi] = tmp
         args_str = ", ".join(coerced_args)
         ret_type = self._c_type(inst.dest.ty)
+        if fn_name == "__mn_sb_new":
+            ret_type = "MnStringBuilder*"
+        if fn_name in self._fn_map and self._fn_map[fn_name].return_type.kind == TypeKind.VOID:
+            ret_type = "void"  # the dest is a placeholder; C cannot assign a void call
         n_coerced = sum(1 for a in coerced_args if a.startswith("__coerce_"))
         if ret_type == "void":
             self._w(f"{c_name}({args_str});")
@@ -2096,11 +2112,12 @@ class CEmitter:
 
     def _emit_return(self, inst: Return, block_label: str) -> None:
         self._emit_phi_stores(block_label)
-        for name in self._worker_owners:
-            self._w(f"mapanare_agent_close({_safe_name(name)});")
-        for name in sorted(self._worker_strings):
-            if inst.val is None or name != inst.val.name:
-                self._w(f"__mn_str_free_v({_safe_name(name)});")
+        if inst.val is not None and self._agent_owners and self._cur_fn is not None:
+            if self._cur_fn.return_type.kind == TypeKind.AGENT:
+                self._w(f"__mn_box_retain({self._val(inst.val)});")
+        # A last reference first handles the messages already queued.
+        for owner in self._agent_owners.values():
+            self._w(f"__mn_box_release({owner}); {owner} = NULL;")
         if self._cur_fn and self._cur_fn.return_type.kind in (
             TypeKind.VOID,
             TypeKind.INT,
@@ -2288,98 +2305,91 @@ class CEmitter:
 
     # --- Agents ---
 
-    @staticmethod
-    def _worker_string_owners(fn: MIRFunction) -> set[str]:
-        # Keep numeric conversions and concatenations used to build requests
-        # alive through send_copy, then retire them on reassignment or return.
-        owned = {
-            inst.dest.name
-            for block in fn.blocks
-            for inst in block.instructions
-            if (
-                isinstance(inst, BinOp)
-                and inst.op == BinOpKind.ADD
-                and inst.dest.ty.kind == TypeKind.STRING
-            )
-            or (isinstance(inst, Call) and inst.fn_name in ("str", "toString"))
-        }
-        return _agent_string_copies(fn, owned)
+    # Agents and streams use the same runtime calls as the LLVM emitter. The
+    # lowerer has already refused what the Python compiler does not support
+    # (see ``Lowerer._lower_agent`` and ``Lowerer._lower_stream_op``).
 
-    def _worker_payload_type(self, ty: MIRType) -> tuple[str, str]:
-        # C uses int64_t for Bool and Char. The worker slot uses one byte.
-        if ty.kind in (TypeKind.BOOL, TypeKind.CHAR):
-            return "uint8_t", "1"
-        if ty.kind == TypeKind.STRING:
-            return "MnString", "-1"
-        return self._c_type(ty), "8"
+    def _handle_fn(self, agent: str) -> MIRFunction:
+        return self._fn_map[f"{agent}_handle"]
 
-    def _emit_worker_callbacks(self, module: MIRModule) -> None:
-        self._worker_handlers: set[str] = set()
-        spawns = (
-            inst
-            for fn in module.functions
-            for block in fn.blocks
-            for inst in block.instructions
-            if isinstance(inst, AgentSpawn)
-        )
-        for inst in spawns:
-            name = inst.agent_type.type_info.name
-            info = module.agents.get(name)
-            if info is None or inst.args:
-                raise ValueError(f"expected a locally defined agent without arguments, got {name}")
-            handle = f"{name}_handle"
-            if handle in self._worker_handlers:
-                continue
-            inp, out = _worker_channel_types(info)
-            method = self._fn_map.get(handle)
-            if (
-                method is None
-                or [p.ty for p in method.params] != [inp]
-                or method.return_type != out
-            ):
-                raise ValueError(f"agent {name} handle signature must match its channels")
-            self._worker_handlers.add(handle)
-            in_type, _ = self._worker_payload_type(inp)
-            out_type, _ = self._worker_payload_type(out)
-            self._w(f"static void __mn_worker_{_safe_name(name)}(void *slot) {{")
-            self._w(f"    {in_type} input;")
-            self._w("    memcpy(&input, slot, sizeof(input));")
-            self._w(f"    {out_type} result = {self._fn_c_name(handle)}(input);")
-            self._w("    memcpy(slot, &result, sizeof(result));")
-            self._w("}")
+    def _emit_agent_and_stream_helpers(self, fn: MIRFunction) -> None:
+        """Write the step functions and stream thunks ``fn`` needs, once each."""
+        owners = agent_owners(fn, self._agent_callees, self._agent_makers)
+        self._agent_owners = {name: f"__agent_{_safe_name(name)}" for name in sorted(owners)}
+        for block in fn.blocks:
+            for inst in block.instructions:
+                if isinstance(inst, AgentSpawn):
+                    self._emit_agent_step(inst.agent_type.type_info.name)
+                elif isinstance(inst, StreamOp) and inst.op_kind in (
+                    StreamOpKind.MAP,
+                    StreamOpKind.FILTER,
+                    StreamOpKind.FOLD,
+                ):
+                    self._emit_stream_thunk(inst)
+
+    def _emit_agent_step(self, agent: str) -> None:
+        """``__mn_step_<Agent>`` handles one message box and returns a reply box."""
+        step = f"__mn_step_{_safe_name(agent)}"
+        if step in self._helpers_done:
+            return
+        self._helpers_done.add(step)
+        handle = self._handle_fn(agent)
+        in_ct = self._c_type(handle.params[0].ty)
+        out_ct = self._c_type(handle.return_type)
+        call = f"{self._fn_c_name(handle.name)}(*({in_ct} *)msg)"
+        self._w(f"static void *{step}(void *state, void *msg) {{")
+        self._w("    (void)state;")
+        if out_ct == "void":
+            self._w(f"    {call};")
+            self._w("    return NULL;")
+        else:
+            drop = "__mn_str_drop" if out_ct == "MnString" else "NULL"
+            self._w(f"    void *reply = __mn_box_new(sizeof({out_ct}), {drop});")
+            self._w(f"    *({out_ct} *)reply = {call};")
+            self._w("    return reply;")
+        self._w("}")
 
     def _emit_agent_spawn(self, inst: AgentSpawn) -> None:
         dest = self._val(inst.dest)
-        info = self._agents[inst.agent_type.type_info.name]
-        _, size = self._worker_payload_type(info.output_types[info.outputs[0]])
-        worker = f"__mn_worker_{_safe_name(info.name)}"
-        self._w(f"mapanare_agent_close({dest});")
-        self._w(f"{dest} = mapanare_agent_new_worker({worker}, {size});")
-        self._w(f"mapanare_agent_spawn_worker({dest});")
+        agent = inst.agent_type.type_info.name
+        label = _escape_c_string(agent)
+        self._w(f'{dest} = __mn_agent_start("{label}", __mn_step_{_safe_name(agent)}, NULL, NULL);')
+
+    def _own_agent(self, inst: Instruction) -> None:
+        """Give the variable that ``inst`` sets its own reference to the agent."""
+        dest = getattr(inst, "dest", None)
+        owner = self._agent_owners.get(dest.name) if isinstance(dest, Value) else None
+        if owner is None:
+            return
+        assert isinstance(dest, Value)
+        agent = self._val(dest)
+        # Take the new reference first: both can be the same agent.
+        if not takes_reference(inst):
+            self._w(f"__mn_box_retain({agent});")
+        self._w(f"{{ void *__old = {owner}; {owner} = {agent}; __mn_box_release(__old); }}")
 
     def _emit_agent_send(self, inst: AgentSend) -> None:
         agent = self._val(inst.agent)
         val = self._val(inst.val)
-        info = self._agents.get(inst.agent.ty.type_info.name)
-        if info is None or inst.channel not in info.input_types:
-            raise ValueError(f"unknown agent input channel '{inst.channel}'")
-        ty = info.input_types[inst.channel]
-        if ty != inst.val.ty:
-            raise ValueError(f"message type does not match agent input '{inst.channel}'")
-        ct, size = self._worker_payload_type(ty)
-        self._w(f"{{ {ct} __msg = {val};")
-        self._w(f"  mapanare_agent_send_copy({agent}, &__msg, {size}); }}")
+        ct = self._c_type(self._handle_fn(inst.agent.ty.type_info.name).params[0].ty)
+        if ct == "MnString":
+            # The box holds its own copy of the string.
+            self._w(f"{{ MnString __msg = {val}; void *__box = __mn_str_box(&__msg);")
+        else:
+            self._w(f"{{ void *__box = __mn_box_new(sizeof({ct}), NULL);")
+            self._w(f"  *({ct} *)__box = {val};")
+        self._w(f"  __mn_agent_put({agent}, __box, 1); __mn_box_release(__box); }}")
 
     def _emit_agent_sync(self, inst: AgentSync) -> None:
         dest = self._val(inst.dest)
         agent = self._val(inst.agent)
-        info = self._agents.get(inst.agent.ty.type_info.name)
-        if info is None or inst.channel not in info.output_types:
-            raise ValueError(f"unknown agent output channel '{inst.channel}'")
-        ct, size = self._worker_payload_type(info.output_types[inst.channel])
-        self._w(f"{{ {ct} __out;")
-        self._w(f"  mapanare_agent_recv_blocking_copy({agent}, &__out, {size});")
-        self._w(f"  {dest} = __out; }}")
+        ct = self._c_type(self._handle_fn(inst.agent.ty.type_info.name).return_type)
+        self._w(f"{{ void *__box = __mn_agent_take({agent}, -1);")
+        self._w(f"  {dest} = *({ct} *)__box;")
+        if ct == "MnString":
+            # Move the string out, so releasing the box frees nothing.
+            self._w("  memset(__box, 0, sizeof(MnString));")
+        self._w("  __mn_box_release(__box); }")
 
     # --- Signals ---
 
@@ -2426,53 +2436,106 @@ class CEmitter:
         self._w(f"__mn_signal_subscribe({signal}, (MnSignalCallback){sub}, NULL);")
 
     # --- Streams ---
+    #
+    # A stage takes over the stream it reads from, and a terminal operation
+    # (collect, fold or the end of a for loop) frees the whole chain.
+
+    def _stream_elem(self, value: Value) -> MIRType:
+        args = value.ty.type_info.args
+        return MIRType(type_info=args[0] if args else TypeInfo(kind=TypeKind.INT))
+
+    def _stream_target(self, inst: StreamOp) -> MIRFunction:
+        target = inst.fn_name.lstrip("%")
+        fn = self._fn_map.get(target) or self._fn_map.get("%" + target)
+        if fn is None:
+            raise ValueError(f"stream {inst.op_kind.name.lower()}: unknown function '{target}'")
+        return fn
+
+    def _stream_thunk_name(self, inst: StreamOp) -> str:
+        op = inst.op_kind.name.lower()
+        return f"__mn_stream_{op}_{_safe_name(inst.fn_name.lstrip('%'))}"
+
+    def _emit_stream_thunk(self, inst: StreamOp) -> None:
+        """Adapt a callback to the stream engine's calling convention."""
+        thunk = self._stream_thunk_name(inst)
+        if thunk in self._helpers_done:
+            return
+        self._helpers_done.add(thunk)
+        fn = self._stream_target(inst)
+        wanted = 2 if inst.op_kind == StreamOpKind.FOLD else 1
+        params = [self._c_type(p.ty) for p in fn.params]
+        # A lambda's own first parameter is its (empty) environment.
+        lead = [f"({params[0]}){{0}}"] if len(params) == wanted + 1 else []
+        tys = params[len(lead) :]
+        callee = self._fn_c_name(fn.name)
+        if inst.op_kind == StreamOpKind.MAP:
+            out = self._c_type(fn.return_type)
+            args = ", ".join(lead + [f"*(const {tys[0]} *)in"])
+            self._w(f"static void {thunk}(void *out, const void *in, void *env) {{")
+            self._w(f"    (void)env; *({out} *)out = {callee}({args});")
+        elif inst.op_kind == StreamOpKind.FILTER:
+            args = ", ".join(lead + [f"*(const {tys[0]} *)in"])
+            self._w(f"static int64_t {thunk}(const void *in, void *env) {{")
+            self._w(f"    (void)env; return {callee}({args}) ? 1 : 0;")
+        else:
+            args = ", ".join(lead + [f"*({tys[0]} *)acc", f"*(const {tys[1]} *)in"])
+            self._w(f"static void {thunk}(void *acc, const void *in, void *env) {{")
+            self._w(f"    (void)env; *({tys[0]} *)acc = {callee}({args});")
+        self._w("}")
+
+    def _emit_stream_locals(self, fn: MIRFunction) -> None:
+        """Each stream source gets a list header the stream can point to, and
+        each stream a for loop reads gets a buffer for the next element."""
+        for block in fn.blocks:
+            for inst in block.instructions:
+                if isinstance(inst, StreamInit):
+                    self._w(f"MnList __stream_src_{self._val(inst.dest)};")
+                elif (
+                    isinstance(inst, Call)
+                    and inst.fn_name == "__iter_has_next"
+                    and inst.args
+                    and inst.args[0].ty.kind == TypeKind.STREAM
+                ):
+                    out = f"__stream_out_{self._val(inst.args[0])}"
+                    if out not in self._declared_locals:
+                        self._declared_locals.add(out)
+                        self._w(f"_Alignas(16) unsigned char {out}[16];")
 
     def _emit_stream_init(self, inst: StreamInit) -> None:
         dest = self._val(inst.dest)
         source = self._val(inst.source)
-        elem_size = self._elem_size(inst.elem_type)
-        self._w(f"{dest} = __mn_stream_from_list(&{source}, {elem_size});")
+        size = self._elem_size(self._stream_elem(inst.dest))
+        self._w(f"__stream_src_{dest} = {source};")
+        self._w(f"{dest} = __mn_stream_from_list(&__stream_src_{dest}, {size});")
 
     def _emit_stream_op(self, inst: StreamOp) -> None:
         dest = self._val(inst.dest)
         source = self._val(inst.source)
-
-        if inst.op_kind == StreamOpKind.MAP:
-            fn = self._fn_c_name(inst.fn_name) if inst.fn_name else "NULL"
-            elem_size = (
-                self._elem_size(inst.elem_type)
-                if hasattr(inst, "elem_type") and inst.elem_type
-                else "0"
-            )
-            self._w(f"{dest} = __mn_stream_map({source}, (MnStreamMapFn){fn}, NULL, {elem_size});")
-        elif inst.op_kind == StreamOpKind.FILTER:
-            fn = self._fn_c_name(inst.fn_name) if inst.fn_name else "NULL"
-            self._w(f"{dest} = __mn_stream_filter({source}, (MnStreamFilterFn){fn}, NULL);")
-        elif inst.op_kind == StreamOpKind.TAKE:
-            count = self._val(inst.args[0]) if inst.args else "0"
-            self._w(f"{dest} = __mn_stream_take({source}, {count});")
-        elif inst.op_kind == StreamOpKind.SKIP:
-            count = self._val(inst.args[0]) if inst.args else "0"
-            self._w(f"{dest} = __mn_stream_skip({source}, {count});")
-        elif inst.op_kind == StreamOpKind.COLLECT:
-            self._w("/* stream collect */")
-            elem_size = (
-                self._elem_size(inst.elem_type)
-                if hasattr(inst, "elem_type") and inst.elem_type
-                else "0"
-            )
-            self._w(f"{dest} = __mn_stream_collect({source}, {elem_size});")
-        elif inst.op_kind == StreamOpKind.FOLD:
-            fn = self._fn_c_name(inst.fn_name) if inst.fn_name else "NULL"
-            init_val = self._val(inst.args[0]) if inst.args else "NULL"
-            self._w("/* stream fold */")
-            fold_call = (
-                f"__mn_stream_fold({source}, &{init_val}, sizeof({init_val}),"
-                f" (MnStreamFoldFn){fn}, NULL, &{dest});"
-            )
-            self._w(fold_call)
+        kind = inst.op_kind
+        if kind == StreamOpKind.MAP:
+            size = self._elem_size(self._stream_elem(inst.dest))
+            thunk = self._stream_thunk_name(inst)
+            self._w(f"{dest} = __mn_stream_map({source}, {thunk}, NULL, {size});")
+        elif kind == StreamOpKind.FILTER:
+            thunk = self._stream_thunk_name(inst)
+            self._w(f"{dest} = __mn_stream_filter({source}, {thunk}, NULL);")
+        elif kind in (StreamOpKind.TAKE, StreamOpKind.SKIP):
+            name = "__mn_stream_take" if kind == StreamOpKind.TAKE else "__mn_stream_skip"
+            self._w(f"{dest} = {name}({source}, {self._val(inst.args[0])});")
+        elif kind == StreamOpKind.COLLECT:
+            size = self._elem_size(self._stream_elem(inst.source))
+            self._w(f"{dest} = __mn_stream_collect({source}, {size});")
+            self._w(f"__mn_stream_free_chain({source}); {source} = NULL;")
+        elif kind == StreamOpKind.FOLD:
+            ct = self._c_type(inst.args[0].ty)
+            thunk = self._stream_thunk_name(inst)
+            init = self._val(inst.args[0])
+            self._w(f"{{ {ct} __init = {init}; {ct} __out = __init;")
+            self._w(f"  __mn_stream_fold({source}, &__init, sizeof({ct}), {thunk}, NULL, &__out);")
+            self._w(f"  {dest} = __out; }}")
+            self._w(f"__mn_stream_free_chain({source}); {source} = NULL;")
         else:
-            self._w(f"/* unhandled stream op: {inst.op_kind} */")
+            raise ValueError(f"stream operation {kind.name.lower()} has no C lowering")
 
     # ------------------------------------------------------------------
     # main() wrapper

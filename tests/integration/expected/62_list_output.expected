@@ -1,0 +1,3 @@
+declare i64 @foo()
+declare void @bar()
+declare double @baz()

@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import os
 import sys
+from collections.abc import Iterator
+from contextvars import ContextVar
 from functools import cached_property
 from pathlib import Path
 from typing import Any
@@ -139,11 +141,23 @@ class ParseErrors(Exception):
         super().__init__(f"Parse errors ({len(errors)}):\n{msgs}")
 
 
+# The line in the source for each line that the grammar sees, while parsing.
+# The two differ because closing a colon block adds a line with a ``}``.
+_source_lines: ContextVar[list[int] | None] = ContextVar("_source_lines", default=None)
+
+
+def _source_line(line: int | None) -> int:
+    lines = _source_lines.get()
+    if lines is None or not line:
+        return line or 0
+    return lines[min(line, len(lines)) - 1]
+
+
 def _span_from_token(t: Token) -> Span:
     return Span(
-        line=t.line or 0,
+        line=_source_line(t.line),
         column=t.column or 0,
-        end_line=t.end_line or t.line or 0,
+        end_line=_source_line(t.end_line or t.line),
         end_column=t.end_column or (t.column or 0) + len(str(t)),
     )
 
@@ -155,7 +169,8 @@ def _child_span(child: Any) -> tuple[int, int, int, int] | None:
         if sl == 0:
             return None
         sc = child.column or 0
-        return (sl, sc, child.end_line or sl, child.end_column or (sc + len(str(child))))
+        end = child.end_column or (sc + len(str(child)))
+        return (_source_line(sl), sc, _source_line(child.end_line or sl), end)
     if isinstance(child, ASTNode):
         sl = child.span.line
         if sl == 0:
@@ -270,7 +285,7 @@ def _parse_interp_expr(expr_text: str, parent_span: Span) -> Expr:
     # Wrap in a minimal program: fn __interp__() -> Void { return <expr> }
     wrapper = f"fn __interp__() {{ return {expr_text} }}"
     try:
-        program = parse(wrapper, filename="<interp>")
+        program = parse(wrapper, filename="<interp>", line=parent_span.line)
         # Extract the expression from the return statement
         if program.definitions:
             fn_def = program.definitions[0]
@@ -2049,6 +2064,30 @@ class MapanareTransformer(Transformer):  # type: ignore[type-arg]
 _GRAMMAR_PATH = Path(__file__).parent / "mapanare.lark"
 
 
+class _JoinLines:
+    """Drops line breaks inside ``( )``, ``[ ]``, ``#{ }`` and ``new Name { }``.
+
+    Other braces hold statements or members, which line breaks separate.
+    """
+
+    always_accept = ("NEWLINE",)
+
+    def process(self, stream: Iterator[Token]) -> Iterator[Token]:
+        joined = [False]
+        before = ("", "")
+        for token in stream:
+            if token.type == "NEWLINE" and joined[-1]:
+                continue
+            if token.type in ("LPAREN", "LBRACKET", "MAP_OPEN"):
+                joined.append(True)
+            elif token.type == "LBRACE":
+                joined.append(before == ("KW_NEW", "NAME"))
+            elif token.type in ("RPAREN", "RBRACKET", "RBRACE") and len(joined) > 1:
+                joined.pop()
+            before = (before[1], token.type)
+            yield token
+
+
 class _LazyParser:
     """Metadata commands can import the compiler without preparing a grammar."""
 
@@ -2056,7 +2095,9 @@ class _LazyParser:
     def engine(self) -> Lark:
         from mapanare._parser_cache import build_parser
 
-        return build_parser(_GRAMMAR_PATH.read_text(encoding="utf-8"), MapanareTransformer())
+        return build_parser(
+            _GRAMMAR_PATH.read_text(encoding="utf-8"), MapanareTransformer(), _JoinLines()
+        )
 
     def parse(self, source: str) -> Any:
         return self.engine.parse(source)
@@ -2112,6 +2153,31 @@ _ARM_STMT_KEYWORDS = (
     "sigue",
     "pass",
 )
+
+
+def _end_of_code(line: str) -> int:
+    """Where the code of ``line`` ends, before a ``//`` comment and spaces."""
+    quote = ""
+    i = 0
+    while i < len(line):
+        ch = line[i]
+        if quote:
+            if ch == "\\":
+                i += 1
+            elif ch == quote:
+                quote = ""
+        elif ch in "\"'":
+            quote = ch
+        elif line.startswith("//", i):
+            break
+        i += 1
+    return len(line[:i].rstrip())
+
+
+def _with_comma(line: str) -> str:
+    """``line`` with a comma after its code, unless it already has one."""
+    end = _end_of_code(line)
+    return line if line[:end].endswith(",") else line[:end] + "," + line[end:]
 
 
 def _mask_strings_chars(line: str) -> str:
@@ -2325,6 +2391,11 @@ def _normalize_fn_zero_arg_head(head: str) -> str:
 
 
 def _indent_to_braces(source: str) -> str:
+    """The text of :func:`_expand_blocks`."""
+    return _expand_blocks(source)[0]
+
+
+def _expand_blocks(source: str) -> tuple[str, list[int]]:
     """Convert indentation-based syntax to brace-based syntax.
 
     Preprocessor for the v3.0.0 colon+indent syntax. Hardened in
@@ -2340,6 +2411,9 @@ def _indent_to_braces(source: str) -> str:
       lines)
 
     Fast path: if no line ends with ``:``, return the source as-is.
+
+    The second result has, for each line of the new text, the number of the
+    source line that it comes from.
     """
     lines = source.split("\n")
     # v5.48.0 Te.3.D.1: also trigger the slow path for lines that may
@@ -2375,9 +2449,10 @@ def _indent_to_braces(source: str) -> str:
             has_colon_blocks = True
             break
     if not has_colon_blocks:
-        return source
+        return source, list(range(1, len(lines) + 1))
 
     out: list[str] = []
+    origins: list[int] = []
     # Stack entries are (indent_level, needs_comma, prev_child_idx).
     # When a block is opened by a struct/enum/match line, ``needs_comma``
     # is True. ``prev_child_idx`` is the index in ``out`` of the previous
@@ -2392,9 +2467,9 @@ def _indent_to_braces(source: str) -> str:
         Appends to ``out`` and updates ``prev_child_idx`` of the
         innermost block."""
         top = indent_stack[-1]
-        if top[1] and top[2] >= 0 and not out[top[2]].rstrip().endswith(","):
+        if top[1] and top[2] >= 0:
             # Add separator to the previous sibling
-            out[top[2]] = out[top[2]] + ","
+            out[top[2]] = _with_comma(out[top[2]])
         out.append(f"{prefix}{content}")
         # Track this line's position as the latest child of its block
         top[2] = len(out) - 1
@@ -2407,6 +2482,7 @@ def _indent_to_braces(source: str) -> str:
 
     i = 0
     while i < len(lines):
+        origins.extend([i] * (len(out) - len(origins)))
         raw = lines[i]
         stripped = raw.rstrip()
         if not stripped:
@@ -2510,8 +2586,8 @@ def _indent_to_braces(source: str) -> str:
             # if the parent block is comma-separated (e.g. nested struct
             # inside a match arm). Update parent's prev_child_idx.
             top = indent_stack[-1]
-            if top[1] and top[2] >= 0 and not out[top[2]].rstrip().endswith(","):
-                out[top[2]] = out[top[2]] + ","
+            if top[1] and top[2] >= 0:
+                out[top[2]] = _with_comma(out[top[2]])
             top[2] = len(out) - 1
 
             indent_stack.append([level + 1, _opener_needs_comma(body), -1])
@@ -2548,8 +2624,8 @@ def _indent_to_braces(source: str) -> str:
                 # Sibling separator if parent is comma-body (rare for
                 # single-line forms but kept for symmetry).
                 top = indent_stack[-1]
-                if top[1] and top[2] >= 0 and not out[top[2]].rstrip().endswith(","):
-                    out[top[2]] = out[top[2]] + ","
+                if top[1] and top[2] >= 0:
+                    out[top[2]] = _with_comma(out[top[2]])
                 out.append(line_text)
                 top[2] = len(out) - 1
             else:
@@ -2563,7 +2639,8 @@ def _indent_to_braces(source: str) -> str:
         close_indent = "    " * indent_stack[-1][0]
         out.append(f"{close_indent}}}")
 
-    return "\n".join(out)
+    origins.extend([i] * (len(out) - len(origins)))
+    return "\n".join(out), origins
 
 
 def _rewrite_arm_stmt_shorthand(source: str) -> str:
@@ -3049,12 +3126,13 @@ def _maybe_emit_brace_deprecation_warning(filename: str, source: str) -> None:
         _emit_brace_deprecation_warning(filename, brace_count)
 
 
-def parse(source: str, *, filename: str = "<input>") -> Program:
+def parse(source: str, *, filename: str = "<input>", line: int = 0) -> Program:
     """Parse Mapanare source code into an AST Program node.
 
     Args:
         source: The Mapanare source code to parse.
         filename: Filename used in error messages.
+        line: If given, the line that all of the source is on.
 
     Returns:
         A Program AST node.
@@ -3072,30 +3150,31 @@ def parse(source: str, *, filename: str = "<input>") -> Program:
     # filter is Python-side only.
     if not (filename.startswith("<") and filename.endswith(">")):
         _maybe_emit_brace_deprecation_warning(filename, source)
-    source = _indent_to_braces(source)
+    source, lines = _expand_blocks(source)
     source = _rewrite_arm_stmt_shorthand(source)
+    return _parse_text(source, filename, [line] if line else lines)
+
+
+def _parse_text(source: str, filename: str, lines: list[int]) -> Program:
+    """Parse preprocessed text whose lines come from the source lines ``lines``."""
+    previous = _source_lines.set(lines)
     try:
         result = _parser.parse(source)
         if isinstance(result, Program):
             return result
         return Program(definitions=[result] if isinstance(result, Definition) else [])
     except UnexpectedCharacters as exc:
-        raise ParseError(
-            f"Unexpected character: {exc.char!r}",
-            line=exc.line,
-            column=exc.column,
-            filename=filename,
-        ) from None
+        problem = f"Unexpected character: {exc.char!r}"
+        at = (_source_line(exc.line), exc.column)
+        raise ParseError(problem, line=at[0], column=at[1], filename=filename) from None
     except UnexpectedToken as exc:
-        line = getattr(exc, "line", 0)
-        column = getattr(exc, "column", 0)
-        msg = _friendly_token_error(exc)
-        raise ParseError(
-            msg,
-            line=line,
-            column=column,
-            filename=filename,
-        ) from None
+        at = (_source_line(getattr(exc, "line", 0)), getattr(exc, "column", 0))
+        problem = _friendly_token_error(exc)
+        raise ParseError(problem, line=at[0], column=at[1], filename=filename) from None
+    except ParseError as exc:
+        raise ParseError(exc.message, exc.line, exc.column, filename) from None
+    finally:
+        _source_lines.reset(previous)
 
 
 # Map raw Lark token types to user-friendly names
@@ -3230,114 +3309,40 @@ def parse_recovering(source: str, *, filename: str = "<input>") -> tuple[Program
     # v5.23.2 Te.3.B.1: skip the warning for synthetic filenames.
     if not (filename.startswith("<") and filename.endswith(">")):
         _maybe_emit_brace_deprecation_warning(filename, source)
-    source = _indent_to_braces(source)
+    source, lines = _expand_blocks(source)
     source = _rewrite_arm_stmt_shorthand(source)
     # Try full parse first — fast path
     try:
-        result = _parser.parse(source)
-        if isinstance(result, Program):
-            return result, []
-        return Program(definitions=[result] if isinstance(result, Definition) else []), []
-    except (UnexpectedCharacters, UnexpectedToken):
-        pass  # Fall through to recovery
+        return _parse_text(source, filename, lines), []
     except ParseError as exc:
-        err = ParseError(
-            str(exc),
-            line=exc.line,
-            column=exc.column,
-            filename=filename,
-        )
-        return Program(), [err]
+        whole = exc
 
     # Split into top-level chunks and parse each independently
     chunks = _split_toplevel_chunks(source)
     if len(chunks) <= 1:
-        # Can't split further — report the single error
-        try:
-            _parser.parse(source)
-        except UnexpectedCharacters as exc:
-            err = ParseError(
-                f"Unexpected character: {exc.char!r}",
-                line=exc.line,
-                column=exc.column,
-                filename=filename,
-            )
-            return Program(), [err]
-        except UnexpectedToken as exc:
-            line = getattr(exc, "line", 0)
-            column = getattr(exc, "column", 0)
-            err = ParseError(
-                _friendly_token_error(exc),
-                line=line,
-                column=column,
-                filename=filename,
-            )
-            return Program(), [err]
+        return Program(), [whole]
 
     all_defs: list[Definition] = []
     all_stmts: list[Stmt] = []
     errors: list[ParseError] = []
 
-    for chunk, line_offset in chunks:
+    for chunk, first_line in chunks:
         try:
-            result = _parser.parse(chunk)
-            if isinstance(result, Program):
-                for d in result.definitions:
-                    # Don't include the synthetic main from chunk parsing
-                    if isinstance(d, FnDef) and d.name == "main" and d.body.stmts:
-                        # Check if this was a synthetic main (top-level stmts)
-                        # A real main has explicit fn keyword in the chunk
-                        if chunk.strip().startswith(("fn main", "pub fn main")):
-                            all_defs.append(d)
-                        else:
-                            all_stmts.extend(d.body.stmts)
-                    else:
-                        all_defs.append(d)
-            elif isinstance(result, Definition):
-                all_defs.append(result)
-        except UnexpectedCharacters as exc:
-            real_line = exc.line + line_offset - 1
-            errors.append(
-                ParseError(
-                    f"Unexpected character: {exc.char!r}",
-                    line=real_line,
-                    column=exc.column,
-                    filename=filename,
-                )
-            )
-        except UnexpectedToken as exc:
-            raw_line = getattr(exc, "line", 0)
-            real_line = raw_line + line_offset - 1 if raw_line else 0
-            column = getattr(exc, "column", 0)
-            errors.append(
-                ParseError(
-                    _friendly_token_error(exc),
-                    line=real_line,
-                    column=column,
-                    filename=filename,
-                )
-            )
+            result = _parse_text(chunk, filename, lines[first_line - 1 :])
         except ParseError as exc:
-            raw_line = getattr(exc, "line", 0) or 0
-            real_line = raw_line + line_offset - 1 if raw_line else 0
-            errors.append(
-                ParseError(
-                    str(exc),
-                    line=real_line,
-                    column=getattr(exc, "column", 0),
-                    filename=filename,
-                )
-            )
-        except ParseError as exc:
-            real_line = exc.line + line_offset - 1 if exc.line else 0
-            errors.append(
-                ParseError(
-                    exc.message,
-                    line=real_line,
-                    column=exc.column,
-                    filename=filename,
-                )
-            )
+            errors.append(exc)
+            continue
+        for d in result.definitions:
+            # Don't include the synthetic main from chunk parsing
+            if isinstance(d, FnDef) and d.name == "main" and d.body.stmts:
+                # Check if this was a synthetic main (top-level stmts)
+                # A real main has explicit fn keyword in the chunk
+                if chunk.strip().startswith(("fn main", "pub fn main")):
+                    all_defs.append(d)
+                else:
+                    all_stmts.extend(d.body.stmts)
+            else:
+                all_defs.append(d)
 
     # Build a partial program from what we managed to parse
     if all_stmts:

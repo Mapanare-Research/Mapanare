@@ -131,48 +131,48 @@ fn skip_whitespace(src: String, pos: Int, line: Int, col: Int) -> SkipResult {
 // Escape sequence handler (Task 5 helper)
 // ---------------------------------------------------------------------------
 
-tipo EscapeResult {
+tipo JsonEscape {
     value: String,
     advance: Int,
     ok: Bool,
     error_msg: String
 }
 
-fn handle_escape(src: String, pos: Int, slen: Int) -> EscapeResult {
+fn handle_escape(src: String, pos: Int, slen: Int) -> JsonEscape {
     // pos points to the character AFTER the backslash
     si pos >= slen {
-        da new EscapeResult { value: "", advance: 0, ok: false, error_msg: "Unexpected end of input en escape" }
+        da new JsonEscape { value: "", advance: 0, ok: false, error_msg: "Unexpected end of input in escape" }
     }
     pon esc: String = src.char_at(pos)
-    si esc == "\"" { da new EscapeResult { value: "\"", advance: 1, ok: true, error_msg: "" } }
-    si esc == "\\" { da new EscapeResult { value: "\\", advance: 1, ok: true, error_msg: "" } }
-    si esc == "/" { da new EscapeResult { value: "/", advance: 1, ok: true, error_msg: "" } }
-    si esc == "n" { da new EscapeResult { value: "\n", advance: 1, ok: true, error_msg: "" } }
-    si esc == "t" { da new EscapeResult { value: "\t", advance: 1, ok: true, error_msg: "" } }
-    si esc == "r" { da new EscapeResult { value: "\r", advance: 1, ok: true, error_msg: "" } }
-    si esc == "b" { da new EscapeResult { value: "", advance: 1, ok: true, error_msg: "" } }
-    si esc == "f" { da new EscapeResult { value: "", advance: 1, ok: true, error_msg: "" } }
+    si esc == "\"" { da new JsonEscape { value: "\"", advance: 1, ok: true, error_msg: "" } }
+    si esc == "\\" { da new JsonEscape { value: "\\", advance: 1, ok: true, error_msg: "" } }
+    si esc == "/" { da new JsonEscape { value: "/", advance: 1, ok: true, error_msg: "" } }
+    si esc == "n" { da new JsonEscape { value: "\n", advance: 1, ok: true, error_msg: "" } }
+    si esc == "t" { da new JsonEscape { value: "\t", advance: 1, ok: true, error_msg: "" } }
+    si esc == "r" { da new JsonEscape { value: "\r", advance: 1, ok: true, error_msg: "" } }
+    si esc == "b" { da new JsonEscape { value: "", advance: 1, ok: true, error_msg: "" } }
+    si esc == "f" { da new JsonEscape { value: "", advance: 1, ok: true, error_msg: "" } }
     si esc == "u" {
         // Unicode escape \uXXXX
         si pos + 4 >= slen {
-            da new EscapeResult { value: "", advance: 0, ok: false, error_msg: "Incomplete unicode escape" }
+            da new JsonEscape { value: "", advance: 0, ok: false, error_msg: "Incomplete unicode escape" }
         }
         pon h0: String = src.char_at(pos + 1)
         pon h1: String = src.char_at(pos + 2)
         pon h2: String = src.char_at(pos + 3)
         pon h3: String = src.char_at(pos + 4)
-        si is_hex(h0) == false { da new EscapeResult { value: "", advance: 0, ok: false, error_msg: "Invalid hex digit en unicode escape" } }
-        si is_hex(h1) == false { da new EscapeResult { value: "", advance: 0, ok: false, error_msg: "Invalid hex digit en unicode escape" } }
-        si is_hex(h2) == false { da new EscapeResult { value: "", advance: 0, ok: false, error_msg: "Invalid hex digit en unicode escape" } }
-        si is_hex(h3) == false { da new EscapeResult { value: "", advance: 0, ok: false, error_msg: "Invalid hex digit en unicode escape" } }
+        si is_hex(h0) == false { da new JsonEscape { value: "", advance: 0, ok: false, error_msg: "Invalid hex digit in unicode escape" } }
+        si is_hex(h1) == false { da new JsonEscape { value: "", advance: 0, ok: false, error_msg: "Invalid hex digit in unicode escape" } }
+        si is_hex(h2) == false { da new JsonEscape { value: "", advance: 0, ok: false, error_msg: "Invalid hex digit in unicode escape" } }
+        si is_hex(h3) == false { da new JsonEscape { value: "", advance: 0, ok: false, error_msg: "Invalid hex digit in unicode escape" } }
         pon codepoint: Int = hex_digit_value(h0) * 4096 + hex_digit_value(h1) * 256 + hex_digit_value(h2) * 16 + hex_digit_value(h3)
         si codepoint < 128 {
-            da new EscapeResult { value: str(codepoint), advance: 5, ok: true, error_msg: "" }
+            da new JsonEscape { value: str(codepoint), advance: 5, ok: true, error_msg: "" }
         } sino {
-            da new EscapeResult { value: "?", advance: 5, ok: true, error_msg: "" }
+            da new JsonEscape { value: "?", advance: 5, ok: true, error_msg: "" }
         }
     }
-    da new EscapeResult { value: "", advance: 0, ok: false, error_msg: "Invalid escape character" }
+    da new JsonEscape { value: "", advance: 0, ok: false, error_msg: "Invalid escape character" }
 }
 
 // ---------------------------------------------------------------------------
@@ -191,7 +191,7 @@ tipo StringResult {
 fn parse_json_string(src: String, pos: Int, line: Int, col: Int) -> StringResult {
     pon slen: Int = len(src)
     si pos >= slen {
-        da new StringResult { value: "", pos: pos, line: line, col: col, ok: false, error: new_json_error("Unexpected end of input en string", line, col) }
+        da new StringResult { value: "", pos: pos, line: line, col: col, ok: false, error: new_json_error("Unexpected end of input in string", line, col) }
     }
     si src.char_at(pos) != "\"" {
         da new StringResult { value: "", pos: pos, line: line, col: col, ok: false, error: new_json_error("Expected quote to start string", line, col) }
@@ -207,7 +207,7 @@ fn parse_json_string(src: String, pos: Int, line: Int, col: Int) -> StringResult
             da new StringResult { value: result, pos: p + 1, line: ln, col: c + 1, ok: true, error: new_json_error("", 0, 0) }
         }
         si ch == "\\" {
-            pon er: EscapeResult = handle_escape(src, p + 1, slen)
+            pon er: JsonEscape = handle_escape(src, p + 1, slen)
             si er.ok == false {
                 da new StringResult { value: "", pos: p, line: ln, col: c, ok: false, error: new_json_error(er.error_msg, ln, c) }
             }
@@ -257,18 +257,20 @@ fn parse_json_number(src: String, pos: Int, line: Int, col: Int) -> NumberResult
     }
 
     si p >= slen {
-        da new NumberResult { int_val: 0, float_val: 0.0, is_float: false, pos: p, col: c, ok: false, error: new_json_error("Unexpected end of input en number", line, c) }
+        da new NumberResult { int_val: 0, float_val: 0.0, is_float: false, pos: p, col: c, ok: false, error: new_json_error("Unexpected end of input in number", line, c) }
     }
 
     pon first_digit: String = src.char_at(p)
     si is_json_digit(first_digit) == false {
-        da new NumberResult { int_val: 0, float_val: 0.0, is_float: false, pos: p, col: c, ok: false, error: new_json_error("Expected digit en number", line, c) }
+        da new NumberResult { int_val: 0, float_val: 0.0, is_float: false, pos: p, col: c, ok: false, error: new_json_error("Expected digit in number", line, c) }
     }
 
     // Integer part
     // RFC 8259 §6: integer part is "0" or [1-9][0-9]*. A leading "0"
     // followed by another digit (e.g. "01", "-01") must be rejected.
     pon mut int_part: Int = 0
+    // An integer that does not fit an Int is kept as a Float.
+    pon mut too_big: Bool = false
     si first_digit == "0" {
         // Consume the single 0; reject if next char is another digit.
         p = p + 1
@@ -284,7 +286,13 @@ fn parse_json_number(src: String, pos: Int, line: Int, col: Int) -> NumberResult
         mien p < slen {
             pon ch: String = src.char_at(p)
             si is_json_digit(ch) {
-                int_part = int_part * 10 + digit_value(ch)
+                pon digit: Int = digit_value(ch)
+                // The smallest Int is one further from zero than the largest.
+                pon last_digit: Int = si negative { 8 } sino { 7 }
+                si too_big == false && (int_part < 0 || int_part > 922337203685477580 || (int_part == 922337203685477580 && digit > last_digit)) {
+                    too_big = true
+                }
+                si too_big == false { int_part = int_part * 10 + digit }
                 p = p + 1
                 c = c + 1
             } sino {
@@ -294,9 +302,7 @@ fn parse_json_number(src: String, pos: Int, line: Int, col: Int) -> NumberResult
     }
 
     // Check for fractional part
-    pon mut is_float: Bool = false
-    pon mut frac_part: Float = 0.0
-    pon mut frac_divisor: Float = 1.0
+    pon mut is_float: Bool = too_big
 
     si p < slen {
         si src.char_at(p) == "." {
@@ -310,10 +316,7 @@ fn parse_json_number(src: String, pos: Int, line: Int, col: Int) -> NumberResult
                 da new NumberResult { int_val: 0, float_val: 0.0, is_float: false, pos: p, col: c, ok: false, error: new_json_error("Expected digit after decimal point", line, c) }
             }
             mien p < slen {
-                pon fch: String = src.char_at(p)
-                si is_json_digit(fch) {
-                    frac_divisor = frac_divisor * 10.0
-                    frac_part = frac_part + float(digit_value(fch)) / frac_divisor
+                si is_json_digit(src.char_at(p)) {
                     p = p + 1
                     c = c + 1
                 } sino {
@@ -324,8 +327,6 @@ fn parse_json_number(src: String, pos: Int, line: Int, col: Int) -> NumberResult
     }
 
     // Check for exponent part
-    pon mut exp_val: Int = 0
-    pon mut exp_negative: Bool = false
     pon mut has_exp: Bool = false
 
     si p < slen {
@@ -336,18 +337,16 @@ fn parse_json_number(src: String, pos: Int, line: Int, col: Int) -> NumberResult
     si has_exp {
         si p < slen {
             pon sign_ch: String = src.char_at(p)
-            si sign_ch == "+" { p = p + 1; c = c + 1 } sino { si sign_ch == "-" { exp_negative = true; p = p + 1; c = c + 1 } }
+            si sign_ch == "+" { p = p + 1; c = c + 1 } sino { si sign_ch == "-" { p = p + 1; c = c + 1 } }
         }
         si p >= slen {
-            da new NumberResult { int_val: 0, float_val: 0.0, is_float: false, pos: p, col: c, ok: false, error: new_json_error("Expected digit en exponent", line, c) }
+            da new NumberResult { int_val: 0, float_val: 0.0, is_float: false, pos: p, col: c, ok: false, error: new_json_error("Expected digit in exponent", line, c) }
         }
         si is_json_digit(src.char_at(p)) == false {
-            da new NumberResult { int_val: 0, float_val: 0.0, is_float: false, pos: p, col: c, ok: false, error: new_json_error("Expected digit en exponent", line, c) }
+            da new NumberResult { int_val: 0, float_val: 0.0, is_float: false, pos: p, col: c, ok: false, error: new_json_error("Expected digit in exponent", line, c) }
         }
         mien p < slen {
-            pon ech2: String = src.char_at(p)
-            si is_json_digit(ech2) {
-                exp_val = exp_val * 10 + digit_value(ech2)
+            si is_json_digit(src.char_at(p)) {
                 p = p + 1
                 c = c + 1
             } sino {
@@ -357,17 +356,9 @@ fn parse_json_number(src: String, pos: Int, line: Int, col: Int) -> NumberResult
     }
 
     si is_float {
-        pon mut result_f: Float = float(int_part) + frac_part
-        si has_exp {
-            pon mut multiplier: Float = 1.0
-            pon mut i: Int = 0
-            mien i < exp_val {
-                multiplier = multiplier * 10.0
-                i = i + 1
-            }
-            si exp_negative { result_f = result_f / multiplier } sino { result_f = result_f * multiplier }
-        }
-        si negative { result_f = 0.0 - result_f }
+        // The whole text is converted at once, so the sign, the smallest Int and
+        // a long fraction or exponent all round correctly.
+        pon result_f: Float = float(src.substr(pos, p - pos))
         da new NumberResult { int_val: 0, float_val: result_f, is_float: true, pos: p, col: c, ok: true, error: new_json_error("", 0, 0) }
     } sino {
         pon mut result_i: Int = int_part
@@ -533,7 +524,7 @@ fn decode_array(src: String, pos: Int, line: Int, col: Int, depth: Int) -> Resul
             p = ws3.pos
             ln = ws3.line
             c = ws3.col
-        } sino { da Err(new_json_error("Expected comma or closing bracket en array", ln, c)) }
+        } sino { da Err(new_json_error("Expected comma or closing bracket in array", ln, c)) }
     }
     da Err(new_json_error("Array too many elements", ln, c))
 }
@@ -573,7 +564,7 @@ fn decode_object(src: String, pos: Int, line: Int, col: Int, depth: Int) -> Resu
         c = ws_k.col
 
         si p >= slen { da Err(new_json_error("Unterminated object", ln, c)) }
-        si src.char_at(p) != "\"" { da Err(new_json_error("Expected string key en object", ln, c)) }
+        si src.char_at(p) != "\"" { da Err(new_json_error("Expected string key in object", ln, c)) }
 
         pon key_result: StringResult = parse_json_string(src, p, ln, c)
         si key_result.ok == false { da Err(key_result.error) }
@@ -614,7 +605,7 @@ fn decode_object(src: String, pos: Int, line: Int, col: Int, depth: Int) -> Resu
         si next_ch == "," {
             p = p + 1
             c = c + 1
-        } sino { da Err(new_json_error("Expected comma or closing brace en object", ln, c)) }
+        } sino { da Err(new_json_error("Expected comma or closing brace in object", ln, c)) }
     }
     da Err(new_json_error("Object too many keys", ln, c))
 }
@@ -1089,4 +1080,261 @@ pub fn validate(value: JsonValue, schema: JsonSchema) -> Result<Bool, List<JsonE
     }
 
     si len(errors) == 0 { da Ok(true) } sino { da Err(errors) }
+}
+
+// ---------------------------------------------------------------------------
+// Typed decoding
+//
+// from_json::<T>, decode_to::<T> and ask_with_schema accept a value only if it
+// fits the JSON Schema that __struct_meta::<T>() writes for the declared type.
+// The compiler reads the fields after this check, so a field is never filled
+// in with a default.
+//
+// Keywords understood: type, properties, required, additionalProperties,
+// items, prefixItems, enum and anyOf. Any other keyword is ignored.
+// ---------------------------------------------------------------------------
+
+// The `type` keyword of a schema, or Null if it has none.
+fn json_member_type(schema: JsonValue) -> JsonValue {
+    match schema {
+        Object(rules) => { da json_member_or_null(rules, "type") },
+        _ => {}
+    }
+    da Null()
+}
+
+// The JSON Schema name for the type of a value.
+fn json_schema_type(value: JsonValue) -> String {
+    match value {
+        Null => { da "null" },
+        Bool(b) => { da "boolean" },
+        Int(n) => { da "integer" },
+        Float(f) => { da "number" },
+        Str(s) => { da "string" },
+        Array(items) => { da "array" },
+        Object(entries) => { da "object" }
+    }
+    da "unknown"
+}
+
+fn json_has(entries: Map<String, JsonValue>, name: String) -> Bool {
+    pon mut found: Bool = false
+    cada key en entries {
+        si key == name { found = true }
+    }
+    da found
+}
+
+// The member called `name`, or null if there is none.
+pub fn json_member_or_null(entries: Map<String, JsonValue>, name: String) -> JsonValue {
+    si json_has(entries, name) { da entries[name] }
+    da Null()
+}
+
+// A checked number as a Float. JSON writes 2.0 as 2.
+pub fn json_number_value(value: JsonValue) -> Float {
+    match value {
+        Float(f) => { da f },
+        Int(n) => { da float(n) },
+        _ => {}
+    }
+    panic("json_number_value: the value is not a number")
+    da 0.0
+}
+
+fn json_items(value: JsonValue) -> List<JsonValue> {
+    pon none_found: List<JsonValue> = []
+    match value {
+        Array(items) => { da items },
+        _ => {}
+    }
+    da none_found
+}
+
+fn json_text(value: JsonValue) -> String {
+    match value {
+        Str(s) => { da s },
+        _ => {}
+    }
+    da ""
+}
+
+fn json_lists(options: List<JsonValue>, name: String) -> Bool {
+    pon mut i: Int = 0
+    mien i < len(options) {
+        si json_text(options[i]) == name { da true }
+        i = i + 1
+    }
+    da false
+}
+
+fn json_join(options: List<JsonValue>, separator: String) -> String {
+    pon mut result: String = ""
+    pon mut i: Int = 0
+    mien i < len(options) {
+        si i > 0 { result = result + separator }
+        result = result + json_text(options[i])
+        i = i + 1
+    }
+    da result
+}
+
+fn json_problem(path: String, message: String) -> String {
+    si path == "" { da message }
+    da path + ": " + message
+}
+
+fn json_child(path: String, name: String) -> String {
+    si path == "" { da name }
+    da path + "." + name
+}
+
+// Why `value` does not fit `schema`, or "" if it does. `path` says where the
+// value is, for example steps[1].hours.
+fn json_mismatch(value: JsonValue, schema: JsonValue, path: String) -> String {
+    match schema {
+        Object(rules) => {
+            si json_has(rules, "anyOf") { da json_mismatch_any(value, json_items(rules["anyOf"]), path) }
+            pon got: String = json_schema_type(value)
+            si json_has(rules, "enum") {
+                pon options: List<JsonValue> = json_items(rules["enum"])
+                pon expected: String = "expected one of " + json_join(options, ", ") + ", got "
+                si got != "string" { da json_problem(path, expected + got) }
+                si json_lists(options, json_text(value)) == false { da json_problem(path, expected + "'" + json_text(value) + "'") }
+                da ""
+            }
+            si json_has(rules, "type") {
+                pon mut wanted: List<JsonValue> = json_items(rules["type"])
+                si len(wanted) == 0 { wanted = [rules["type"]] }
+                // Every integer is also a number.
+                pon fits: Bool = json_lists(wanted, got) || (got == "integer" && json_lists(wanted, "number"))
+                si fits == false { da json_problem(path, "expected " + json_join(wanted, " or ") + ", got " + got) }
+            }
+            match value {
+                Object(entries) => { da json_mismatch_members(entries, rules, path) },
+                Array(items) => { da json_mismatch_items(items, rules, path) },
+                _ => {}
+            }
+        },
+        _ => {}
+    }
+    da ""
+}
+
+fn json_mismatch_members(entries: Map<String, JsonValue>, rules: Map<String, JsonValue>, path: String) -> String {
+    pon required: List<JsonValue> = json_items(json_member_or_null(rules, "required"))
+    pon mut i: Int = 0
+    mien i < len(required) {
+        pon name: String = json_text(required[i])
+        si json_has(entries, name) == false { da json_problem(path, "missing field '" + name + "'") }
+        i = i + 1
+    }
+    pon others: JsonValue = json_member_or_null(rules, "additionalProperties")
+    pon mut problem: String = ""
+    match json_member_or_null(rules, "properties") {
+        Object(properties) => {
+            cada name en entries {
+                si problem == "" {
+                    pon member: JsonValue = entries[name]
+                    si json_has(properties, name) {
+                        // null is another way to leave out an optional field.
+                        si json_schema_type(member) != "null" || json_lists(required, name) {
+                            problem = json_mismatch(member, properties[name], json_child(path, name))
+                        }
+                    } sino { problem = json_mismatch_other(member, others, path, name) }
+                }
+            }
+        },
+        _ => {
+            cada name en entries {
+                si problem == "" { problem = json_mismatch_other(entries[name], others, path, name) }
+            }
+        }
+    }
+    da problem
+}
+
+// A member that the schema does not name.
+fn json_mismatch_other(member: JsonValue, rule: JsonValue, path: String, name: String) -> String {
+    match rule {
+        Bool(allowed) => {
+            si allowed == false { da json_problem(path, "unexpected field '" + name + "'") }
+            da ""
+        },
+        _ => {}
+    }
+    da json_mismatch(member, rule, json_child(path, name))
+}
+
+fn json_mismatch_items(items: List<JsonValue>, rules: Map<String, JsonValue>, path: String) -> String {
+    pon each: JsonValue = json_member_or_null(rules, "items")
+    pon tuple: List<JsonValue> = json_items(json_member_or_null(rules, "prefixItems"))
+    si len(tuple) > 0 && len(items) != len(tuple) {
+        da json_problem(path, "expected " + str(len(tuple)) + " items, got " + str(len(items)))
+    }
+    pon mut i: Int = 0
+    mien i < len(items) {
+        pon mut rule: JsonValue = each
+        si i < len(tuple) { rule = tuple[i] }
+        pon problem: String = json_mismatch(items[i], rule, path + "[" + str(i) + "]")
+        si problem != "" { da problem }
+        i = i + 1
+    }
+    da ""
+}
+
+fn json_mismatch_any(value: JsonValue, options: List<JsonValue>, path: String) -> String {
+    pon mut i: Int = 0
+    mien i < len(options) {
+        si json_mismatch(value, options[i], path) == "" { da "" }
+        i = i + 1
+    }
+    // An optional value that is there was meant to be the value.
+    si len(options) == 2 && json_text(json_member_type(options[1])) == "null" && json_schema_type(value) != "null" {
+        da json_mismatch(value, options[0], path)
+    }
+    i = 0
+    mien i < len(options) {
+        si json_meant(value, options[i]) { da json_mismatch(value, options[i], path) }
+        i = i + 1
+    }
+    da json_problem(path, json_schema_type(value) + " fits none of the allowed forms")
+}
+
+// Whether a value that fits no option was probably meant as this one: a name
+// that is not in the list, or an object that has the option's member.
+fn json_meant(value: JsonValue, option: JsonValue) -> Bool {
+    match option {
+        Object(rules) => {
+            si json_has(rules, "enum") { da json_schema_type(value) == "string" }
+            pon names: List<JsonValue> = json_items(json_member_or_null(rules, "required"))
+            si len(names) == 0 { da false }
+            match value {
+                Object(entries) => { da json_has(entries, json_text(names[0])) },
+                _ => {}
+            }
+        },
+        _ => {}
+    }
+    da false
+}
+
+// `value` itself if it fits `schema`, which is JSON Schema text.
+pub fn json_check_value(value: JsonValue, schema: String) -> Result<JsonValue, JsonError> {
+    match decode(schema) {
+        Ok(rules) => {
+            pon problem: String = json_mismatch(value, rules, "")
+            si problem != "" { da Err(new_json_error(problem, 0, 0)) }
+            da Ok(value)
+        },
+        Err(e) => { da Err(new_json_error("the schema is not valid JSON: " + e.message, e.line, e.col)) }
+    }
+}
+
+// Parse `text` and check it. This is what from_json::<T> calls.
+pub fn json_decode_checked(text: String, schema: String) -> Result<JsonValue, JsonError> {
+    match decode(text) {
+        Ok(value) => { da json_check_value(value, schema) },
+        Err(e) => { da Err(e) }
+    }
 }

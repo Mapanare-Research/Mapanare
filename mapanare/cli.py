@@ -266,8 +266,8 @@ def _is_release_install() -> bool:
 
     Primary signal: ``MAPANARE_RELEASE=1`` env var (set by the PyInstaller
     entry and SDK launchers). Fallback: dev clones have ``pyproject.toml`` and
-    a ``.git`` directory at the repo root (parent of ``mapanare/``); release
-    installs do not.
+    ``.git`` at the repo root (parent of ``mapanare/``); release installs do
+    not. ``.git`` is a file rather than a directory in a git worktree.
     """
     if os.environ.get("MAPANARE_RELEASE") == "1":
         return True
@@ -275,7 +275,7 @@ def _is_release_install() -> bool:
     repo_root_candidate = pkg_dir.parent
     return not (
         (repo_root_candidate / "pyproject.toml").exists()
-        and (repo_root_candidate / ".git").is_dir()
+        and (repo_root_candidate / ".git").exists()
     )
 
 
@@ -1973,6 +1973,9 @@ def cmd_transpile(args: argparse.Namespace) -> None:
         source = f.read()
 
     ext = os.path.splitext(path)[1].lower()
+    if ext not in (".py", ".php"):
+        print(f"error: cannot translate '{ext}' files (supported: .py, .php)", file=sys.stderr)
+        sys.exit(1)
     try:
         if ext == ".php":
             from mapanare.from_php import translate_to_mn

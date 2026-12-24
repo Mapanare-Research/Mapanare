@@ -3,16 +3,11 @@
 Tests cover:
   1. Signal computed emits call to compute function
   2. Signal subscribe emits memory store operations
-  3. Stream map emits loop
-  4. Stream filter emits loop
-  5. Stream take emits loop with count check
-  6. Stream skip emits loop with offset
-  7. Stream collect extracts list pointer via i32.load
-  8. Stream fold emits loop with accumulator
+  3. Agents and streams are refused rather than miscompiled
+  4. A range loop calls no free function
   9. Closure call emits call_indirect
   10. Function table populated with (table) and (elem) for closures
   11. Signal computed output contains no stubs
-  12. Stream map output is not a trivial pass-through
 """
 
 from __future__ import annotations
@@ -217,138 +212,41 @@ class TestSignalSubscribe:
 # ===========================================================================
 
 
-class TestStreamMap:
-    """Test stream map emits a loop in WAT."""
+class TestAgentsAndStreamsRefused:
+    """The WebAssembly backend refuses agents and streams instead of emitting
+    code that gives wrong answers (see ``_refuse_agents_and_streams``)."""
 
-    def test_stream_map_emits_loop(self) -> None:
-        """stream.map(fn) should emit a loop block in WAT."""
+    @pytest.mark.parametrize(
+        "body, what",
+        [
+            (
+                "    let s = stream(items)\n    let m: List<Int> = s.map(double).collect()\n",
+                "streams",
+            ),
+            ("    let total = stream(items).fold(0, add)\n", "streams"),
+            (
+                "    let d = spawn Doubler()\n    d.value <- 21\n    print(str(sync d.result))\n",
+                "agents",
+            ),
+        ],
+    )
+    def test_refused(self, body: str, what: str) -> None:
         src = (
-            "fn double(x: Int) -> Int { return x * 2 }\n"
-            "fn main() {\n"
-            "    let items: List<Int> = [1, 2, 3]\n"
-            "    let s = stream(items)\n"
-            "    let mapped = s.map(double)\n"
-            "}\n"
+            "agent Doubler:\n"
+            "    input value: Int\n"
+            "    output result: Int\n"
+            "    fn handle(value: Int) -> Int = value * 2\n"
+            "fn double(x: Int) -> Int = x * 2\n"
+            "fn add(a: Int, b: Int) -> Int = a + b\n"
+            "fn main():\n"
+            "    let items: List<Int> = [1, 2, 3]\n" + body
         )
-        wat = _emit(src)
-        assert "loop" in wat, "Stream map must emit a loop for iteration"
+        with pytest.raises(ValueError, match=f"{what} are not supported by the WebAssembly"):
+            _emit(src)
 
-    def test_no_empty_stubs_in_streams(self) -> None:
-        """Stream map output should NOT just be a trivial pass-through."""
-        src = (
-            "fn double(x: Int) -> Int { return x * 2 }\n"
-            "fn main() {\n"
-            "    let items: List<Int> = [1, 2, 3]\n"
-            "    let s = stream(items)\n"
-            "    let mapped = s.map(double)\n"
-            "}\n"
-        )
-        wat = _emit(src)
-        # The old stub just did (local.set $dest (local.get $source))
-        # The real implementation should have loop + call
-        assert "stream_map" in wat, "Expected stream_map comment"
-        # Verify it is NOT just a trivial assignment by checking for loop presence
-        # Extract lines around stream_map comment
-        lines = wat.split("\n")
-        stream_section = []
-        in_section = False
-        for line in lines:
-            if "stream_map" in line:
-                in_section = True
-            if in_section:
-                stream_section.append(line)
-                if len(stream_section) > 20:
-                    break
-        stream_text = "\n".join(stream_section)
-        assert (
-            "loop" in stream_text
-        ), "Stream map section must contain a loop, not a trivial pass-through"
-
-
-class TestStreamFilter:
-    """Test stream filter emits a loop in WAT."""
-
-    def test_stream_filter_emits_loop(self) -> None:
-        """stream.filter(fn) should emit a loop block in WAT."""
-        src = (
-            "fn positive(x: Int) -> Bool { return x > 0 }\n"
-            "fn main() {\n"
-            "    let items: List<Int> = [1, 2, 3]\n"
-            "    let s = stream(items)\n"
-            "    let filtered = s.filter(positive)\n"
-            "}\n"
-        )
-        wat = _emit(src)
-        assert "loop" in wat, "Stream filter must emit a loop for iteration"
-
-
-class TestStreamTake:
-    """Test stream take emits loop with count check."""
-
-    def test_stream_take_emits_loop(self) -> None:
-        """stream.take(n) should emit a loop with a count check."""
-        src = (
-            "fn main() {\n"
-            "    let items: List<Int> = [1, 2, 3, 4, 5]\n"
-            "    let s = stream(items)\n"
-            "    let taken = s.take(3)\n"
-            "}\n"
-        )
-        wat = _emit(src)
-        assert "loop" in wat, "Stream take must emit a loop"
-        assert "stream_take" in wat, "Expected stream_take comment in WAT"
-
-
-class TestStreamSkip:
-    """Test stream skip emits loop with offset."""
-
-    def test_stream_skip_emits_loop(self) -> None:
-        """stream.skip(n) should emit a loop with offset computation."""
-        src = (
-            "fn main() {\n"
-            "    let items: List<Int> = [1, 2, 3, 4, 5]\n"
-            "    let s = stream(items)\n"
-            "    let skipped = s.skip(2)\n"
-            "}\n"
-        )
-        wat = _emit(src)
-        assert "loop" in wat, "Stream skip must emit a loop"
-        assert "stream_skip" in wat, "Expected stream_skip comment in WAT"
-
-
-class TestStreamCollect:
-    """Test stream collect extracts list pointer."""
-
-    def test_stream_collect_extracts_list(self) -> None:
-        """collect should emit i32.load to extract the list pointer from the stream."""
-        src = (
-            "fn main() {\n"
-            "    let items: List<Int> = [1, 2, 3]\n"
-            "    let s = stream(items)\n"
-            "    let collected = s.collect()\n"
-            "}\n"
-        )
-        wat = _emit(src)
-        assert "stream_collect" in wat, "Expected stream_collect comment"
-        assert "i32.load" in wat, "Collect must load the list pointer from the stream struct"
-
-
-class TestStreamFold:
-    """Test stream fold emits a loop with accumulator."""
-
-    def test_stream_fold_emits_loop(self) -> None:
-        """fold should emit a loop that applies the accumulator function."""
-        src = (
-            "fn add(a: Int, b: Int) -> Int { return a + b }\n"
-            "fn main() {\n"
-            "    let items: List<Int> = [1, 2, 3]\n"
-            "    let s = stream(items)\n"
-            "    let total = s.fold(0, add)\n"
-            "}\n"
-        )
-        wat = _emit(src)
-        assert "loop" in wat, "Stream fold must emit a loop"
-        assert "stream_fold" in wat, "Expected stream_fold comment in WAT"
+    def test_range_loop_needs_no_free(self) -> None:
+        wat = _emit("fn main():\n    let mut t = 0\n    for i in 0..5:\n        t = t + i\n")
+        assert "call $__mn_range_free" not in wat
 
 
 # ===========================================================================

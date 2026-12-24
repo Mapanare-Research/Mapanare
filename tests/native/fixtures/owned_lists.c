@@ -195,6 +195,8 @@ int main(int argc, char **argv) {
     int mode = atoi(argv[1]), reverse = atoi(argv[2]);
     if (mode == 11) {
         MnList a = strings(), b = __mn_list_str_new();
+        MnString raw = {.data = "raw", .len = 3, .is_heap = 0};
+        __mn_list_push(&b, &raw); /* an allocated raw list has no policy */
         (void)__mn_list_concat(&a, &b); /* incompatible policies must abort */
         return 3;
     }

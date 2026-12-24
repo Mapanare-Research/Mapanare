@@ -73,7 +73,7 @@ fn resolve_mir_type(t: MIRType) -> String:
     if t.kind == TK_UNKNOWN(): return llvm_int()
     // v5.6.0 Sh.6: tensor values travel as opaque pointer (__mn_tensor_alloc
     // returns ptr; all __mn_tensor_* builtins accept ptr).
-    if t.kind == TK_TENSOR(): return llvm_ptr()
+    if t.kind == TK_TENSOR() || t.kind == TK_STREAM() || t.kind == TK_PTR(): return llvm_ptr()
     return llvm_int()
 
 // ---------------------------------------------------------------------------

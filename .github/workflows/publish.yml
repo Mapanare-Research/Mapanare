@@ -93,7 +93,7 @@ jobs:
           name: Mapanare v${{ steps.bump_version.outputs.new_version }}
           body: |
             > AI-native compiled language. First-class agents, signals, streams, tensors.
-            > Compiles to LLVM IR, C, and WebAssembly. **~168x faster than Python.**
+            > Compiles to LLVM IR, C, and WebAssembly.
 
             ---
 
@@ -149,7 +149,7 @@ jobs:
 
             ```bash
             mapanare build your_script.py -o your_script
-            ./your_script   # 33-239x faster
+            ./your_script
             ```
 
             See [Python to Native guide](https://github.com/${{ github.repository }}/blob/main/docs/guides/python_to_native.md) for supported features.
@@ -163,14 +163,17 @@ jobs:
             - Commit: `${{ github.sha }}`
             ${{ steps.fetch_pr.outputs.result != 'null' && format('- PR: #{0} by @{1}', fromJSON(steps.fetch_pr.outputs.result).number, fromJSON(steps.fetch_pr.outputs.result).author) || '' }}
             </details>
-          draft: false
+          # Nobody can download a draft. The last job publishes it, after every
+          # build and smoke test has passed.
+          draft: true
           prerelease: ${{ github.event.inputs.prerelease == 'true' }}
 
   # =========================================================================
   # 2. Publish to PyPI
   # =========================================================================
   publish-pypi:
-    needs: release
+    # A PyPI version cannot be replaced, so this waits for the same checks.
+    needs: [release, checksums]
     runs-on: ubuntu-latest
 
     steps:
@@ -1378,42 +1381,46 @@ jobs:
         shell: bash
         run: |
           gh release download "v${{ needs.release.outputs.new_version }}" \
-            -D /tmp/assets -R "${{ github.repository }}" || true
+            -D /tmp/assets -R "${{ github.repository }}"
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Generate SHA256 checksums
         shell: bash
         run: |
+          set -euo pipefail
           cd /tmp/assets
-          if ls * 1>/dev/null 2>&1; then
-            sha256sum * > SHA256SUMS.txt
-            echo "=== SHA256SUMS.txt ==="
-            cat SHA256SUMS.txt
-          else
-            echo "No assets found"
-          fi
+          rm -f SHA256SUMS.txt
+          V="${{ needs.release.outputs.new_version }}"
+          # Every file that the release notes link to.
+          for name in \
+            "mapanare-$V-linux-x64.tar.gz" "mnc-$V-linux-x64" \
+            "mapanare-$V-mac-arm64.tar.gz" "mnc-$V-darwin-arm64" \
+            "mapanare-$V-win-x64-sdk.zip" "mapanare-$V-win-x64-minimal.zip" \
+            "mnc-$V-win-x64.exe"; do
+            [ -s "$name" ] || { echo "FATAL: $name is missing or empty"; exit 1; }
+          done
+          sha256sum * > SHA256SUMS.txt
+          cat SHA256SUMS.txt
 
       - name: Upload checksums to release
         shell: bash
         run: |
-          if [[ -f /tmp/assets/SHA256SUMS.txt ]]; then
-            gh release upload "v${{ needs.release.outputs.new_version }}" \
-              /tmp/assets/SHA256SUMS.txt --clobber \
-              -R "${{ github.repository }}"
-          fi
+          gh release upload "v${{ needs.release.outputs.new_version }}" \
+            /tmp/assets/SHA256SUMS.txt --clobber \
+            -R "${{ github.repository }}"
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
   # =========================================================================
-  # 7. Update release body with actual asset sizes
+  # 7. Fill in the asset sizes and publish the draft
   # =========================================================================
   update-release:
     needs: [release, build-cli, build-native, checksums]
     runs-on: ubuntu-latest
 
     steps:
-      - name: Update release body with asset sizes
+      - name: Fill in the asset sizes and publish the release
         uses: actions/github-script@v6
         with:
           script: |
@@ -1456,4 +1463,5 @@ jobs:
               repo: context.repo.repo,
               release_id: releaseId,
               body: body,
+              draft: false,
             });

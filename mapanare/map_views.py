@@ -96,8 +96,8 @@ def retained_map_views(fn: MIRFunction, maps: set[str]) -> MapViewPlan | None:
         if not origins:
             return None
         for origin in origins:
-            dest = getattr(origin, "dest", None)
-            if not isinstance(dest, Value) or dest.ty.kind != TypeKind.STRING:
+            origin_dest = getattr(origin, "dest", None)
+            if not isinstance(origin_dest, Value) or origin_dest.ty.kind != TypeKind.STRING:
                 return None
             if id(origin) in reads or isinstance(origin, Const) and isinstance(origin.value, str):
                 continue

@@ -8,6 +8,7 @@ import self::semantic
 import self::lower_state
 import self::lower
 import self::mir_opt
+import self::ownership
 import self::emit_llvm
 
 extern "C" fn __mn_build_cache_lookup(key: String, output: String) -> Int
@@ -49,7 +50,7 @@ fn print_help_text():
     print("  mnc fmt <path...>         canonicalize whitespace [--check|--stdout]")
     print("  mnc run <file.mn>         compile and execute")
     print("  mnc build <file.mn|dir>   build native binary [-o output]")
-    print("  mnc compile <file>        transpile + build (.py/.php/.ts/.go)")
+    print("  mnc compile <file>        translate + build (.py/.php)")
     print("  mnc check <file.mn>       type-check [--all] [--werror]")
     print("  mnc prove <file.mn> [--json]  check function contracts with the mapanare CLI")
     print("  mnc tool <register|list|run>   manage tools with the mapanare CLI")
@@ -62,6 +63,31 @@ fn print_help_text():
     print("")
     print("For per-subcommand help: mnc help <subcommand>")
     print("Docs: https://mapanare.dev/docs")
+
+// `text` as one word of a shell command, whatever characters it has.
+fn quoted(text: String) -> String:
+    if __mn_host_is_windows() != 0: return "\"" + text.replace("\"", "\\\"") + "\""
+    return "'" + text.replace("'", "'\\''") + "'"
+
+// The command-line arguments from `first` on, for a shell command.
+fn arguments_from(first: Int) -> String:
+    let mut words: String = ""
+    for i in first..__mn_argc(): words = words + " " + quoted(__mn_argv(i))
+    return words
+
+// The Python command that does what this compiler does not: next to this
+// program in an installed copy, otherwise on PATH.
+fn companion() -> String:
+    let dir: String = __mn_executable_dir()
+    if __mn_file_exists(dir + "/mapanare.exe") != 0: return quoted(dir + "/mapanare.exe")
+    if __mn_host_is_windows() == 0 && __mn_file_exists(dir + "/mapanare") != 0: return quoted(dir + "/mapanare")
+    return "mapanare"
+
+// Runs `mapanare <command>` and stops with its exit code if it fails.
+fn run_companion(command: String):
+    let code: Int = __mn_system(companion() + " " + command)
+    if code == 127 || code == 9009: __mn_str_eprintln("error: this needs the 'mapanare' command, which is not installed next to mnc or on PATH")
+    if code != 0: __mn_exit(code)
 
 // v5.10.0 Win.1b.D: prefer a bundled LLVM toolchain over PATH clang.
 // Windows release ZIPs starting v5.10.0 ship clang.exe + lld-link.exe
@@ -92,32 +118,32 @@ fn find_clang() -> String:
     let exe_dir: String = __mn_executable_dir()
     let sdk_bin_win: String = exe_dir + "/sdk/bin/clang.exe"
     if __mn_file_exists(sdk_bin_win) != 0:
-        result = "\"" + sdk_bin_win + "\""
+        result = quoted(sdk_bin_win)
         found = true
     if !found:
         let sdk_bin_unix: String = exe_dir + "/sdk/bin/clang"
         if __mn_file_exists(sdk_bin_unix) != 0:
-            result = "\"" + sdk_bin_unix + "\""
+            result = quoted(sdk_bin_unix)
             found = true
     if !found:
         let llvm_bin_win: String = exe_dir + "/llvm/bin/clang.exe"
         if __mn_file_exists(llvm_bin_win) != 0:
-            result = "\"" + llvm_bin_win + "\""
+            result = quoted(llvm_bin_win)
             found = true
     if !found:
         let llvm_bin_unix: String = exe_dir + "/llvm/bin/clang"
         if __mn_file_exists(llvm_bin_unix) != 0:
-            result = "\"" + llvm_bin_unix + "\""
+            result = quoted(llvm_bin_unix)
             found = true
     if !found:
         let bundled_win: String = exe_dir + "/llvm/clang.exe"
         if __mn_file_exists(bundled_win) != 0:
-            result = "\"" + bundled_win + "\""
+            result = quoted(bundled_win)
             found = true
     if !found:
         let bundled_unix: String = exe_dir + "/llvm/clang"
         if __mn_file_exists(bundled_unix) != 0:
-            result = "\"" + bundled_unix + "\""
+            result = quoted(bundled_unix)
             found = true
     result
 
@@ -132,9 +158,9 @@ fn check_clang_available() -> Bool:
     let clang_bin: String = find_clang()
     let tool_id_path: String = __mn_temp_path("mnc_toolchain.txt")
     if __mn_host_is_windows() != 0:
-        let rw: Int = __mn_system(clang_bin + " --version > \"" + tool_id_path + "\" 2>NUL")
+        let rw: Int = __mn_system(clang_bin + " --version > " + quoted(tool_id_path) + " 2>NUL")
         return rw == 0
-    let r: Int = __mn_system(clang_bin + " --version > \"" + tool_id_path + "\" 2>/dev/null")
+    let r: Int = __mn_system(clang_bin + " --version > " + quoted(tool_id_path) + " 2>/dev/null")
     return r == 0
 
 fn print_clang_install_help():
@@ -164,7 +190,7 @@ fn report_clang_failure():
 // v5.9.0 DX.3: stderr-capture suffix for shell-out clang invocations.
 // Replaces ``2>/dev/null`` (stderr swallowed) with ``2><platform-temp>``
 // so report_clang_failure() can read the real diagnostic.
-fn clang_stderr_redirect() -> String = " 2>" + __mn_clang_err_path()
+fn clang_stderr_redirect() -> String = " 2>" + quoted(__mn_clang_err_path())
 
 // v5.9.0 DX.4: pretty-print a byte count. Mirrors ``du -sh`` output
 // shape so the cache-stats user-facing surface looks unchanged.
@@ -184,7 +210,7 @@ fn count_lines(s: String) -> Int:
     let n: Int = len(s)
     let mut count: Int = 0
     let mut i: Int = 0
-    for _ in 0..1000000:
+    while true:
         if i >= n: break
         if s.substr(i, 1) == "\n":
             count = count + 1
@@ -221,12 +247,14 @@ fn print_subcommand_help(cmd: String):
     if cmd == "compile":
         print("Usage: mnc compile <file> [-o output]")
         print("")
-        print("Transpile + build. Supported: .mn, .py, .php, .ts, .go")
+        print("Translate if needed, then build. Supported: .mn, .py, .php")
         return
     if cmd == "emit-llvm":
-        print("Usage: mnc emit-llvm <file.mn> [-o output]")
+        print("Usage: mnc emit-llvm <file.mn> [-o output] [--target triple] [-O0|-O1|-O2|-O3]")
         print("")
         print("Compile to LLVM IR. Without -o, prints to stdout.")
+        print("Targets: x86_64-unknown-linux-gnu (also used on macOS),")
+        print("x86_64-w64-windows-gnu and i686-w64-windows-gnu.")
         print("With -o <path>, writes to file.")
         return
     print_help_text()
@@ -242,10 +270,10 @@ fn dir_of_path(path: String) -> String:
     let slen: Int = len(path)
     if slen == 0: return ""
     let mut i: Int = slen - 1
-    for _ in 0..4096:
+    while true:
         if i < 0: return ""
         let ch: String = path.substr(i, 1)
-        if ch == "/":
+        if ch == "/" || ch == "\\":
             return path.substr(0, i + 1)
         i = i - 1
     return ""
@@ -255,7 +283,7 @@ fn join_import_path(segments: List<String>) -> String:
     let mut result: String = ""
     let mut i: Int = 0
     let n: Int = len(segments)
-    for _ in 0..20:
+    while true:
         if i >= n: return result
         if i > 0:
             result = result + "/" + segments[i]
@@ -269,10 +297,10 @@ fn basename_of(path: String) -> String:
     let slen: Int = len(path)
     if slen == 0: return ""
     let mut i: Int = slen - 1
-    for _ in 0..256:
+    while true:
         if i < 0: return path
         let ch: String = path.substr(i, 1)
-        if ch == "/":
+        if ch == "/" || ch == "\\":
             return path.substr(i + 1, slen - i - 1)
         i = i - 1
     return path
@@ -281,7 +309,7 @@ fn basename_of(path: String) -> String:
 fn file_extension(filename: String) -> String:
     let flen: Int = len(filename)
     let mut i: Int = flen - 1
-    for _ in 0..20:
+    while true:
         if i < 0: return ""
         if filename.substr(i, 1) == ".":
             return filename.substr(i, flen - i)
@@ -305,123 +333,288 @@ fn try_resolve(dir: String, rel: String) -> String:
         if len(r3) > 0: return c3
     return ""
 
-// Resolve an import path to a file path, reading to check existence.
-// Search order: source_dir, parent dirs of source_dir, then CWD.
-// Returns "" if not found.
+// The file that an import names, or "". Looks next to the importing file and in
+// each folder above it, there and in a "stdlib" folder, and last in the
+// library installed with the compiler. `self::` means next to the importing
+// file only.
 fn resolve_import_file(segments: List<String>, source_dir: String) -> String:
-    let rel: String = join_import_path(segments)
-    // Try relative to source directory and each parent up to root
+    let mut rel: String = join_import_path(segments)
+    if rel.starts_with("self/"):
+        rel = rel.substr(5, len(rel) - 5)
+        return try_resolve(source_dir, rel)
     let mut dir: String = source_dir
-    for _ in 0..20:
-        if len(dir) == 0:
-            // Try CWD-relative (empty prefix)
-            let cwd_result: String = try_resolve("", rel)
-            if len(cwd_result) > 0: return cwd_result
-            return ""
-        let result: String = try_resolve(dir, rel)
-        if len(result) > 0: return result
-        // Climb to parent: strip trailing slash, then find last slash
-        let trimmed: String = dir.substr(0, len(dir) - 1)
-        dir = dir_of_path(trimmed)
+    while true:
+        let here: String = try_resolve(dir, rel)
+        if here != "": return here
+        let library: String = try_resolve(dir + "stdlib/", rel)
+        if library != "": return library
+        if len(dir) == 0: return try_resolve(__mn_executable_dir() + "/stdlib/", rel)
+        dir = dir_of_path(dir.substr(0, len(dir) - 1))
     return ""
 
 // ---------------------------------------------------------------------------
-// Definition dedup — remove earlier duplicates from circular imports.
-// When module A imports B and B imports A, stubs from A appear before
-// real definitions from B. Keep the LAST occurrence of each function name.
+// Modules — read every imported file once and merge the definitions
 // ---------------------------------------------------------------------------
 
-fn definition_name(defn: Definition) -> String:
-    let dk: String = def_kind(defn)
-    if dk == "fn_def": return "__fn__" + def_fn_data(defn).name
-    if dk == "struct_def": return "__st__" + def_struct_data(defn).name
-    if dk == "enum_def": return "__en__" + def_enum_data(defn).name
-    if dk == "extern_fn_def": return "__ex__" + def_extern_name(defn)
+struct Modules:
+    files: List<String>
+    defs: List<Definition>
+    origins: List<SourcePos>
+    errors: List<SemanticError>
+    types: List<Token>
+    imports: List<Import>
+
+// The file `user` imports the file `used`: the names listed, or all if none are.
+struct Import:
+    user: String
+    used: String
+    module: String
+    names: List<String>
+
+fn exposes(link: Import, name: String) -> Bool = len(link.names) == 0 || list_contains(link.names, name)
+
+// One spelling for a path: no "." or "x/.." parts.
+fn plain_path(path: String) -> String:
+    let parts: List<String> = path.split("/")
+    let mut kept: List<String> = []
+    for i in 0..len(parts):
+        let last: Int = len(kept) - 1
+        if parts[i] == ".." && last >= 0 && kept[last] != ".." && kept[last] != "":
+            let mut fewer: List<String> = []
+            for j in 0..last: fewer.push(kept[j])
+            kept = fewer
+        else if parts[i] != "." && (parts[i] != "" || i == 0):
+            kept.push(parts[i])
+    return join("/", kept)
+
+fn module_error(mods: Modules, origin: SourcePos, message: String) -> Modules:
+    let mut m: Modules = mods
+    m.errors.push(new_semantic_error(message, origin.span.line, origin.span.column, origin.file))
+    return m
+
+fn load_module(mods: Modules, source: String, filename: String) -> Modules:
+    let mut m: Modules = mods
+    let mut program: Program = parse(source, filename)
+    m.files.push(plain_path(filename))
+    for i in 0..len(program.definitions):
+        let def: Definition = program.definitions[i]
+        if def_kind(def) == "import_def":
+            let path: List<String> = def_import_path(def)
+            let file: String = resolve_import_file(path, dir_of_path(filename))
+            if file == "":
+                m = module_error(m, program.origins[i], "cannot find module '" + join("::", path) + "'")
+            else:
+                if !list_contains(m.files, plain_path(file)): m = load_module(m, __mn_file_read_or_empty(file), file)
+                m.imports.push(new Import { user: plain_path(filename), used: plain_path(file), module: path[len(path) - 1], names: def_import_items(def) })
+                m = check_imported_names(m, def_import_items(def), plain_path(file), program.origins[i], join("::", path))
+    if len(m.types) > 0: program = parse_with(source, filename, m.types)
+    let own: List<Token> = type_names(tokenize(source, filename), filename)
+    for i in 0..len(own): m.types.push(own[i])
+    for i in 0..len(program.definitions):
+        if def_kind(program.definitions[i]) != "import_def":
+            m.defs.push(program.definitions[i])
+            m.origins.push(program.origins[i])
+    return m
+
+// The names that `import a::b { x, y }` lists must be public in that module.
+fn check_imported_names(mods: Modules, names: List<String>, file: String, origin: SourcePos, module: String) -> Modules:
+    let mut m: Modules = mods
+    for i in 0..len(names):
+        let mut found: Int = -1
+        for j in 0..len(m.defs):
+            if found < 0 && plain_path(m.origins[j].file) == file && def_name(m.defs[j]) == names[i]: found = j
+        if found < 0:
+            m = module_error(m, origin, "'" + names[i] + "' is not defined in module '" + module + "'")
+        else if def_kind(m.defs[found]) == "fn_def" && !is_public_fn(m.defs[found]):
+            m = module_error(m, origin, "'" + names[i] + "' is not public in module '" + module + "'")
+    return m
+
+fn def_name(def: Definition) -> String:
+    let kind: String = def_kind(def)
+    if kind == "fn_def": return def_fn_data(def).name
+    if kind == "let_def": return def_let_name(def)
+    if kind == "struct_def": return def_struct_data(def).name
+    if kind == "enum_def": return def_enum_data(def).name
+    if kind == "agent_def": return def_agent_data(def).name
+    if kind == "extern_fn_def": return def_extern_name(def)
+    if kind == "export_def":
+        match def_export_inner(def):
+            Some(inner) => return def_name(inner)
+            _ => {}
     return ""
 
-fn dedup_definitions(defs: List<Definition>) -> List<Definition>:
-    let mut result: List<Definition> = []
-    let n: Int = len(defs)
-    // Keep the final definition at its original position, without a
-    // quadratic search or a fixed upper bound on module size.
-    let mut last: Map<String, Int> = #{}
-    for i in 0..n:
-        let key: String = definition_name(defs[i])
-        if len(key) > 0:
-            last[key] = i
-    for j in 0..n:
-        let name: String = definition_name(defs[j])
-        if len(name) == 0:
-            result.push(defs[j])
-        else:
-            if last[name] == j:
-                result.push(defs[j])
-    result
+fn is_public_fn(def: Definition) -> Bool = def_kind(def) == "fn_def" && def_fn_data(def).public
 
-// ---------------------------------------------------------------------------
-// Import resolution — read imported files, parse, merge definitions
-// ---------------------------------------------------------------------------
+fn rename_def(def: Definition, name: String) -> Definition:
+    if def_kind(def) == "let_def": return Definition::LetDef(name, def_let_type(def), def_let_value(def))
+    let mut data: FnDefData = def_fn_data(def)
+    data.name = name
+    return Definition::FnDef(data)
 
-// Resolve all imports in a program. Reads imported files, parses them,
-// and prepends their definitions to the program.
-// visited tracks already-resolved files to prevent circular imports.
-fn resolve_imports(program: Program, filename: String, visited: List<String>) -> Program:
-    let source_dir: String = dir_of_path(filename)
-    let mut all_defs: List<Definition> = []
-    // Recursive pushes can grow the buffer. A child must never invalidate
-    // the parent's list before its next sibling import.
-    let mut vis: List<String> = []
-    for v in 0..len(visited):
-        vis.push(visited[v])
-    vis.push(filename)
+fn alias_def(def: Definition, aliases: List<Alias>) -> Definition:
+    let kind: String = def_kind(def)
+    if kind == "fn_def":
+        let mut data: FnDefData = def_fn_data(def)
+        data.aliases = aliases
+        return Definition::FnDef(data)
+    if kind == "impl_def": return Definition::ImplDef(def_impl_target(def), def_impl_trait_name(def), alias_all(def_impl_methods(def), aliases))
+    if kind == "agent_def":
+        let mut data: AgentDefData = def_agent_data(def)
+        data.methods = alias_all(data.methods, aliases)
+        return Definition::AgentDef(data)
+    if kind == "export_def":
+        match def_export_inner(def):
+            Some(inner) =>:
+                let no_names: List<String> = []
+                return Definition::ExportDef(Some(alias_def(inner, aliases)), no_names)
+            _ => {}
+    return def
 
-    // First pass: find and resolve import definitions
-    let ndefs: Int = len(program.definitions)
-    for i in 0..ndefs:
-        let defn: Definition = program.definitions[i]
-        if def_kind(defn) == "import_def":
-            let imp_path: List<String> = def_import_path(defn)
-            if len(imp_path) > 0:
-                let resolved_file: String = resolve_import_file(imp_path, source_dir)
-                if len(resolved_file) > 0:
-                    // Check if already visited (circular import guard)
-                    if is_visited(vis, resolved_file) == false:
-                        vis.push(resolved_file)
-                        let imp_source: String = __mn_file_read_or_empty(resolved_file)
-                        if len(imp_source) > 0:
-                            let imp_program: Program = parse(imp_source, resolved_file)
-                            // Recursively resolve imports in the imported module
-                            let resolved_imp: Program = resolve_imports(imp_program, resolved_file, vis)
-                            // Prepend imported definitions (skip import defs themselves)
-                            let nimp: Int = len(resolved_imp.definitions)
-                            for k in 0..nimp:
-                                all_defs.push(resolved_imp.definitions[k])
+fn alias_all(fns: List<FnDefData>, aliases: List<Alias>) -> List<FnDefData>:
+    let mut result: List<FnDefData> = fns
+    for i in 0..len(fns): result[i].aliases = aliases
+    return result
 
-    // Append local definitions last so they supersede imported stubs.
-    for j in 0..ndefs:
-        let local_def: Definition = program.definitions[j]
-        if def_kind(local_def) != "import_def":
-            all_defs.push(local_def)
-    let deduped: List<Definition> = dedup_definitions(all_defs)
-    return start(deduped)
-
-fn is_visited(visited: List<String>, path: String) -> Bool:
-    let n: Int = len(visited)
-    for i in 0..n:
-        if visited[i] == path: return true
+// Whether `file` defines `name`, or, with `public`, offers it to other files. A
+// renamed definition is still found by its first name, the part before the dot.
+fn defines(mods: Modules, file: String, name: String, public: Bool) -> Bool:
+    for i in 0..len(mods.defs):
+        let known: String = def_name(mods.defs[i])
+        if (known == name || known.starts_with(name + ".")) && plain_path(mods.origins[i].file) == file:
+            if !public || is_public_fn(mods.defs[i]): return true
     return false
+
+// Another file from which some file imports a public `name` along with the one
+// of `file`, so that the name could mean either; or "".
+fn imported_with(mods: Modules, name: String, file: String) -> String:
+    for i in 0..len(mods.imports):
+        for j in 0..len(mods.imports):
+            let one: Import = mods.imports[i]
+            let two: Import = mods.imports[j]
+            let both: Bool = one.used == file && one.user == two.user && two.used != file && exposes(one, name) && exposes(two, name)
+            if both && defines(mods, two.used, name, true): return two.used
+    return ""
+
+// Settle what the shared name `name` means in each file that imports a module
+// with a public function of that name.
+fn alias_imports(mods: Modules, name: String, owners: List<String>, aliases: List<Alias>) -> AliasTable:
+    let mut table: AliasTable = new AliasTable { owners: owners, aliases: aliases }
+    for i in 0..len(mods.imports):
+        let link: Import = mods.imports[i]
+        let mut target: String = ""
+        for j in 0..len(mods.defs):
+            let known: String = def_name(mods.defs[j])
+            if (known == name || known.starts_with(name + ".")) && is_public_fn(mods.defs[j]) && plain_path(mods.origins[j].file) == link.used: target = known
+        if target != "":
+            table.owners.push(link.user)
+            table.aliases.push(new Alias { name: link.module + "::" + name, target: target })
+            let mut seen: Bool = defines(mods, link.user, name, false)
+            for j in 0..len(mods.imports):
+                let other: Import = mods.imports[j]
+                if other.user == link.user && exposes(other, name) && defines(mods, other.used, name, true): seen = true
+            if !seen:
+                // Only listed names are imported, and this one is not.
+                table.owners.push(link.user)
+                table.aliases.push(new Alias { name: name, target: "" })
+    return table
+
+struct AliasTable:
+    owners: List<String>
+    aliases: List<Alias>
+
+// Give every definition a name of its own. A module always means its own
+// function or constant first. The main file keeps its names, then public
+// functions do; the others are renamed and reached through an alias. The files
+// that import a renamed public function get the alias too.
+fn settle_names(mods: Modules) -> Modules:
+    let mut m: Modules = mods
+    let no_names: List<String> = []
+    let mut names: NameIndex = build_name_index(no_names)
+    let mut holders: List<Int> = []
+    let mut dropped: List<Int> = []
+    let mut owners: List<String> = []
+    let mut aliases: List<Alias> = []
+    let root: String = m.files[0]
+    for i in 0..len(m.defs):
+        let name: String = def_name(m.defs[i])
+        let kind: String = def_kind(m.defs[i])
+        let at: Int = find_name(names, name)
+        if name != "" && at < 0:
+            names = add_name(names, name)
+            holders.push(i)
+        if name != "" && at >= 0:
+            let other: Int = holders[at]
+            let other_kind: String = def_kind(m.defs[other])
+            let here: String = m.origins[i].file
+            let there: String = m.origins[other].file
+            if kind == "extern_fn_def" && other_kind == "extern_fn_def":
+                dropped.push(i)
+            else if here == there:
+                m = module_error(m, m.origins[i], "'" + name + "' is already defined in this file")
+            else if (kind != "fn_def" && kind != "let_def") || (other_kind != "fn_def" && other_kind != "let_def"):
+                m = module_error(m, m.origins[i], "'" + name + "' is already defined in " + there)
+            else:
+                // `i` takes the plain name if it has the better claim to it.
+                let takes: Bool = plain_path(here) == root || (is_public_fn(m.defs[i]) && !is_public_fn(m.defs[other]))
+                if is_public_fn(m.defs[i]) && is_public_fn(m.defs[other]) && plain_path(here) != root:
+                    let rival: String = imported_with(m, name, plain_path(here))
+                    if rival != "": m = module_error(m, m.origins[i], "'" + name + "' is public both here and in " + rival)
+                let mut loser: Int = i
+                if takes:
+                    loser = other
+                    holders[at] = i
+                let target: String = name + "." + str(loser)
+                let file: String = plain_path(m.origins[loser].file)
+                owners.push(file)
+                aliases.push(new Alias { name: name, target: target })
+                if is_public_fn(m.defs[loser]):
+                    for j in 0..len(m.imports):
+                        let user: String = m.imports[j].user
+                        if m.imports[j].used == file && exposes(m.imports[j], name) && !defines(m, user, name, false):
+                            owners.push(user)
+                            aliases.push(new Alias { name: name, target: target })
+                m.defs[loser] = rename_def(m.defs[loser], target)
+    let mut shared: List<String> = []
+    for i in 0..len(aliases):
+        if !list_contains(shared, aliases[i].name): shared.push(aliases[i].name)
+    for i in 0..len(shared):
+        let table: AliasTable = alias_imports(m, shared[i], owners, aliases)
+        owners = table.owners
+        aliases = table.aliases
+    if len(aliases) == 0 && len(dropped) == 0: return m
+    let mut defs: List<Definition> = []
+    let mut origins: List<SourcePos> = []
+    for i in 0..len(m.defs):
+        let mut own: List<Alias> = []
+        for j in 0..len(aliases):
+            if owners[j] == plain_path(m.origins[i].file): own.push(aliases[j])
+        let mut drop: Bool = false
+        for j in 0..len(dropped):
+            if dropped[j] == i: drop = true
+        if !drop:
+            if len(own) > 0:
+                defs.push(alias_def(m.defs[i], own))
+            else:
+                defs.push(m.defs[i])
+            origins.push(m.origins[i])
+    m.defs = defs
+    m.origins = origins
+    return m
 
 // ---------------------------------------------------------------------------
 // compile — run the full pipeline on a source string
 // ---------------------------------------------------------------------------
 
-fn compile(source: String, filename: String) -> CompileResult:
-    // Stage 1: parse
-    let program: Program = parse(source, filename)
+fn compile(source: String, filename: String) -> CompileResult = compile_for(source, filename, "", 2)
 
-    // Stage 2: resolve imports — read imported files, parse, merge definitions
-    let visited: List<String> = []
-    let resolved: Program = resolve_imports(program, filename, visited)
+// `target` is an LLVM triple, or "" for the machine running the compiler.
+// `level` is how much work the MIR optimizer does, from 0 to 3.
+fn compile_for(source: String, filename: String, target: String, level: Int) -> CompileResult:
+    // Stages 1 and 2: parse the file and everything it imports
+    let mods: Modules = settle_names(load_module(new Modules { files: [], defs: [], origins: [], errors: [], types: [], imports: [] }, source, filename))
+    if len(mods.errors) > 0: return new_compile_result(false, "", mods.errors)
+    let mut resolved: Program = start(mods.defs)
+    resolved.origins = mods.origins
 
     // Stage 3: semantic analysis
     // v4.52.0: check() returns errors; callers handle display (removed double-print)
@@ -433,7 +626,7 @@ fn compile(source: String, filename: String) -> CompileResult:
     let mir_module: MIRModule = lower(resolved, filename)
 
     // Stage 5: optimize MIR (constant fold + dead block elimination)
-    let opt_module: MIRModule = optimize_mir(mir_module)
+    let opt_module: MIRModule = optimize_mir_at(mir_module, level)
 
     // Stage 5.5: verify MIR structural correctness before emission.
     // v4.27.0: closes the v4.5.0 CHANGELOG claim ("MIR verifier called before
@@ -466,7 +659,7 @@ fn compile(source: String, filename: String) -> CompileResult:
     let base: String = basename_of(filename)
     let ext: String = file_extension(base)
     let stem: String = base.substr(0, len(base) - len(ext))
-    let ir_text: String = emit_mir_module(opt_module, stem)
+    let ir_text: String = emit_mir_module(opt_module, stem, target)
     let no_errors: List<SemanticError> = []
     return new_compile_result(true, ir_text, no_errors)
 
@@ -474,7 +667,9 @@ fn compile(source: String, filename: String) -> CompileResult:
 // format_error — format a SemanticError for display
 // ---------------------------------------------------------------------------
 
-fn format_error(err: SemanticError) -> String = err.filename + ":" + toString(err.line) + ":" + toString(err.column) + ": error: " + err.message
+fn format_error(err: SemanticError) -> String:
+    if err.line <= 0: return err.filename + ": error: " + err.message
+    return err.filename + ":" + str(source_line(err.filename, err.line)) + ":" + str(err.column) + ": error: " + err.message
 
 // ---------------------------------------------------------------------------
 // compile_and_print — compile and print result or errors
@@ -534,12 +729,12 @@ fn find_runtime_archive() -> String:
     let exe_dir: String = __mn_executable_dir()
     let sdk_a: String = exe_dir + "/sdk/lib/mapanare/libmapanare_rt.a"
     if __mn_file_exists(sdk_a) != 0:
-        result = "\"" + sdk_a + "\""
+        result = quoted(sdk_a)
         found = true
     if !found:
         let lib_a: String = exe_dir + "/lib/mapanare/libmapanare_rt.a"
         if __mn_file_exists(lib_a) != 0:
-            result = "\"" + lib_a + "\""
+            result = quoted(lib_a)
             found = true
     result
 
@@ -549,21 +744,21 @@ fn find_runtime_archive() -> String:
 // llvm-mingw bundle ships clang only), skip -no-pie / -rdynamic on
 // Windows (clang+lld errors out), and locate the archive via
 // find_runtime_archive() so SDK installs work.
-fn link_with_runtime(obj_path: String, out_path: String) -> Int:
+fn link_with_runtime(obj_path: String, flags: String, out_path: String) -> Int:
     let null_r: String = __mn_dev_null_redirect()
     let clang_bin: String = find_clang()
     let archive: String = find_runtime_archive()
     let mut linux_only_flags: String = " -no-pie -rdynamic"
     if __mn_host_is_windows() != 0:
         linux_only_flags = ""
-    let link_pre: String = clang_bin + " " + obj_path + " " + archive + " -o " + out_path + linux_only_flags + " -lm -lpthread" + null_r
+    let link_pre: String = clang_bin + " " + quoted(obj_path) + " " + flags + " " + archive + " -o " + quoted(out_path) + linux_only_flags + " -lm -lpthread" + null_r
     let r: Int = __mn_system(link_pre)
     if r == 0: return 0
     // Source fallback only works in a dev workspace (the runtime/
     // sources aren't shipped in install bundles). Match the v5.51.x
     // clang+platform-flags shape so dev workspaces on Windows still
     // link via clang instead of unavailable gcc.
-    let link_src: String = clang_bin + " " + obj_path + " runtime/native/mapanare_core.c runtime/native/mn_user_main.c -I runtime/native -o " + out_path + linux_only_flags + " -lm -lpthread" + null_r
+    let link_src: String = clang_bin + " " + quoted(obj_path) + " " + flags + " runtime/native/mapanare_core.c runtime/native/mn_user_main.c -I runtime/native -o " + quoted(out_path) + linux_only_flags + " -lm -lpthread" + null_r
     return __mn_system(link_src)
 
 // v5.13.1 At.2: source-text scan for `@test fn NAME(...)`. The native
@@ -599,13 +794,13 @@ fn _trim_line(s: String) -> String:
     let n: Int = len(s)
     if n == 0: return s
     let mut start: Int = 0
-    for _ in 0..10000:
+    while true:
         if start >= n: break
         let c0: String = s.substr(start, 1)
         if c0 != " " && c0 != "\t" && c0 != "\r": break
         start = start + 1
     let mut end: Int = n
-    for _ in 0..10000:
+    while true:
         if end <= start: break
         let c1: String = s.substr(end - 1, 1)
         if c1 != " " && c1 != "\t" && c1 != "\r": break
@@ -679,20 +874,20 @@ fn run_one_test(base_ir: String, test_name: String, clang_bin: String) -> Bool:
     let full_ir: String = base_ir + build_test_main_ir(test_name)
     __mn_file_write(ll_path, full_ir)
 
-    let r1: Int = __mn_system(clang_bin + " -c -O0 " + ll_path + " -o " + o_path + clang_stderr_redirect())
+    let r1: Int = __mn_system(clang_bin + " -c -O0 " + quoted(ll_path) + " -o " + quoted(o_path) + clang_stderr_redirect())
     if r1 != 0:
         __mn_str_eprint("    FAIL ")
         __mn_str_eprint(test_name)
         __mn_str_eprint("\n")
         report_clang_failure()
         return false
-    let r2: Int = link_with_runtime(o_path, exe_path)
+    let r2: Int = link_with_runtime(o_path, "", exe_path)
     if r2 != 0:
         __mn_str_eprint("    FAIL ")
         __mn_str_eprint(test_name)
         __mn_str_eprint(" (link failed)\n")
         return false
-    let r3: Int = __mn_system(exe_path)
+    let r3: Int = __mn_system(quoted(exe_path))
     if r3 == 0:
         print("    PASS " + test_name)
         return true
@@ -771,14 +966,7 @@ fn run_build(filename: String):
 
     // Directory build: delegate to mnc-build.sh for incremental compilation
     if len(ext) == 0:
-        let mut cmd: String = "bash scripts/mnc-build.sh " + filename
-        // Forward remaining args (e.g., -o output --timing)
-        let mut ai: Int = 3
-        for _ in 0..20:
-            if ai >= __mn_argc(): ai = __mn_argc() + 1
-            if ai < __mn_argc():
-                cmd = cmd + " " + __mn_argv(ai)
-                ai = ai + 1
+        let cmd: String = "bash scripts/mnc-build.sh" + arguments_from(2)
         let r: Int = __mn_system(cmd)
         if r != 0: __mn_exit(r)
         return
@@ -791,29 +979,29 @@ fn run_build(filename: String):
     let mut lto_flag: String = ""
     let mut use_cache: Bool = true
     let mut ai2: Int = 3
-    for _ in 0..20:
-        if ai2 >= __mn_argc(): ai2 = __mn_argc() + 1
-        if ai2 < __mn_argc():
-            let fl: String = __mn_argv(ai2)
-            if fl == "--no-cache": use_cache = false
-            if fl == "-o" && ai2 + 1 < __mn_argc():
-                out_name = __mn_argv(ai2 + 1)
-                ai2 = ai2 + 2
-            if fl == "--release":
-                opt_flag = "-O2"
-                lto_flag = " -flto"
-                strip_flag = " -s"
-                ai2 = ai2 + 1
-            if fl == "--debug":
-                opt_flag = "-O0"
-                ai2 = ai2 + 1
-            if fl == "--small":
-                opt_flag = "-Os"
-                lto_flag = " -flto"
-                strip_flag = " -s"
-                ai2 = ai2 + 1
-            if fl != "-o" && fl != "--release" && fl != "--debug" && fl != "--small":
-                ai2 = ai2 + 1
+    while ai2 < __mn_argc():
+        let fl: String = __mn_argv(ai2)
+        let known: List<String> = ["--no-cache", "-o", "--release", "--debug", "--small", "--timing"]
+        if !list_contains(known, fl):
+            __mn_str_eprintln("error: unknown option '" + fl + "'")
+            __mn_exit(1)
+        if fl == "--no-cache": use_cache = false
+        ai2 = ai2 + 1
+        if fl == "-o":
+            if ai2 >= __mn_argc():
+                __mn_str_eprint("error: '-o' needs a file name\n")
+                __mn_exit(1)
+            out_name = __mn_argv(ai2)
+            ai2 = ai2 + 1
+        if fl == "--release":
+            opt_flag = "-O2"
+            lto_flag = " -flto"
+            strip_flag = " -s"
+        if fl == "--debug": opt_flag = "-O0"
+        if fl == "--small":
+            opt_flag = "-Os"
+            lto_flag = " -flto"
+            strip_flag = " -s"
 
     let source: String = __mn_file_read_or_empty(filename)
     if len(source) <= 0:
@@ -836,7 +1024,7 @@ fn run_build(filename: String):
     // real diagnostic instead of bare "clang failed". v5.10.0 Win.1b.D:
     // clang resolved via find_clang() — bundled if present, PATH otherwise.
     let clang_bin: String = find_clang()
-    let clang_cmd: String = clang_bin + " -c " + opt_flag + lto_flag + " " + build_ll + " -o " + build_o + clang_stderr_redirect()
+    let clang_cmd: String = clang_bin + " -c " + opt_flag + lto_flag + " " + quoted(build_ll) + " -o " + quoted(build_o) + clang_stderr_redirect()
     // Cache only object generation. Parsing/import resolution still runs, so
     // dependency edits are reflected in the IR key. Linking always runs and
     // therefore picks up runtime changes. Toolchain and flags partition keys.
@@ -857,7 +1045,7 @@ fn run_build(filename: String):
     // Link
     // LTO bitcode must reach a link step that also enables LTO. Pass the
     // optimization level too, including when the runtime source fallback is used.
-    let mut r2: Int = link_with_runtime(build_o + " " + opt_flag + lto_flag, out_name)
+    let mut r2: Int = link_with_runtime(build_o, opt_flag + lto_flag, out_name)
     // A damaged cache object must not make a valid program unbuildable.
     if r2 != 0 && cached:
         r1 = __mn_system(clang_cmd)
@@ -865,10 +1053,10 @@ fn run_build(filename: String):
             report_clang_failure()
             __mn_exit(1)
         __mn_build_cache_store(cache_key, build_o)
-        r2 = link_with_runtime(build_o + " " + opt_flag + lto_flag, out_name)
+        r2 = link_with_runtime(build_o, opt_flag + lto_flag, out_name)
     // Strip if release/small mode
     if len(strip_flag) > 0:
-        let strip_cmd: String = "strip " + out_name + __mn_dev_null_redirect()
+        let strip_cmd: String = "strip " + quoted(out_name) + __mn_dev_null_redirect()
         __mn_system(strip_cmd)
     if r2 != 0:
         __mn_str_eprint("error: link failed\n")
@@ -908,28 +1096,21 @@ fn run_program(filename: String):
     // (Windows) and dev workspaces both work.
     let clang_bin: String = find_clang()
     let archive: String = find_runtime_archive()
-    let compile_cmd: String = clang_bin + " -O0 " + run_ll + " " + archive + " -o " + run_exe + " -lm -lpthread" + clang_stderr_redirect()
+    let compile_cmd: String = clang_bin + " -O0 " + quoted(run_ll) + " " + archive + " -o " + quoted(run_exe) + " -lm -lpthread" + clang_stderr_redirect()
     let r1: Int = __mn_system(compile_cmd)
     if r1 != 0:
         // Fall back to two-step compile+link
-        let r1b: Int = __mn_system(clang_bin + " -c -O0 " + run_ll + " -o " + run_o + clang_stderr_redirect())
+        let r1b: Int = __mn_system(clang_bin + " -c -O0 " + quoted(run_ll) + " -o " + quoted(run_o) + clang_stderr_redirect())
         if r1b != 0:
             report_clang_failure()
             __mn_exit(1)
-        let r2: Int = link_with_runtime(run_o, run_exe)
+        let r2: Int = link_with_runtime(run_o, "", run_exe)
         if r2 != 0:
             __mn_str_eprint("error: link failed\n")
             __mn_exit(1)
 
     // Build command with forwarded args: <run_exe> [args...]
-    let mut cmd: String = run_exe
-    let mut ai: Int = 3
-    for _ in 0..100:
-        if ai >= __mn_argc(): ai = __mn_argc() + 1
-        if ai < __mn_argc():
-            cmd = cmd + " " + __mn_argv(ai)
-            ai = ai + 1
-    let r3: Int = __mn_system(cmd)
+    let r3: Int = __mn_system(quoted(run_exe) + arguments_from(3))
     if r3 != 0:
         __mn_exit(r3)
 
@@ -961,26 +1142,45 @@ fn run_preprocess(filename: String):
     let preprocessed2: String = __mn_rewrite_arm_stmt_shorthand(preprocessed)
     print(preprocessed2)
 
-fn run_emit_llvm(filename: String):
+fn emit_llvm_usage() -> String = "usage: mnc emit-llvm <file.mn> [-o output] [--target triple] [-O0|-O1|-O2|-O3]"
+
+fn emit_llvm_problem(message: String):
+    __mn_str_eprintln("error: " + message)
+    __mn_str_eprintln(emit_llvm_usage())
+    __mn_exit(1)
+
+fn run_emit_llvm():
+    let mut filename: String = ""
+    let mut out_path: String = ""
+    let mut target: String = ""
+    let mut level: Int = 2
+    let mut at: Int = 2
+    while at < __mn_argc():
+        let arg: String = __mn_argv(at)
+        if arg == "-O0" || arg == "-O1" || arg == "-O2" || arg == "-O3":
+            level = arg.byte_at(2) - 48
+        else:
+            if arg == "-o" || arg == "--target":
+                at = at + 1
+                if at >= __mn_argc(): emit_llvm_problem("'" + arg + "' needs a value")
+                if arg == "-o": out_path = __mn_argv(at)
+                if arg == "--target": target = __mn_argv(at)
+            else:
+                if arg.starts_with("-") || filename != "": emit_llvm_problem("unexpected argument '" + arg + "'")
+                filename = arg
+        at = at + 1
+    if filename == "": emit_llvm_problem("no input file")
     let source: String = __mn_file_read_or_empty(filename)
     if len(source) <= 0:
-        __mn_str_eprint("error: cannot read file '")
-        __mn_str_eprint(filename)
-        __mn_str_eprint("'\n")
+        __mn_str_eprintln("error: cannot read file '" + filename + "'")
         __mn_exit(1)
-    let cr: CompileResult = compile(source, filename)
+    let cr: CompileResult = compile_for(source, filename, target, level)
     if !cr.success:
         for i in 0..len(cr.errors):
             let err: SemanticError = cr.errors[i]
             __mn_str_eprint(format_error(err))
             __mn_str_eprint("\n")
         __mn_exit(1)
-    // Optional `-o <path>`: write IR to file instead of stdout.
-    let mut out_path: String = ""
-    if __mn_argc() >= 5:
-        let flag: String = __mn_argv(3)
-        if flag == "-o":
-            out_path = __mn_argv(4)
     if len(out_path) > 0:
         guard_output_path(filename, source, out_path)
         __mn_file_write(out_path, cr.ir_text)
@@ -988,108 +1188,74 @@ fn run_emit_llvm(filename: String):
         print(cr.ir_text)
 
 // ---------------------------------------------------------------------------
-// compile — transpile foreign source (.py/.php/.ts/.go) then compile to native.
-// For non-.mn files, shells out to the transpiler binary (mnc-transpile) or
-// falls back to the Python CLI for transpilation, then compiles the .mn output.
+// compile — translate a .py or .php file if needed, then build it.
 // ---------------------------------------------------------------------------
 
 fn run_compile(filename: String):
     let source: String = __mn_file_read_or_empty(filename)
     if len(source) <= 0:
-        __mn_str_eprint("error: cannot read file '")
-        __mn_str_eprint(filename)
-        __mn_str_eprint("'\n")
+        __mn_str_eprintln("error: cannot read file '" + filename + "'")
         __mn_exit(1)
-    // v5.9.0 DX.3: probe clang up front. compile applies to both the .mn
-    // and the foreign-source paths; both ultimately invoke clang.
+    let mut out_name: String = "a.out"
+    if __mn_argc() > 3:
+        if __mn_argc() != 5 || __mn_argv(3) != "-o":
+            __mn_str_eprintln("usage: mnc compile <file> [-o output]")
+            __mn_exit(1)
+        out_name = __mn_argv(4)
+    guard_output_path(filename, source, out_name)
+    let ext: String = file_extension(filename)
+    if ext != ".mn" && ext != ".py" && ext != ".php":
+        __mn_str_eprintln("error: unsupported file type '" + ext + "' (supported: .mn, .py, .php)")
+        __mn_exit(1)
     if !check_clang_available():
         print_clang_install_help()
         __mn_exit(1)
 
-    let ext: String = file_extension(filename)
-
-    // .mn files compile directly
-    if ext == ".mn":
-        let cr: CompileResult = compile(source, filename)
-        if !cr.success:
-            print_compile_errors(cr)
-            __mn_exit(1)
-        let mut out_name: String = "a.out"
-        if __mn_argc() >= 4:
-            let flag: String = __mn_argv(3)
-            if flag == "-o" && __mn_argc() >= 5:
-                out_name = __mn_argv(4)
-        guard_output_path(filename, source, out_name)
-        let compile_ll: String = __mn_temp_path("mnc_compile.ll")
-        let compile_o: String = __mn_temp_path("mnc_compile.o")
-        __mn_file_write(compile_ll, rename_main(cr.ir_text))
-        // v5.10.0 Win.1b.D: clang resolved via find_clang() — bundled if present.
-        let clang_bin: String = find_clang()
-        let r1: Int = __mn_system(clang_bin + " -c -O2 " + compile_ll + " -o " + compile_o + clang_stderr_redirect())
-        if r1 != 0:
-            report_clang_failure()
-            __mn_exit(1)
-        let r2: Int = link_with_runtime(compile_o, out_name)
-        if r2 != 0:
-            __mn_str_eprint("error: link failed\n")
-            __mn_exit(1)
-        print("compiled: " + out_name)
-        return
-
-    // Foreign source: transpile via mapanare CLI, then compile the .mn result
-    let mut ok: Bool = false
-    if ext == ".py": ok = true
-    if ext == ".php": ok = true
-    if ext == ".ts": ok = true
-    if ext == ".go": ok = true
-    if !ok:
-        __mn_str_eprint("error: unsupported file type '")
-        __mn_str_eprint(ext)
-        __mn_str_eprint("' (supported: .mn, .py, .php, .ts, .go)\n")
+    let mut text: String = source
+    let mut origin: String = filename
+    if ext != ".mn":
+        origin = __mn_temp_path("mnc_translated.mn")
+        run_companion("transpile " + quoted(filename) + " -o " + quoted(origin) + " > " + quoted(__mn_temp_path("mnc_transpile.txt")))
+        text = __mn_file_read_or_empty(origin)
+    let cr: CompileResult = compile(text, origin)
+    if !cr.success:
+        print_compile_errors(cr)
         __mn_exit(1)
-
-    // Transpile to .mn via the Python CLI (mapanare transpile <file> -o <temp>/mnc_transpiled.mn)
-    let transpiled_mn: String = __mn_temp_path("mnc_transpiled.mn")
-    let transpile_cmd: String = "mapanare transpile " + filename + " -o " + transpiled_mn + __mn_dev_null_redirect()
-    let rt: Int = __mn_system(transpile_cmd)
-    if rt != 0:
-        __mn_str_eprint("error: transpilation failed for '")
-        __mn_str_eprint(filename)
-        __mn_str_eprint("'\n")
-        __mn_exit(1)
-
-    // Now compile the transpiled .mn source
-    let mn_source: String = __mn_file_read_or_empty(transpiled_mn)
-    if len(mn_source) == 0:
-        __mn_str_eprint("error: transpiler produced empty output\n")
-        __mn_exit(1)
-
-    let cr2: CompileResult = compile(mn_source, filename)
-    if !cr2.success:
-        print_compile_errors(cr2)
-        __mn_exit(1)
-
-    let mut out_name2: String = "a.out"
-    if __mn_argc() >= 4:
-        let flag2: String = __mn_argv(3)
-        if flag2 == "-o" && __mn_argc() >= 5:
-            out_name2 = __mn_argv(4)
-
-    guard_output_path(filename, source, out_name2)
-    let compile_ll2: String = __mn_temp_path("mnc_compile.ll")
-    let compile_o2: String = __mn_temp_path("mnc_compile.o")
-    __mn_file_write(compile_ll2, rename_main(cr2.ir_text))
-    // v5.10.0 Win.1b.D: clang resolved via find_clang() — bundled if present.
-    let clang_bin: String = find_clang()
-    let r3: Int = __mn_system(clang_bin + " -c -O2 " + compile_ll2 + " -o " + compile_o2 + clang_stderr_redirect())
-    if r3 != 0:
+    let ll_path: String = __mn_temp_path("mnc_compile.ll")
+    let o_path: String = __mn_temp_path("mnc_compile.o")
+    __mn_file_write(ll_path, rename_main(cr.ir_text))
+    if __mn_system(find_clang() + " -c -O2 " + quoted(ll_path) + " -o " + quoted(o_path) + clang_stderr_redirect()) != 0:
         report_clang_failure()
         __mn_exit(1)
-    let r4: Int = link_with_runtime(compile_o2, out_name2)
-    if r4 != 0:
+    if link_with_runtime(o_path, "", out_name) != 0:
         __mn_str_eprint("error: link failed\n")
         __mn_exit(1)
-    print("compiled: " + out_name2)
+    print("compiled: " + out_name)
+
+// ---------------------------------------------------------------------------
+// check — report the errors of .mn files without building them
+// ---------------------------------------------------------------------------
+
+fn run_check():
+    let mut plain: Bool = true
+    for i in 2..__mn_argc():
+        if file_extension(__mn_argv(i)) != ".mn": plain = false
+    // Folders and output options are handled by the Python command.
+    if !plain:
+        run_companion("check" + arguments_from(2))
+        return
+    let mut failed: Bool = false
+    for i in 2..__mn_argc():
+        let filename: String = __mn_argv(i)
+        let source: String = __mn_file_read_or_empty(filename)
+        if len(source) == 0:
+            __mn_str_eprintln("error: cannot read file '" + filename + "'")
+            failed = true
+        else:
+            let cr: CompileResult = compile(source, filename)
+            print_compile_errors(cr)
+            if !cr.success: failed = true
+    if failed: __mn_exit(1)
 
 // ---------------------------------------------------------------------------
 // mn_main — native compiler entry point (called from C shim)
@@ -1189,9 +1355,9 @@ fn mn_main():
         __mn_exit(1)
     if arg1 == "emit-llvm":
         if __mn_argc() < 3:
-            __mn_str_eprint("usage: mnc emit-llvm <file.mn> [-o output]\n")
+            __mn_str_eprintln(emit_llvm_usage())
             __mn_exit(1)
-        run_emit_llvm(__mn_argv(2))
+        run_emit_llvm()
         return
     // v5.14.1 B.7: hidden test hook — print the result of
     // `__mn_indent_to_braces(file)` to stdout. Used by the cross-
@@ -1213,58 +1379,16 @@ fn mn_main():
         if __mn_argc() < 3:
             __mn_str_eprint("usage: mnc fmt <path...> [--check] [--stdout] [--to-terse] [--to-braces]\n")
             __mn_exit(1)
-        let mut fmt_cmd: String = "mapanare fmt"
-        let mut fa: Int = 2
-        for _ in 0..64:
-            if fa >= __mn_argc(): fa = __mn_argc() + 1
-            if fa < __mn_argc():
-                fmt_cmd = fmt_cmd + " " + __mn_argv(fa)
-                fa = fa + 1
-        let fr: Int = __mn_system(fmt_cmd)
-        if fr != 0: __mn_exit(fr)
+        run_companion("fmt" + arguments_from(2))
         return
-    // v5.18.0 Mc.4: check — shell out to ``mapanare check``. Native port
-    // tracked on the follow-up docket; the Python implementation drives
-    // diagnostics through the same parser+semantic stack the LSP uses.
     if arg1 == "check":
-        let mut chk_cmd: String = "mapanare check"
-        let mut ca: Int = 2
-        for _ in 0..64:
-            if ca >= __mn_argc(): ca = __mn_argc() + 1
-            if ca < __mn_argc():
-                chk_cmd = chk_cmd + " " + __mn_argv(ca)
-                ca = ca + 1
-        let cr_check: Int = __mn_system(chk_cmd)
-        if cr_check != 0: __mn_exit(cr_check)
+        if __mn_argc() < 3:
+            __mn_str_eprint("usage: mnc check <path...>\n")
+            __mn_exit(1)
+        run_check()
         return
-    // v5.18.0 Mc.3: init — shell out to ``mapanare init``. Scaffolds a
-    // new project from mapanare/templates/init/<template>/. Native port
-    // tracked on the follow-up docket.
-    if arg1 == "init":
-        let mut init_cmd: String = "mapanare init"
-        let mut ia: Int = 2
-        for _ in 0..64:
-            if ia >= __mn_argc(): ia = __mn_argc() + 1
-            if ia < __mn_argc():
-                init_cmd = init_cmd + " " + __mn_argv(ia)
-                ia = ia + 1
-        let ir_init: Int = __mn_system(init_cmd)
-        if ir_init != 0: __mn_exit(ir_init)
-        return
-    // v5.18.0 Mc.1: lsp — shell out to the pygls-based language server.
-    // Editor extensions launching ``mnc lsp`` get the same protocol they
-    // would from ``mapanare lsp`` or ``mapanare-lsp``. Native ``.mn``
-    // LSP is deferred (PLAN risk register).
-    if arg1 == "lsp":
-        let mut lsp_cmd: String = "mapanare lsp"
-        let mut la: Int = 2
-        for _ in 0..64:
-            if la >= __mn_argc(): la = __mn_argc() + 1
-            if la < __mn_argc():
-                lsp_cmd = lsp_cmd + " " + __mn_argv(la)
-                la = la + 1
-        let lr: Int = __mn_system(lsp_cmd)
-        if lr != 0: __mn_exit(lr)
+    if arg1 == "init" || arg1 == "lsp":
+        run_companion(arg1 + arguments_from(2))
         return
     if arg1 == "compile":
         if __mn_argc() < 3:
@@ -1291,5 +1415,5 @@ fn mn_main():
     __mn_str_eprint(filename)
     __mn_str_eprint("' is not a .mn file.\n")
     __mn_str_eprint("       Use 'mnc emit-llvm <file>' for raw IR emission, or\n")
-    __mn_str_eprint("       'mnc compile <file>' for transpilation (.py/.php/.ts/.go).\n")
+    __mn_str_eprint("       'mnc compile <file>' for translation (.py/.php).\n")
     __mn_exit(1)

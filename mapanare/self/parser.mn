@@ -213,7 +213,6 @@ fn new_agent_def_data(name: String, public: Bool, inputs: List<AgentInput>, outp
 
 fn new_pipe_def_data(name: String, public: Bool, stages: List<Expr>) -> PipeDefData = new PipeDefData { span: new_span(0, 0, 0, 0), name: name, public: public, stages: stages }
 
-fn new_decorator(name: String, args: List<Expr>) -> Decorator = new Decorator { span: new_span(0, 0, 0, 0), name: name, args: args }
 
 // ---------------------------------------------------------------------------
 // Token access helpers
@@ -231,19 +230,59 @@ fn peek_value(tokens: List<Token>, pos: Int) -> String:
 
 fn at_end(tokens: List<Token>, pos: Int) -> Bool = pos >= len(tokens)
 
-fn expect(tokens: List<Token>, pos: Int, expected: String) -> Int:
-    let tt: String = peek_type(tokens, pos)
-    if tt != expected:
-        __mn_str_eprint("parse error: expected ")
-        __mn_str_eprint(expected)
-        __mn_str_eprint(" but got ")
-        __mn_str_eprint(tt)
-        __mn_str_eprint("\n")
-    pos + 1
+fn expect(tokens: List<Token>, pos: Int, expected: String, filename: String) -> Int:
+    if peek_type(tokens, pos) != expected: syntax_error(tokens, pos, "expected " + token_spelling(expected), filename)
+    return pos + 1
+
+// Report the token at `pos` and stop. Parsing on from a wrong guess would
+// compile a program that nobody wrote.
+fn syntax_error(tokens: List<Token>, pos: Int, problem: String, filename: String):
+    let mut where: String = filename
+    let mut got: String = "the end of the file"
+    if pos < len(tokens):
+        let tok: Token = tokens[pos]
+        where = where + ":" + str(source_line(filename, tok.line)) + ":" + str(tok.column)
+        got = token_spelling(tok.tok_type)
+        if tok.tok_type == "NAME" || tok.tok_type == "ERROR": got = "'" + tok.value + "'"
+    __mn_str_eprintln(where + ": parse error: " + problem + " but got " + got)
+    __mn_exit(1)
+
+// Tokens are numbered after colon blocks became brace blocks, which adds
+// lines holding only a closing brace. Step over those to get back to the
+// line the author wrote.
+fn source_line(filename: String, line: Int) -> Int:
+    let source: String = __mn_file_read_or_empty(filename)
+    if len(source) == 0: return line
+    let written: List<String> = source.split("\n")
+    let expanded: List<String> = __mn_indent_to_braces(source).split("\n")
+    let mut at: Int = 0
+    for i in 0..len(expanded):
+        if i + 1 == line: return at + 1
+        let text: String = expanded[i].trim()
+        let mut added: Bool = text == "}" || text == "},"
+        if added && at < len(written): added = !written[at].trim().starts_with("}")
+        if !added: at = at + 1
+    return line
+
+fn span_at(tokens: List<Token>, pos: Int) -> Span:
+    if pos >= len(tokens): return new_span(0, 0, 0, 0)
+    let tok: Token = tokens[pos]
+    return new_span(tok.line, tok.column, tok.end_line, tok.end_column)
+
+fn token_spelling(kind: String) -> String:
+    let kinds: List<String> = ["LBRACE", "RBRACE", "LPAREN", "RPAREN", "LBRACKET", "RBRACKET", "COLON", "COMMA", "ASSIGN", "ARROW", "FAT_ARROW", "LT", "GT", "DOT", "SEMICOLON", "BAR"]
+    let spellings: List<String> = ["{", "}", "(", ")", "[", "]", ":", ",", "=", "->", "=>", "<", ">", ".", ";", "|"]
+    for i in 0..len(kinds):
+        if kinds[i] == kind: return "'" + spellings[i] + "'"
+    if kind == "NAME": return "a name"
+    if kind == "DEC_INT" || kind == "FLOAT_LIT": return "a number"
+    if kind == "STRING_LIT": return "a string"
+    if kind.starts_with("KW_"): return "'" + kind.substr(3, len(kind) - 3).to_lower() + "'"
+    return kind
 
 fn skip_semis(tokens: List<Token>, pos: Int) -> Int:
     let mut p: Int = pos
-    for _ in 0..100000:
+    while true:
         if p >= len(tokens): return p
         if peek_type(tokens, p) == "SEMICOLON":
             p = p + 1
@@ -352,73 +391,114 @@ fn has_explicit_main(defs: List<Definition>) -> Bool:
             _ => {}
     return false
 
-pub fn parse(source: String, filename: String) -> Program:
-    // v5.49.0 — brace-deprecation warning relegated to Python tooling
-    // (`mnc fmt`, the CLI bootstrap parser). The native self-host
-    // compiler is not a linter — its job is to compile, not advise.
-    // Pre-v5.49.0 the warning emitted from BOTH paths (Python parser
-    // AND self-host parser via this site), producing duplicate noise
-    // in CI logs and emitting on every brace including the
-    // ``match_arm_open`` / ``one_line_arm_other`` shapes that have no
-    // v5.48.0 colon shorthand (~700+ false-positive warnings across
-    // mapanare/self/*.mn after v5.48.1's migration). v5.49.0 fixes
-    // both: the Python parser only warns when ``mnc fmt --to-terse``
-    // would actually migrate something; the self-host parser stops
-    // warning entirely. The v6.0 hard-removal cut surfaces residuals
-    // via the parser's grammar error, not via an advisory warning.
-    // v5.14.1 B.5/B.6: colon-block preprocessor lives in the C runtime
-    // (`runtime/native/mapanare_core.c::__mn_indent_to_braces`) and is
-    // wired into the self-host as a builtin (semantic.mn::is_builtin_function,
-    // lower.mn, emit_llvm.mn::declare_runtime_fn). It runs before
-    // tokenize() — both top-level `compile()` and the import resolver
-    // in main.mn route through this entry, so colon-style sources
-    // (and brace-only sources, via the fast path) are handled
-    // uniformly. Routed through C rather than .mn because the
-    // bootstrap lower has pathologies on a .mn port of the algorithm.
+// The type aliases in `tokens`: each name, the type it stands for, a ";".
+fn type_names(tokens: List<Token>, filename: String) -> List<Token>:
+    let mut found: List<Token> = []
+    for i in 0..len(tokens):
+        if tokens[i].tok_type == "KW_TYPE" && peek_type(tokens, i + 2) == "ASSIGN":
+            let end: Int = parse_type_expr(tokens, i + 3, filename).pos
+            found.push(tokens[i + 1])
+            for j in i + 3..end: found.push(tokens[j])
+            found.push(new_token("SEMICOLON", ";", 0, 0, 0, 0))
+    return found
+
+// `tokens` with the type itself in place of every alias.
+fn put_types(tokens: List<Token>, types: List<Token>, depth: Int) -> List<Token>:
+    if len(types) == 0 || depth > 32: return tokens
+    let mut result: List<Token> = []
+    let mut changed: Bool = false
+    for i in 0..len(tokens):
+        let token: Token = tokens[i]
+        let mut before: String = ""
+        if i > 0: before = tokens[i - 1].tok_type
+        let mut at: Int = -1
+        if token.tok_type == "NAME" && before != "DOT" && before != "DOUBLE_COLON" && before != "KW_TYPE": at = find_type(types, token.value)
+        if at < 0:
+            result.push(token)
+        else:
+            changed = true
+            while types[at].tok_type != "SEMICOLON":
+                result.push(new_token(types[at].tok_type, types[at].value, token.line, token.column, token.end_line, token.end_column))
+                at = at + 1
+    if changed: return put_types(result, types, depth + 1)
+    return tokens
+
+// Where the type that `name` stands for starts in `types`, or -1.
+fn find_type(types: List<Token>, name: String) -> Int:
+    for i in 0..len(types):
+        if types[i].value == name && (i == 0 || types[i - 1].tok_type == "SEMICOLON"): return i + 1
+    return -1
+
+pub fn parse(source: String, filename: String) -> Program = parse_with(source, filename, [])
+
+// `types` are aliases from imported modules, as `type_names` returns them.
+pub fn parse_with(source: String, filename: String, types: List<Token>) -> Program:
     let preprocessed: String = __mn_indent_to_braces(source)
     // v5.48.1 Te.3.D.4.4: match-arm statement-shorthand rewriter.
     // Runs after __mn_indent_to_braces (which produces the brace stream).
     // Wraps `Pat => return X` -> `Pat => { return X }` for stmt-keyword
     // arm bodies. Mirrors mapanare/parser.py::parse line ordering.
     let preprocessed2: String = __mn_rewrite_arm_stmt_shorthand(preprocessed)
-    let tokens: List<Token> = tokenize(preprocessed2, filename)
+    let written: List<Token> = tokenize(preprocessed2, filename)
+    let tokens: List<Token> = put_types(written, type_names(written, filename) + types, 0)
     let mut pos: Int = 0
     let mut defs: List<Definition> = []
-    let mut top_stmts: List<Stmt> = []
+    let mut origins: List<SourcePos> = []
+    let mut top: Block = new_block(new_span(0, 0, 0, 0), [])
 
-    for _ in 0..100000:
+    while true:
         pos = skip_semis(tokens, pos)
-        if pos >= len(tokens):
-            if len(top_stmts) > 0:
-                if !has_explicit_main(defs):
-                    let body_early: Block = new_block(new_span(0, 0, 0, 0), top_stmts)
-                    let empty_tp: List<String> = []
-                    let empty_params: List<Param> = []
-                    let empty_decs: List<Decorator> = []
-                    let main_fn_early: FnDefData = new_fn_def_data(new_span(0, 0, 0, 0), "main", false, empty_tp, empty_params, none, body_early, empty_decs)
-                    defs.push(Definition::FnDef(main_fn_early))
-            return Program::start(defs)
-
-        let tt: String = peek_type(tokens, pos)
-        if is_definition_start(tt):
+        if pos >= len(tokens): break
+        // A `let` that has to be computed belongs to the body of a script.
+        let mut runs: Bool = !is_definition_start(peek_type(tokens, pos))
+        if peek_type(tokens, pos) == "KW_LET": runs = literal_type_name(stmt_let_value(parse_stmt(tokens, pos, filename).stmt)) == ""
+        if !runs:
             let r: DefResult = parse_definition(tokens, pos, filename)
             defs.push(r.def_node)
+            origins.push(new SourcePos { file: filename, span: span_at(tokens, pos) })
             pos = r.pos
         else:
             let sr: StmtResult = parse_stmt(tokens, pos, filename)
-            top_stmts.push(sr.stmt)
+            top.stmts.push(sr.stmt)
+            top.starts.push(span_at(tokens, pos))
             pos = sr.pos
 
-    if len(top_stmts) > 0:
-        if !has_explicit_main(defs):
-            let body_final: Block = new_block(new_span(0, 0, 0, 0), top_stmts)
-            let empty_tp2: List<String> = []
-            let empty_params2: List<Param> = []
-            let empty_decs2: List<Decorator> = []
-            let main_fn_final: FnDefData = new_fn_def_data(new_span(0, 0, 0, 0), "main", false, empty_tp2, empty_params2, none, body_final, empty_decs2)
-            defs.push(Definition::FnDef(main_fn_final))
+    // Statements outside any definition are the body of `main`.
+    if len(top.stmts) > 0:
+        if has_explicit_main(defs):
+            let at: Span = top.starts[0]
+            __mn_str_eprintln(filename + ":" + str(source_line(filename, at.line)) + ":" + str(at.column) + ": error: this statement is outside 'fn main()'; move it inside")
+            __mn_exit(1)
+        let no_names: List<String> = []
+        let no_params: List<Param> = []
+        let no_decorators: List<Decorator> = []
+        defs.push(Definition::FnDef(new_fn_def_data(top.starts[0], "main", false, no_names, no_params, none, top, no_decorators)))
+        origins.push(new SourcePos { file: filename, span: top.starts[0] })
 
-    return Program::start(defs)
+    let mut program: Program = Program::start(defs)
+    program.origins = origins
+    return program
+
+struct TypeParamsResult:
+    names: List<String>
+    pos: Int
+
+// `<T, U: Bound>`, or nothing. Bounds are checked where the body is
+// instantiated, so only the names are kept.
+fn parse_type_params(tokens: List<Token>, pos: Int, filename: String) -> TypeParamsResult:
+    let mut names: List<String> = []
+    if peek_type(tokens, pos) != "LT":
+        return new TypeParamsResult { names: names, pos: pos }
+    let mut p: Int = pos + 1
+    while true:
+        expect(tokens, p, "NAME", filename)
+        names.push(peek_value(tokens, p))
+        p = p + 1
+        if peek_type(tokens, p) == "COLON": p = expect(tokens, p + 1, "NAME", filename)
+        if peek_type(tokens, p) != "COMMA":
+            return new TypeParamsResult { names: names, pos: expect(tokens, p, "GT", filename) }
+        p = p + 1
+    return new TypeParamsResult { names: names, pos: p }
 
 // ---------------------------------------------------------------------------
 // Definition dispatch
@@ -440,6 +520,8 @@ fn parse_definition(tokens: List<Token>, pos: Int, filename: String) -> DefResul
         if next_tt == "KW_ENUM": return parse_enum_def(tokens, pos, filename)
         if next_tt == "KW_AGENT": return parse_agent_def(tokens, pos, filename)
         if next_tt == "KW_PIPE": return parse_pipe_def(tokens, pos, filename)
+        // The other definitions carry no visibility of their own.
+        return parse_definition(tokens, pos + 1, filename)
     // v4.68.0: ``KW_ASYNC`` top-level dispatch restored (Arc 8).
     if tt == "KW_ASYNC": return parse_fn_def(tokens, pos, filename)
     if tt == "KW_FN": return parse_fn_def(tokens, pos, filename)
@@ -471,16 +553,13 @@ fn parse_definition(tokens: List<Token>, pos: Int, filename: String) -> DefResul
         let mut trait_methods: List<FnDefData> = []
         if peek_type(tokens, tp) == "LBRACE":
             tp = tp + 1
-            for _ in 0..100:
+            while true:
                 if peek_type(tokens, tp) == "RBRACE":
                     tp = tp + 1
                     return new_def_result(Definition::TraitDef(trait_name, trait_methods), tp)
-                if peek_type(tokens, tp) == "KW_FN":
-                    let fr: FnDataResult = parse_fn_def_as_data(tokens, tp, filename)
-                    trait_methods.push(fr.data)
-                    tp = fr.pos
-                else:
-                    tp = tp + 1
+                let fr: FnDataResult = parse_fn_def_as_data(tokens, tp, filename)
+                trait_methods.push(fr.data)
+                tp = skip_semis(tokens, fr.pos)
             return new_def_result(Definition::TraitDef(trait_name, trait_methods), tp)
         return new_def_result(Definition::TraitDef(trait_name, trait_methods), tp)
     if tt == "KW_EXTERN": return parse_extern_def(tokens, pos, filename)
@@ -488,7 +567,7 @@ fn parse_definition(tokens: List<Token>, pos: Int, filename: String) -> DefResul
     if tt == "KW_CONST": return parse_const_def(tokens, pos, filename)
     if tt == "AT": return parse_decorated_def(tokens, pos, filename)
 
-    // Fallback: skip unknown token
+    syntax_error(tokens, pos, "expected a definition", filename)
     let empty_path: List<String> = []
     let empty_items: List<String> = []
     let d: Definition = Definition::ImportDef(empty_path, empty_items)
@@ -498,25 +577,25 @@ fn parse_definition(tokens: List<Token>, pos: Int, filename: String) -> DefResul
 // Import definition
 // ---------------------------------------------------------------------------
 
+// import a::b  or  import a::b { name, name }
 fn parse_import_def(tokens: List<Token>, pos: Int, filename: String) -> DefResult:
     let mut p: Int = pos + 1
-    let mut path: List<String> = []
-
-    let name0: String = peek_value(tokens, p)
-    path.push(name0)
+    let mut path: List<String> = [peek_value(tokens, p)]
+    // `import self::lexer` names a module of the compiler itself.
+    let from_self: Bool = peek_type(tokens, p) == "KW_SELF"
+    if from_self: p = p + 1
+    if !from_self: p = expect(tokens, p, "NAME", filename)
+    while peek_type(tokens, p) == "DOUBLE_COLON":
+        path.push(peek_value(tokens, p + 1))
+        p = expect(tokens, p + 1, "NAME", filename)
+    let mut items: List<String> = []
+    if peek_type(tokens, p) != "LBRACE": return new_def_result(Definition::ImportDef(path, items), p)
     p = p + 1
-
-    for _ in 0..100:
-        if peek_type(tokens, p) != "DOUBLE_COLON":
-            let imp_items: List<String> = []
-            return new_def_result(Definition::ImportDef(path, imp_items), p)
-        p = p + 1
-        let seg: String = peek_value(tokens, p)
-        path.push(seg)
-        p = p + 1
-
-    let trail_items: List<String> = []
-    return new_def_result(Definition::ImportDef(path, trail_items), p)
+    while peek_type(tokens, p) != "RBRACE":
+        items.push(peek_value(tokens, p))
+        p = expect(tokens, p, "NAME", filename)
+        if peek_type(tokens, p) != "RBRACE": p = expect(tokens, p, "COMMA", filename)
+    return new_def_result(Definition::ImportDef(path, items), p + 1)
 
 // v4.55.0: const definition parsing
 fn parse_const_def(tokens: List<Token>, pos: Int, filename: String) -> DefResult:
@@ -537,7 +616,7 @@ fn parse_const_def(tokens: List<Token>, pos: Int, filename: String) -> DefResult
     // Expect "="
     if peek_type(tokens, p) == "ASSIGN": p = p + 1
     // Parse value expression
-    let er: ExprResult = parse_expr(tokens, p, filename)
+    let er: ExprResult = parse_expr(tokens, p, filename, 0)
     p = er.pos
     p = skip_semis(tokens, p)
     return new_def_result(Definition::LetDef(name, type_name, er.expr), p)
@@ -563,7 +642,7 @@ fn parse_module_let(tokens: List<Token>, pos: Int, filename: String) -> DefResul
     if peek_type(tokens, p) == "ASSIGN":
         p = p + 1
     // Parse value expression
-    let er: ExprResult = parse_expr(tokens, p, filename)
+    let er: ExprResult = parse_expr(tokens, p, filename, 0)
     p = er.pos
     // Skip optional semicolons/newlines
     p = skip_semis(tokens, p)
@@ -577,21 +656,21 @@ fn parse_extern_def(tokens: List<Token>, pos: Int, filename: String) -> DefResul
     // Skip the "C" string literal (ABI specifier)
     let abi: String = peek_value(tokens, p)
     p = p + 1
-    p = expect(tokens, p, "KW_FN")
+    p = expect(tokens, p, "KW_FN", filename)
 
     let name: String = peek_value(tokens, p)
     p = p + 1
 
     // Parse parameters
-    p = expect(tokens, p, "LPAREN")
+    p = expect(tokens, p, "LPAREN", filename)
     let mut params: List<Param> = []
     if peek_type(tokens, p) != "RPAREN":
         let pr: ParamResult = parse_param(tokens, p, filename)
         params.push(pr.param)
         p = pr.pos
-        for _ in 0..50:
+        while true:
             if peek_type(tokens, p) != "COMMA":
-                p = expect(tokens, p, "RPAREN")
+                p = expect(tokens, p, "RPAREN", filename)
                 let mut ret_type: Option<TypeExpr> = none
                 if peek_type(tokens, p) == "ARROW":
                     p = p + 1
@@ -603,7 +682,7 @@ fn parse_extern_def(tokens: List<Token>, pos: Int, filename: String) -> DefResul
             let pr2: ParamResult = parse_param(tokens, p, filename)
             params.push(pr2.param)
             p = pr2.pos
-    p = expect(tokens, p, "RPAREN")
+    p = expect(tokens, p, "RPAREN", filename)
 
     let mut ret_type: Option<TypeExpr> = none
     if peek_type(tokens, p) == "ARROW":
@@ -633,7 +712,7 @@ fn parse_export_def(tokens: List<Token>, pos: Int, filename: String) -> DefResul
     let mut names: List<String> = []
     names.push(peek_value(tokens, p))
     p = p + 1
-    for _ in 0..100:
+    while true:
         if peek_type(tokens, p) != "COMMA":
             return new_def_result(Definition::ExportDef(none, names), p)
         p = p + 1
@@ -658,31 +737,21 @@ fn parse_fn_def(tokens: List<Token>, pos: Int, filename: String) -> DefResult:
     if peek_type(tokens, p) == "KW_ASYNC":
         is_async = true
         p = p + 1
-    p = expect(tokens, p, "KW_FN")
+    p = expect(tokens, p, "KW_FN", filename)
 
     let name: String = peek_value(tokens, p)
     p = p + 1
 
     // Optional type params <T, U>
-    let mut type_params: List<String> = []
-    if peek_type(tokens, p) == "LT":
-        p = p + 1
-        type_params.push(peek_value(tokens, p))
-        p = p + 1
-        for _ in 0..20:
-            if peek_type(tokens, p) != "COMMA":
-                p = expect(tokens, p, "GT")
-                return parse_fn_params(tokens, p, filename, name, is_pub, type_params, is_async)
-            p = p + 1
-            type_params.push(peek_value(tokens, p))
-            p = p + 1
-        p = expect(tokens, p, "GT")
+    let generics: TypeParamsResult = parse_type_params(tokens, p, filename)
+    let type_params: List<String> = generics.names
+    p = generics.pos
 
     return parse_fn_params(tokens, p, filename, name, is_pub, type_params, is_async)
 
 fn parse_fn_params(tokens: List<Token>, pos: Int, filename: String, name: String, is_pub: Bool, type_params: List<String>, is_async: Bool) -> DefResult:
     let mut p: Int = pos
-    p = expect(tokens, p, "LPAREN")
+    p = expect(tokens, p, "LPAREN", filename)
     let mut params: List<Param> = []
 
     if peek_type(tokens, p) != "RPAREN":
@@ -690,9 +759,9 @@ fn parse_fn_params(tokens: List<Token>, pos: Int, filename: String, name: String
         params.push(pr.param)
         p = pr.pos
 
-        for _ in 0..50:
+        while true:
             if peek_type(tokens, p) != "COMMA":
-                p = expect(tokens, p, "RPAREN")
+                p = expect(tokens, p, "RPAREN", filename)
                 return parse_fn_body(tokens, p, filename, name, is_pub, type_params, params, is_async)
             p = p + 1
             if peek_type(tokens, p) == "RPAREN":
@@ -701,7 +770,7 @@ fn parse_fn_params(tokens: List<Token>, pos: Int, filename: String, name: String
             let pr2: ParamResult = parse_param(tokens, p, filename)
             params.push(pr2.param)
             p = pr2.pos
-    p = expect(tokens, p, "RPAREN")
+    p = expect(tokens, p, "RPAREN", filename)
 
     return parse_fn_body(tokens, p, filename, name, is_pub, type_params, params, is_async)
 
@@ -724,6 +793,7 @@ fn parse_fn_body(tokens: List<Token>, pos: Int, filename: String, name: String, 
         let mut implstmts: List<Stmt> = []
         implstmts.push(Stmt::Return(Some(er.expr)))
         body_block = new_block(new_span(0, 0, 0, 0), implstmts)
+        body_block.starts.push(span_at(tokens, p))
         p = er.pos
     else:
         let br: BlockResult = parse_block(tokens, p, filename)
@@ -733,7 +803,7 @@ fn parse_fn_body(tokens: List<Token>, pos: Int, filename: String, name: String, 
     let mut decorators: List<Decorator> = []
     if is_async:
         decorators.push(new_decorator("async"))
-    let fd: FnDefData = new_fn_def_data(new_span(0, 0, 0, 0), name, is_pub, type_params, params, ret_type, body_block, decorators)
+    let fd: FnDefData = new_fn_def_data(span_at(tokens, pos), name, is_pub, type_params, params, ret_type, body_block, decorators)
     return new_def_result(Definition::FnDef(fd), p)
 
 fn parse_param(tokens: List<Token>, pos: Int, filename: String) -> ParamResult:
@@ -744,7 +814,7 @@ fn parse_param(tokens: List<Token>, pos: Int, filename: String) -> ParamResult:
         if peek_type(tokens, p) != "COLON":
             let param: Param = new_param("self", none)
             return new_param_result(param, p)
-    p = expect(tokens, p, "COLON")
+    p = expect(tokens, p, "COLON", filename)
     let tr: TypeResult = parse_type_expr(tokens, p, filename)
     let param: Param = new_param(name, Some(tr.type_expr))
     return new_param_result(param, tr.pos)
@@ -760,33 +830,23 @@ fn parse_struct_def(tokens: List<Token>, pos: Int, filename: String) -> DefResul
     if peek_type(tokens, p) == "KW_PUB":
         is_pub = true
         p = p + 1
-    p = expect(tokens, p, "KW_STRUCT")
+    p = expect(tokens, p, "KW_STRUCT", filename)
 
     let name: String = peek_value(tokens, p)
     p = p + 1
 
-    let mut type_params: List<String> = []
-    if peek_type(tokens, p) == "LT":
-        p = p + 1
-        type_params.push(peek_value(tokens, p))
-        p = p + 1
-        for _ in 0..20:
-            if peek_type(tokens, p) != "COMMA":
-                p = expect(tokens, p, "GT")
-                return parse_struct_fields(tokens, p, filename, name, is_pub, type_params)
-            p = p + 1
-            type_params.push(peek_value(tokens, p))
-            p = p + 1
-        p = expect(tokens, p, "GT")
+    let generics: TypeParamsResult = parse_type_params(tokens, p, filename)
+    let type_params: List<String> = generics.names
+    p = generics.pos
 
     return parse_struct_fields(tokens, p, filename, name, is_pub, type_params)
 
 fn parse_struct_fields(tokens: List<Token>, pos: Int, filename: String, name: String, is_pub: Bool, type_params: List<String>) -> DefResult:
     let mut p: Int = pos
-    p = expect(tokens, p, "LBRACE")
+    p = expect(tokens, p, "LBRACE", filename)
 
     let mut fields: List<StructField> = []
-    for _ in 0..100:
+    while true:
         p = skip_semis(tokens, p)
         if peek_type(tokens, p) == "RBRACE":
             p = p + 1
@@ -795,7 +855,7 @@ fn parse_struct_fields(tokens: List<Token>, pos: Int, filename: String, name: St
 
         let fname: String = peek_value(tokens, p)
         p = p + 1
-        p = expect(tokens, p, "COLON")
+        p = expect(tokens, p, "COLON", filename)
         let tr: TypeResult = parse_type_expr(tokens, p, filename)
         p = tr.pos
 
@@ -818,33 +878,23 @@ fn parse_enum_def(tokens: List<Token>, pos: Int, filename: String) -> DefResult:
     if peek_type(tokens, p) == "KW_PUB":
         is_pub = true
         p = p + 1
-    p = expect(tokens, p, "KW_ENUM")
+    p = expect(tokens, p, "KW_ENUM", filename)
 
     let name: String = peek_value(tokens, p)
     p = p + 1
 
-    let mut type_params: List<String> = []
-    if peek_type(tokens, p) == "LT":
-        p = p + 1
-        type_params.push(peek_value(tokens, p))
-        p = p + 1
-        for _ in 0..20:
-            if peek_type(tokens, p) != "COMMA":
-                p = expect(tokens, p, "GT")
-                return parse_enum_body(tokens, p, filename, name, is_pub, type_params)
-            p = p + 1
-            type_params.push(peek_value(tokens, p))
-            p = p + 1
-        p = expect(tokens, p, "GT")
+    let generics: TypeParamsResult = parse_type_params(tokens, p, filename)
+    let type_params: List<String> = generics.names
+    p = generics.pos
 
     return parse_enum_body(tokens, p, filename, name, is_pub, type_params)
 
 fn parse_enum_body(tokens: List<Token>, pos: Int, filename: String, name: String, is_pub: Bool, type_params: List<String>) -> DefResult:
     let mut p: Int = pos
-    p = expect(tokens, p, "LBRACE")
+    p = expect(tokens, p, "LBRACE", filename)
 
     let mut variants: List<EnumVariant> = []
-    for _ in 0..100:
+    while true:
         p = skip_semis(tokens, p)
         if peek_type(tokens, p) == "RBRACE":
             p = p + 1
@@ -861,9 +911,9 @@ fn parse_enum_body(tokens: List<Token>, pos: Int, filename: String, name: String
                 let tr: TypeResult = parse_type_expr(tokens, p, filename)
                 vtypes.push(tr.type_expr)
                 p = tr.pos
-                for _ in 0..20:
+                while true:
                     if peek_type(tokens, p) != "COMMA":
-                        p = expect(tokens, p, "RPAREN")
+                        p = expect(tokens, p, "RPAREN", filename)
                         let v_inner: EnumVariant = new_enum_variant(vname, vtypes)
                         variants.push(v_inner)
                         if peek_type(tokens, p) == "COMMA": p = p + 1
@@ -873,7 +923,7 @@ fn parse_enum_body(tokens: List<Token>, pos: Int, filename: String, name: String
                     let tr2: TypeResult = parse_type_expr(tokens, p, filename)
                     vtypes.push(tr2.type_expr)
                     p = tr2.pos
-            p = expect(tokens, p, "RPAREN")
+            p = expect(tokens, p, "RPAREN", filename)
 
         let v_outer: EnumVariant = new_enum_variant(vname, vtypes)
         variants.push(v_outer)
@@ -887,7 +937,7 @@ fn parse_enum_body_continue(tokens: List<Token>, pos: Int, filename: String, nam
     let mut p: Int = pos
     let mut vars: List<EnumVariant> = variants
 
-    for _ in 0..100:
+    while true:
         p = skip_semis(tokens, p)
         if peek_type(tokens, p) == "RBRACE":
             p = p + 1
@@ -904,9 +954,9 @@ fn parse_enum_body_continue(tokens: List<Token>, pos: Int, filename: String, nam
                 let tr: TypeResult = parse_type_expr(tokens, p, filename)
                 vt.push(tr.type_expr)
                 p = tr.pos
-                for _ in 0..20:
+                while true:
                     if peek_type(tokens, p) != "COMMA":
-                        p = expect(tokens, p, "RPAREN")
+                        p = expect(tokens, p, "RPAREN", filename)
                         let v2: EnumVariant = new_enum_variant(vn, vt)
                         vars.push(v2)
                         if peek_type(tokens, p) == "COMMA": p = p + 1
@@ -915,7 +965,7 @@ fn parse_enum_body_continue(tokens: List<Token>, pos: Int, filename: String, nam
                     let tr2: TypeResult = parse_type_expr(tokens, p, filename)
                     vt.push(tr2.type_expr)
                     p = tr2.pos
-            p = expect(tokens, p, "RPAREN")
+            p = expect(tokens, p, "RPAREN", filename)
 
         let v: EnumVariant = new_enum_variant(vn, vt)
         vars.push(v)
@@ -933,7 +983,7 @@ fn parse_type_alias_def(tokens: List<Token>, pos: Int, filename: String) -> DefR
     let mut p: Int = pos + 1
     let name: String = peek_value(tokens, p)
     p = p + 1
-    p = expect(tokens, p, "ASSIGN")
+    p = expect(tokens, p, "ASSIGN", filename)
     let tr: TypeResult = parse_type_expr(tokens, p, filename)
     new_def_result(Definition::TypeAlias(name, tr.type_expr), tr.pos)
 
@@ -949,24 +999,9 @@ fn parse_tipo_def(tokens: List<Token>, pos: Int, filename: String) -> DefResult:
     let name: String = peek_value(tokens, p)
     p = p + 1
 
-    let mut type_params: List<String> = []
-    if peek_type(tokens, p) == "LT":
-        p = p + 1
-        type_params.push(peek_value(tokens, p))
-        p = p + 1
-        for _ in 0..20:
-            if peek_type(tokens, p) != "COMMA":
-                p = expect(tokens, p, "GT")
-                // Peek after LBRACE to decide struct vs enum
-                let peek_pos: Int = p + 1
-                let first_tt: String = peek_type(tokens, skip_semis(tokens, peek_pos))
-                if first_tt == "BAR":
-                    return parse_tipo_enum(tokens, p, filename, name, is_pub, type_params)
-                return parse_struct_fields(tokens, p, filename, name, is_pub, type_params)
-            p = p + 1
-            type_params.push(peek_value(tokens, p))
-            p = p + 1
-        p = expect(tokens, p, "GT")
+    let generics: TypeParamsResult = parse_type_params(tokens, p, filename)
+    let type_params: List<String> = generics.names
+    p = generics.pos
 
     // Peek inside { to decide: BAR → enum variants, else → struct fields
     let peek_inside: Int = skip_semis(tokens, p + 1)
@@ -977,33 +1012,28 @@ fn parse_tipo_def(tokens: List<Token>, pos: Int, filename: String) -> DefResult:
 fn parse_tipo_enum(tokens: List<Token>, pos: Int, filename: String, name: String, is_pub: Bool, type_params: List<String>) -> DefResult:
     // Parse { | Variant1 | Variant2(Type) | ... }
     let mut p: Int = pos
-    p = expect(tokens, p, "LBRACE")
+    p = expect(tokens, p, "LBRACE", filename)
 
     let mut variants: List<EnumVariant> = []
-    for _ in 0..200:
+    while true:
         p = skip_semis(tokens, p)
         if peek_type(tokens, p) == "RBRACE":
             p = p + 1
             let ed: EnumDefData = new_enum_def_data(name, is_pub, type_params, variants)
             return new_def_result(Definition::EnumDef(ed), p)
-        p = expect(tokens, p, "BAR")
+        p = expect(tokens, p, "BAR", filename)
         let vname: String = peek_value(tokens, p)
         p = p + 1
 
         let mut vtypes: List<TypeExpr> = []
         if peek_type(tokens, p) == "LPAREN":
             p = p + 1
-            let mut done_args: Bool = false
-            for _ in 0..20:
-                if !done_args:
-                    if peek_type(tokens, p) == "RPAREN":
-                        p = p + 1
-                        done_args = true
-                if !done_args:
-                    let tr: TypeResult = parse_type_expr(tokens, p, filename)
-                    vtypes.push(tr.type_expr)
-                    p = tr.pos
-                    if peek_type(tokens, p) == "COMMA": p = p + 1
+            while peek_type(tokens, p) != "RPAREN":
+                let tr: TypeResult = parse_type_expr(tokens, p, filename)
+                vtypes.push(tr.type_expr)
+                p = tr.pos
+                if peek_type(tokens, p) != "RPAREN": p = expect(tokens, p, "COMMA", filename)
+            p = p + 1
         let v_parsed: EnumVariant = new_enum_variant(vname, vtypes)
         variants.push(v_parsed)
     let ed_final: EnumDefData = new_enum_def_data(name, is_pub, type_params, variants)
@@ -1019,40 +1049,31 @@ fn parse_tipo_enum(tokens: List<Token>, pos: Int, filename: String, name: String
 struct FnDataResult:
     data: FnDefData
     pos: Int
+    has_body: Bool
 
 fn parse_fn_def_as_data(tokens: List<Token>, pos: Int, filename: String) -> FnDataResult:
     let mut p: Int = pos
     let mut is_pub: Bool = false
     if peek_type(tokens, p) == "KW_PUB": is_pub = true; p = p + 1
-    p = expect(tokens, p, "KW_FN")
+    p = expect(tokens, p, "KW_FN", filename)
     let name: String = peek_value(tokens, p)
     p = p + 1
-    let mut type_params: List<String> = []
-    if peek_type(tokens, p) == "LT":
-        p = p + 1
-        type_params.push(peek_value(tokens, p))
-        p = p + 1
-        for _ in 0..20:
-            if peek_type(tokens, p) != "COMMA":
-                p = expect(tokens, p, "GT")
-                return parse_fn_params_as_data(tokens, p, filename, name, is_pub, type_params)
-            p = p + 1
-            type_params.push(peek_value(tokens, p))
-            p = p + 1
-        p = expect(tokens, p, "GT")
+    let generics: TypeParamsResult = parse_type_params(tokens, p, filename)
+    let type_params: List<String> = generics.names
+    p = generics.pos
     return parse_fn_params_as_data(tokens, p, filename, name, is_pub, type_params)
 
 fn parse_fn_params_as_data(tokens: List<Token>, pos: Int, filename: String, name: String, is_pub: Bool, type_params: List<String>) -> FnDataResult:
     let mut p: Int = pos
-    p = expect(tokens, p, "LPAREN")
+    p = expect(tokens, p, "LPAREN", filename)
     let mut params: List<Param> = []
     if peek_type(tokens, p) != "RPAREN":
         let pr: ParamResult = parse_param(tokens, p, filename)
         params.push(pr.param)
         p = pr.pos
-        for _ in 0..50:
+        while true:
             if peek_type(tokens, p) != "COMMA":
-                p = expect(tokens, p, "RPAREN")
+                p = expect(tokens, p, "RPAREN", filename)
                 return parse_fn_body_as_data(tokens, p, filename, name, is_pub, type_params, params)
             p = p + 1
             if peek_type(tokens, p) == "RPAREN":
@@ -1061,7 +1082,7 @@ fn parse_fn_params_as_data(tokens: List<Token>, pos: Int, filename: String, name
             let pr2: ParamResult = parse_param(tokens, p, filename)
             params.push(pr2.param)
             p = pr2.pos
-    p = expect(tokens, p, "RPAREN")
+    p = expect(tokens, p, "RPAREN", filename)
     return parse_fn_body_as_data(tokens, p, filename, name, is_pub, type_params, params)
 
 fn parse_fn_body_as_data(tokens: List<Token>, pos: Int, filename: String, name: String, is_pub: Bool, type_params: List<String>, params: List<Param>) -> FnDataResult:
@@ -1072,6 +1093,7 @@ fn parse_fn_body_as_data(tokens: List<Token>, pos: Int, filename: String, name: 
         let tr: TypeResult = parse_type_expr(tokens, p, filename)
         ret_type = Some(tr.type_expr)
         p = tr.pos
+    let head_end: Int = p
     // v5.15.0 Te.2.D — implicit-return one-liner: ``fn name(args) = expr``.
     let mut body_block: Block = new_block(new_span(0, 0, 0, 0), [])
     if peek_type(tokens, p) == "ASSIGN":
@@ -1080,22 +1102,23 @@ fn parse_fn_body_as_data(tokens: List<Token>, pos: Int, filename: String, name: 
         let mut implstmts: List<Stmt> = []
         implstmts.push(Stmt::Return(Some(er.expr)))
         body_block = new_block(new_span(0, 0, 0, 0), implstmts)
+        body_block.starts.push(span_at(tokens, p))
         p = er.pos
-    else:
+    else if peek_type(tokens, p) == "LBRACE":
         let br: BlockResult = parse_block(tokens, p, filename)
         body_block = br.block
         p = br.pos
     let decorators: List<Decorator> = []
-    let fd: FnDefData = new_fn_def_data(new_span(0, 0, 0, 0), name, is_pub, type_params, params, ret_type, body_block, decorators)
-    return new FnDataResult { data: fd, pos: p }
+    let fd: FnDefData = new_fn_def_data(span_at(tokens, pos), name, is_pub, type_params, params, ret_type, body_block, decorators)
+    return new FnDataResult { data: fd, pos: p, has_body: p > head_end }
 
 fn skip_brace_block(tokens: List<Token>, pos: Int) -> Int:
     let mut p: Int = pos
     if peek_type(tokens, p) == "LBRACE":
         p = p + 1
         let mut depth: Int = 1
-        for _ in 0..500:
-            if depth == 0: return p
+        while true:
+            if depth == 0 || p >= len(tokens): return p
             if peek_type(tokens, p) == "LBRACE": depth = depth + 1
             if peek_type(tokens, p) == "RBRACE": depth = depth - 1
             p = p + 1
@@ -1105,25 +1128,16 @@ fn parse_impl_def(tokens: List<Token>, pos: Int, filename: String) -> DefResult:
     let mut p: Int = pos + 1
 
     // Skip optional type params: impl<T, U> ...
-    if peek_type(tokens, p) == "LT":
-        p = p + 1
-        let mut done_tp: Bool = false
-        for _ in 0..20:
-            if !done_tp:
-                if peek_type(tokens, p) == "GT": p = p + 1; done_tp = true
-                if !done_tp: p = p + 1
+    let generics: TypeParamsResult = parse_type_params(tokens, p, filename)
+    p = generics.pos
 
     let first_name: String = peek_value(tokens, p)
     p = p + 1
 
     // Skip optional type args: impl<T> Name<T> { ... }
     if peek_type(tokens, p) == "LT":
-        p = p + 1
-        let mut done_ta: Bool = false
-        for _ in 0..20:
-            if !done_ta:
-                if peek_type(tokens, p) == "GT": p = p + 1; done_ta = true
-                if !done_ta: p = p + 1
+        let target_args: TypeResult = parse_generic_type_at(tokens, p, first_name, filename)
+        p = target_args.pos
 
     // Check for "impl Trait for Type { ... }" syntax
     let mut target: String = first_name
@@ -1134,15 +1148,16 @@ fn parse_impl_def(tokens: List<Token>, pos: Int, filename: String) -> DefResult:
         target = peek_value(tokens, p)
         p = p + 1
 
-    p = expect(tokens, p, "LBRACE")
+    p = expect(tokens, p, "LBRACE", filename)
 
     let mut methods: List<FnDefData> = []
-    for _ in 0..100:
+    while true:
         p = skip_semis(tokens, p)
         if peek_type(tokens, p) == "RBRACE":
             p = p + 1
             return new_def_result(Definition::ImplDef(target, trait_name, methods), p)
         let r: FnDataResult = parse_fn_def_as_data(tokens, p, filename)
+        if !r.has_body: syntax_error(tokens, r.pos, "expected a method body", filename)
         methods.push(r.data)
         p = r.pos
 
@@ -1157,46 +1172,44 @@ fn parse_agent_def(tokens: List<Token>, pos: Int, filename: String) -> DefResult
     let mut outputs: List<AgentOutput> = []
     let mut state: List<Stmt> = []
     let mut methods: List<FnDefData> = []
-    let no_adecs: List<Decorator> = []
+    let decorators: List<Decorator> = []
     let mut p: Int = pos
-    let mut is_pub: Bool = false
-    if peek_type(tokens, p) == "KW_PUB":
-        is_pub = true
-        p = p + 1
-    p = expect(tokens, p, "KW_AGENT")
+    let is_pub: Bool = peek_type(tokens, p) == "KW_PUB"
+    if is_pub: p = p + 1
+    p = expect(tokens, p, "KW_AGENT", filename)
     let name: String = peek_value(tokens, p)
-    p = p + 1
-    p = expect(tokens, p, "LBRACE")
-    for _ in 0..len(tokens):
-        p = skip_semis(tokens, p)
+    p = expect(tokens, p, "NAME", filename)
+    p = skip_semis(tokens, expect(tokens, p, "LBRACE", filename))
+    while peek_type(tokens, p) != "RBRACE":
         let tt: String = peek_type(tokens, p)
-        if tt == "RBRACE":
-            let data: AgentDefData = new_agent_def_data(name, is_pub, inputs, outputs, state, methods, no_adecs)
-            return new_def_result(Definition::AgentDef(data), p + 1)
-        if tt == "KW_INPUT" || tt == "KW_OUTPUT":
-            let channel: String = peek_value(tokens, p + 1)
-            p = expect(tokens, p + 2, "COLON")
-            let tr: TypeResult = parse_type_expr(tokens, p, filename)
-            if tt == "KW_INPUT":
-                let inp: AgentInput = new AgentInput { span: new_span(0, 0, 0, 0), name: channel, type_annotation: tr.type_expr }
-                inputs.push(inp)
-            else:
-                let out: AgentOutput = new AgentOutput { span: new_span(0, 0, 0, 0), name: channel, type_annotation: tr.type_expr }
-                outputs.push(out)
-            p = tr.pos
+        if tt == "KW_LET":
+            let r: StmtResult = parse_let_stmt(tokens, p, filename)
+            if stmt_kind(r.stmt) != "let": syntax_error(tokens, p + 1, "expected the name of a state variable", filename)
+            state.push(r.stmt)
+            p = r.pos
         else if tt == "KW_FN" || tt == "KW_PUB":
-            let method: FnDataResult = parse_fn_def_as_data(tokens, p, filename)
-            methods.push(method.data)
-            p = method.pos
-        else if tt == "KW_LET":
-            let binding: StmtResult = parse_let_stmt(tokens, p, filename)
-            state.push(binding.stmt)
-            p = binding.pos
+            let r: FnDataResult = parse_fn_def_as_data(tokens, p, filename)
+            if !r.has_body: syntax_error(tokens, r.pos, "expected a function body", filename)
+            methods.push(r.data)
+            p = r.pos
         else:
-            __mn_str_eprint("error: expected an agent channel, binding or method in " + name + "\n")
-            __mn_exit(1)
-    let ad_end: AgentDefData = new_agent_def_data(name, is_pub, inputs, outputs, state, methods, no_adecs)
-    return new_def_result(Definition::AgentDef(ad_end), p)
+            // `input name: T` and `output name: T`, or `name -> T` and `name <- T`.
+            let mut arrow: String = peek_type(tokens, p + 1)
+            let mut is_input: Bool = arrow == "ARROW"
+            if arrow != "ARROW" && arrow != "SEND":
+                if tt != "KW_INPUT" && tt != "KW_OUTPUT": syntax_error(tokens, p, "expected 'input', 'output', 'let' or 'fn' in an agent", filename)
+                is_input = tt == "KW_INPUT"
+                arrow = "COLON"
+                p = p + 1
+            let port: String = peek_value(tokens, p)
+            let ty: TypeResult = parse_type_expr(tokens, expect(tokens, p + 1, arrow, filename), filename)
+            if is_input:
+                inputs.push(new AgentInput { span: new_span(0, 0, 0, 0), name: port, type_annotation: ty.type_expr })
+            else:
+                outputs.push(new AgentOutput { span: new_span(0, 0, 0, 0), name: port, type_annotation: ty.type_expr })
+            p = ty.pos
+        p = skip_semis(tokens, p)
+    return new_def_result(Definition::AgentDef(new_agent_def_data(name, is_pub, inputs, outputs, state, methods, decorators)), p + 1)
 
 // ---------------------------------------------------------------------------
 // Pipe definition (brace-skip for bootstrap)
@@ -1209,12 +1222,12 @@ fn parse_pipe_def(tokens: List<Token>, pos: Int, filename: String) -> DefResult:
     if peek_type(tokens, p) == "KW_PUB":
         is_pub = true
         p = p + 1
-    p = expect(tokens, p, "KW_PIPE")
+    p = expect(tokens, p, "KW_PIPE", filename)
     let name: String = peek_value(tokens, p)
     p = p + 1
-    p = expect(tokens, p, "LBRACE")
+    p = expect(tokens, p, "LBRACE", filename)
     let mut depth: Int = 1
-    for _ in 0..100000:
+    while true:
         if p >= len(tokens):
             let pd_eof: PipeDefData = new_pipe_def_data(name, is_pub, no_stages)
             return new_def_result(Definition::PipeDef(pd_eof), p)
@@ -1236,14 +1249,14 @@ fn parse_pipe_def(tokens: List<Token>, pos: Int, filename: String) -> DefResult:
 
 fn parse_decorated_def(tokens: List<Token>, pos: Int, filename: String) -> DefResult:
     let mut p: Int = pos
-    for _ in 0..10:
+    while true:
         if peek_type(tokens, p) != "AT": return parse_definition(tokens, p, filename)
         p = p + 1
         p = p + 1
         if peek_type(tokens, p) == "LPAREN":
             p = p + 1
             let mut depth: Int = 1
-            for _ in 0..1000:
+            while true:
                 if p >= len(tokens): return parse_definition(tokens, p, filename)
                 if peek_type(tokens, p) == "LPAREN": depth = depth + 1
                 if peek_type(tokens, p) == "RPAREN":
@@ -1260,25 +1273,17 @@ fn parse_decorated_def(tokens: List<Token>, pos: Int, filename: String) -> DefRe
 
 fn parse_block(tokens: List<Token>, pos: Int, filename: String) -> BlockResult:
     let mut p: Int = pos
-    p = expect(tokens, p, "LBRACE")
+    p = expect(tokens, p, "LBRACE", filename)
 
-    let mut stmts: List<Stmt> = []
-    for _ in 0..100000:
+    let mut block: Block = new_block(new_span(0, 0, 0, 0), [])
+    while true:
         p = skip_semis(tokens, p)
-        if at_end(tokens, p):
-            let blk_eof: Block = new_block(new_span(0, 0, 0, 0), stmts)
-            return new_block_result(blk_eof, p)
-        if peek_type(tokens, p) == "RBRACE":
-            p = p + 1
-            let blk_close: Block = new_block(new_span(0, 0, 0, 0), stmts)
-            return new_block_result(blk_close, p)
-
+        if at_end(tokens, p): return new_block_result(block, p)
+        if peek_type(tokens, p) == "RBRACE": return new_block_result(block, p + 1)
         let sr: StmtResult = parse_stmt(tokens, p, filename)
-        stmts.push(sr.stmt)
+        block.stmts.push(sr.stmt)
+        block.starts.push(span_at(tokens, p))
         p = sr.pos
-
-    let blk_end: Block = new_block(new_span(0, 0, 0, 0), stmts)
-    return new_block_result(blk_end, p)
 
 // ---------------------------------------------------------------------------
 // Statement dispatch
@@ -1338,7 +1343,7 @@ fn parse_let_stmt(tokens: List<Token>, pos: Int, filename: String) -> StmtResult
         type_ann = Some(tr.type_expr)
         p = tr.pos
 
-    p = expect(tokens, p, "ASSIGN")
+    p = expect(tokens, p, "ASSIGN", filename)
 
     let er: ExprResult = parse_expr(tokens, p, filename, 0)
     return new_stmt_result(Stmt::Let(name, is_mut, type_ann, er.expr), er.pos)
@@ -1356,7 +1361,7 @@ fn parse_let_destructure_body(tokens: List<Token>, pos: Int, filename: String, i
         type_ann = Some(tr.type_expr)
         p = tr.pos
 
-    p = expect(tokens, p, "ASSIGN")
+    p = expect(tokens, p, "ASSIGN", filename)
 
     let er: ExprResult = parse_expr(tokens, p, filename, 0)
     return new_stmt_result(Stmt::LetDestructure(pat_r.pattern, is_mut, type_ann, er.expr), er.pos)
@@ -1370,13 +1375,13 @@ fn new_struct_pat_result(p: StructPattern, pos: Int) -> StructPatResult = new St
 fn parse_struct_dest_pat(tokens: List<Token>, pos: Int, filename: String) -> StructPatResult:
     let name: String = peek_value(tokens, pos)
     let mut p: Int = pos + 1
-    p = expect(tokens, p, "LBRACE")
+    p = expect(tokens, p, "LBRACE", filename)
     let mut fields: List<FieldPattern> = []
     let mut has_rest: Bool = false
     if peek_type(tokens, p) == "RBRACE":
         p = p + 1
         return new_struct_pat_result(new_struct_pattern(name, fields, has_rest), p)
-    for _ in 0..200:
+    while true:
         if peek_type(tokens, p) == "RBRACE":
             p = p + 1
             break
@@ -1384,7 +1389,7 @@ fn parse_struct_dest_pat(tokens: List<Token>, pos: Int, filename: String) -> Str
             has_rest = true
             p = p + 1
             if peek_type(tokens, p) == "COMMA": p = p + 1
-            p = expect(tokens, p, "RBRACE")
+            p = expect(tokens, p, "RBRACE", filename)
             break
         let fr: FieldPatResult = parse_field_dest(tokens, p, filename)
         fields.push(fr.field_pattern)
@@ -1423,10 +1428,10 @@ fn parse_field_dest(tokens: List<Token>, pos: Int, filename: String) -> FieldPat
 fn parse_let_else_body(tokens: List<Token>, pos: Int, filename: String) -> StmtResult:
     let pr: PatternResult = parse_pattern(tokens, pos, filename)
     let mut p: Int = pr.pos
-    p = expect(tokens, p, "ASSIGN")
+    p = expect(tokens, p, "ASSIGN", filename)
     let er: ExprResult = parse_expr(tokens, p, filename, 0)
     p = er.pos
-    p = expect(tokens, p, "KW_ELSE")
+    p = expect(tokens, p, "KW_ELSE", filename)
     let br: BlockResult = parse_block(tokens, p, filename)
     return new_stmt_result(Stmt::LetElse(pr.pattern, er.expr, br.block), br.pos)
 
@@ -1453,7 +1458,7 @@ fn parse_for_stmt(tokens: List<Token>, pos: Int, filename: String) -> StmtResult
     let mut p: Int = pos + 1
     let var_name: String = peek_value(tokens, p)
     p = p + 1
-    p = expect(tokens, p, "KW_IN")
+    p = expect(tokens, p, "KW_IN", filename)
 
     let er: ExprResult = parse_expr(tokens, p, filename, 0)
     p = er.pos
@@ -1468,7 +1473,7 @@ fn parse_while_stmt(tokens: List<Token>, pos: Int, filename: String) -> StmtResu
         p = p + 1
         let wl_pat: PatternResult = parse_pattern(tokens, p, filename)
         p = wl_pat.pos
-        p = expect(tokens, p, "ASSIGN")
+        p = expect(tokens, p, "ASSIGN", filename)
         let wl_scrut: ExprResult = parse_expr(tokens, p, filename, 0)
         p = wl_scrut.pos
         let wl_body: BlockResult = parse_block(tokens, p, filename)
@@ -1543,7 +1548,7 @@ fn parse_expr(tokens: List<Token>, pos: Int, filename: String, min_prec: Int) ->
                     params.push(new_param(name, none))
                 ListLit(elems) =>:
                     let mut li: Int = 0
-                    for _ in 0..32:
+                    while true:
                         if li >= len(elems): break
                         let elem: Expr = elems[li]
                         if expr_kind(elem) == "ident":
@@ -1553,7 +1558,7 @@ fn parse_expr(tokens: List<Token>, pos: Int, filename: String, min_prec: Int) ->
             return new_expr_result(Expr::Lambda(params, LambdaBody::ExprBody(body.expr)), body.pos)
 
     // Binary operator loop
-    for _ in 0..10000:
+    while true:
         if at_end(tokens, p): return new_expr_result(left, p)
 
         let op_tt: String = peek_type(tokens, p)
@@ -1589,7 +1594,7 @@ fn parse_expr(tokens: List<Token>, pos: Int, filename: String, min_prec: Int) ->
                         operands.push(left)
                         operands.push(right_r.expr)
                         ops.push(op)
-                        for _ in 0..1000:
+                        while true:
                             if at_end(tokens, p): break
                             let nt: String = peek_type(tokens, p)
                             let n_op: String = tok_to_binop(nt)
@@ -1640,7 +1645,7 @@ fn parse_postfix(tokens: List<Token>, pos: Int, filename: String) -> ExprResult:
     let mut left: Expr = ar.expr
     let mut p: Int = ar.pos
 
-    for _ in 0..10000:
+    while true:
         if at_end(tokens, p): return new_expr_result(left, p)
 
         let tt: String = peek_type(tokens, p)
@@ -1648,7 +1653,7 @@ fn parse_postfix(tokens: List<Token>, pos: Int, filename: String) -> ExprResult:
         if tt == "DOUBLE_COLON" && peek_type(tokens, p + 1) == "LT":
             let tr: TypeResult = parse_generic_type_at(tokens, p + 1, "", filename)
             let applied: Expr = Expr::TypeApply(left, type_expr_args(tr.type_expr))
-            let call_pos: Int = expect(tokens, tr.pos, "LPAREN") - 1
+            let call_pos: Int = expect(tokens, tr.pos, "LPAREN", filename) - 1
             let cr: ExprResult = parse_call_args(tokens, call_pos, filename, applied)
             left = cr.expr
             p = cr.pos
@@ -1675,13 +1680,12 @@ fn parse_postfix(tokens: List<Token>, pos: Int, filename: String) -> ExprResult:
                     let first_ii: IndexItemResult = parse_index_item(tokens, p, filename)
                     p = first_ii.pos
                     items.push(first_ii.item)
-                    for _ in 0..128:
-                        if peek_type(tokens, p) == "COMMA":
-                            p = p + 1
-                            let nxt_ii: IndexItemResult = parse_index_item(tokens, p, filename)
-                            p = nxt_ii.pos
-                            items.push(nxt_ii.item)
-                    p = expect(tokens, p, "RBRACKET")
+                    while peek_type(tokens, p) == "COMMA":
+                        p = p + 1
+                        let nxt_ii: IndexItemResult = parse_index_item(tokens, p, filename)
+                        p = nxt_ii.pos
+                        items.push(nxt_ii.item)
+                    p = expect(tokens, p, "RBRACKET", filename)
                     // Route to Index (1 scalar), TensorIndex (≥2 scalars), or
                     // TensorSlice (any non-scalar item). v5.6.3 Sh.6 Phase 4.
                     let has_nonscalar: Bool = any_nonscalar_item(items)
@@ -1744,20 +1748,18 @@ fn parse_index_item(tokens: List<Token>, pos: Int, filename: String) -> IndexIte
 fn any_nonscalar_item(items: List<IndexItem>) -> Bool:
     let mut i: Int = 0
     let n: Int = len(items)
-    for _ in 0..128:
-        if i < n:
-            if items[i].kind != "scalar": return true
-            i = i + 1
+    while i < n:
+        if items[i].kind != "scalar": return true
+        i = i + 1
     return false
 
 fn scalar_exprs_of(items: List<IndexItem>) -> List<Expr>:
     let mut out: List<Expr> = []
     let mut i: Int = 0
     let n: Int = len(items)
-    for _ in 0..128:
-        if i < n:
-            out.push(items[i].expr)
-            i = i + 1
+    while i < n:
+        out.push(items[i].expr)
+        i = i + 1
     out
 
 fn parse_call_args(tokens: List<Token>, pos: Int, filename: String, callee: Expr) -> ExprResult:
@@ -1774,7 +1776,7 @@ fn parse_call_args(tokens: List<Token>, pos: Int, filename: String, callee: Expr
 
     while true:
         if peek_type(tokens, p) != "COMMA":
-            p = expect(tokens, p, "RPAREN")
+            p = expect(tokens, p, "RPAREN", filename)
             return new_expr_result(Expr::Call(callee, args), p)
         p = p + 1
         if peek_type(tokens, p) == "RPAREN":
@@ -1784,7 +1786,7 @@ fn parse_call_args(tokens: List<Token>, pos: Int, filename: String, callee: Expr
         args.push(an.expr)
         p = an.pos
 
-    p = expect(tokens, p, "RPAREN")
+    p = expect(tokens, p, "RPAREN", filename)
     return new_expr_result(Expr::Call(callee, args), p)
 
 fn parse_method_args(tokens: List<Token>, pos: Int, filename: String, obj: Expr, method: String) -> ExprResult:
@@ -1799,9 +1801,9 @@ fn parse_method_args(tokens: List<Token>, pos: Int, filename: String, obj: Expr,
     args.push(a0.expr)
     p = a0.pos
 
-    for _ in 0..100:
+    while true:
         if peek_type(tokens, p) != "COMMA":
-            p = expect(tokens, p, "RPAREN")
+            p = expect(tokens, p, "RPAREN", filename)
             return new_expr_result(Expr::MethodCall(obj, method, args), p)
         p = p + 1
         if peek_type(tokens, p) == "RPAREN":
@@ -1811,7 +1813,7 @@ fn parse_method_args(tokens: List<Token>, pos: Int, filename: String, obj: Expr,
         args.push(an.expr)
         p = an.pos
 
-    p = expect(tokens, p, "RPAREN")
+    p = expect(tokens, p, "RPAREN", filename)
     return new_expr_result(Expr::MethodCall(obj, method, args), p)
 
 // ---------------------------------------------------------------------------
@@ -1853,7 +1855,7 @@ fn split_interp_parts(s: String, filename: String) -> List<Expr>:
     let mut seg_start: Int = 0
     let mut i: Int = 0
     let n: Int = len(s)
-    for _ in 0..100000:
+    while true:
         if i >= n: break
         let ch: String = s.char_at(i)
         if ch == "\\":
@@ -1872,7 +1874,7 @@ fn split_interp_parts(s: String, filename: String) -> List<Expr>:
                 let mut depth: Int = 1
                 let mut j: Int = i + 2
                 let mut found_close: Bool = false
-                for _ in 0..100000:
+                while true:
                     if j >= n: break
                     let cj: String = s.char_at(j)
                     if cj == "{":
@@ -1914,7 +1916,7 @@ fn parse_struct_fields_to_list(tokens: List<Token>, pos: Int, filename: String) 
     // fall-through at `mapanare/parser.py:1022`).
     let mut p: Int = pos
     let mut vals: List<Expr> = []
-    for _ in 0..100:
+    while true:
         if peek_type(tokens, p) == "RBRACE":
             return new_expr_result(Expr::ListLit(vals), p + 1)
         let fname: String = peek_value(tokens, p)
@@ -1932,15 +1934,11 @@ fn parse_struct_fields_to_list(tokens: List<Token>, pos: Int, filename: String) 
 fn parse_struct_construct(tokens: List<Token>, pos: Int, filename: String) -> ExprResult:
     // Parse: `new Name { field: val, ..., [..base] }`.
     //
-    // Without a `..base` trailer, returns `Call(Ident("__new_Name"),
-    // [val1, val2, ...])` — preserves IR shape for the 80+ legacy
-    // goldens that pre-date Te.5. With a `..base` trailer, returns
-    // `Expr::ConstructUpdate(name, overrides, base)` (v5.20.1
-    // Te.5.F.C). The two forms cannot mix-and-match: once the parser
-    // sees `..`, it consumes the base and expects the closing brace.
+    // With a `..base` trailer the result is a ConstructUpdate, without one
+    // a Construct. Nothing can follow `..base`.
     let struct_name: String = peek_value(tokens, pos + 1)
     let mut p: Int = pos + 2
-    p = expect(tokens, p, "LBRACE")
+    p = expect(tokens, p, "LBRACE", filename)
 
     let mut overrides: List<FieldInit> = []
     let mut has_base: Bool = false
@@ -1948,9 +1946,7 @@ fn parse_struct_construct(tokens: List<Token>, pos: Int, filename: String) -> Ex
 
     // Empty body: `new T { }` — no fields, no base.
     if peek_type(tokens, p) == "RBRACE":
-        let callee_e: Expr = Expr::Ident("__new_" + struct_name)
-        let empty_e: List<Expr> = []
-        return new_expr_result(Expr::Call(callee_e, empty_e), p + 1)
+        return new_expr_result(Expr::Construct(struct_name, overrides), p + 1)
 
     // Bare `..base` form: `new T { ..base }`.
     if peek_type(tokens, p) == "RANGE":
@@ -1959,11 +1955,11 @@ fn parse_struct_construct(tokens: List<Token>, pos: Int, filename: String) -> Ex
         base_expr = bre.expr
         p = bre.pos
         if peek_type(tokens, p) == "COMMA": p = p + 1
-        p = expect(tokens, p, "RBRACE")
+        p = expect(tokens, p, "RBRACE", filename)
         return new_expr_result(Expr::ConstructUpdate(struct_name, overrides, base_expr), p)
 
     // Field-init list with optional trailing `..base`.
-    for _ in 0..100:
+    while true:
         if peek_type(tokens, p) == "RBRACE":
             p = p + 1
             break
@@ -1974,7 +1970,7 @@ fn parse_struct_construct(tokens: List<Token>, pos: Int, filename: String) -> Ex
             p = bre2.pos
             has_base = true
             if peek_type(tokens, p) == "COMMA": p = p + 1
-            p = expect(tokens, p, "RBRACE")
+            p = expect(tokens, p, "RBRACE", filename)
             break
         let fname: String = peek_value(tokens, p)
         p = p + 1
@@ -1991,18 +1987,7 @@ fn parse_struct_construct(tokens: List<Token>, pos: Int, filename: String) -> Ex
     if has_base:
         return new_expr_result(Expr::ConstructUpdate(struct_name, overrides, base_expr), p)
 
-    // No base: collapse to legacy positional `Call(__new_X, vals)`
-    // shape. Field names are dropped — same as pre-v5.20.1 behavior,
-    // so existing 80 goldens IR-byte-identical.
-    let mut vals: List<Expr> = []
-    let mut vi: Int = 0
-    let nov: Int = len(overrides)
-    for _ in 0..500:
-        if vi < nov:
-            vals.push(overrides[vi].value)
-            vi = vi + 1
-    let callee: Expr = Expr::Ident("__new_" + struct_name)
-    return new_expr_result(Expr::Call(callee, vals), p)
+    return new_expr_result(Expr::Construct(struct_name, overrides), p)
 
 fn parse_atom(tokens: List<Token>, pos: Int, filename: String) -> ExprResult:
     let tt: String = peek_type(tokens, pos)
@@ -2015,7 +2000,7 @@ fn parse_atom(tokens: List<Token>, pos: Int, filename: String) -> ExprResult:
     if tt == "OCT_INT": return new_expr_result(Expr::IntLit(int(val)), pos + 1)
 
     // Float literal
-    if tt == "FLOAT_LIT": return new_expr_result(Expr::FloatLit(float(val)), pos + 1)
+    if tt == "FLOAT_LIT": return new_expr_result(Expr::FloatLit(val), pos + 1)
 
     // String literal — check for interpolation ${...}
     if tt == "STRING_LIT":
@@ -2082,13 +2067,13 @@ fn parse_atom(tokens: List<Token>, pos: Int, filename: String) -> ExprResult:
             let n0: String = peek_value(tokens, p)
             params.push(new_param(n0, none))
             p = p + 1
-            for _ in 0..32:
+            while true:
                 if peek_type(tokens, p) != "COMMA": break
                 p = p + 1
                 let nn: String = peek_value(tokens, p)
                 params.push(new_param(nn, none))
                 p = p + 1
-        p = expect(tokens, p, "BAR")
+        p = expect(tokens, p, "BAR", filename)
         let body_r: ExprResult = parse_expr(tokens, p, filename, 0)
         return new_expr_result(Expr::Lambda(params, LambdaBody::ExprBody(body_r.expr)), body_r.pos)
 
@@ -2096,8 +2081,6 @@ fn parse_atom(tokens: List<Token>, pos: Int, filename: String) -> ExprResult:
     if tt == "LPAREN": return parse_paren_expr(tokens, pos, filename)
 
     // Struct constructor: new Name { field: val, ... }
-    // Emits as Call(Ident("__new_Name"), [val1, val2, ...]).
-    // The emitter handles __new_ calls as struct construction.
     if tt == "KW_NEW":
         return parse_struct_construct(tokens, pos, filename)
 
@@ -2110,7 +2093,7 @@ fn parse_atom(tokens: List<Token>, pos: Int, filename: String) -> ExprResult:
             return new_expr_result(Expr::NamespaceAccess(name, ns_member), pos + 3)
         return new_expr_result(Expr::Ident(name), pos + 1)
 
-    // Fallback
+    syntax_error(tokens, pos, "expected an expression", filename)
     return new_expr_result(Expr::NoneLit, pos + 1)
 
 // ---------------------------------------------------------------------------
@@ -2125,7 +2108,7 @@ fn parse_if_expr(tokens: List<Token>, pos: Int, filename: String) -> ExprResult:
         p = p + 1
         let il_pat: PatternResult = parse_pattern(tokens, p, filename)
         p = il_pat.pos
-        p = expect(tokens, p, "ASSIGN")
+        p = expect(tokens, p, "ASSIGN", filename)
         let il_scrut: ExprResult = parse_expr(tokens, p, filename, 0)
         p = il_scrut.pos
         let il_then: BlockResult = parse_block(tokens, p, filename)
@@ -2170,10 +2153,10 @@ fn parse_match_expr(tokens: List<Token>, pos: Int, filename: String) -> ExprResu
     let subj_r: ExprResult = parse_expr(tokens, p, filename, 0)
     p = subj_r.pos
 
-    p = expect(tokens, p, "LBRACE")
+    p = expect(tokens, p, "LBRACE", filename)
 
     let mut arms: List<MatchArm> = []
-    for _ in 0..100:
+    while true:
         p = skip_semis(tokens, p)
         if peek_type(tokens, p) == "RBRACE":
             p = p + 1
@@ -2199,7 +2182,7 @@ fn parse_match_arm_item(tokens: List<Token>, pos: Int, filename: String) -> Matc
         guard = Some(gr.expr)
         p = gr.pos
 
-    p = expect(tokens, p, "FAT_ARROW")
+    p = expect(tokens, p, "FAT_ARROW", filename)
 
     if peek_type(tokens, p) == "LBRACE":
         let br: BlockResult = parse_block(tokens, p, filename)
@@ -2221,7 +2204,7 @@ fn parse_pattern(tokens: List<Token>, pos: Int, filename: String) -> PatternResu
     if peek_type(tokens, p) != "BAR":
         return first
     let mut alts: List<Pattern> = [first.pattern]
-    for _ in 0..20:
+    while true:
         if peek_type(tokens, p) != "BAR":
             return new_pattern_result(Pattern::OrPat(alts), p)
         p = p + 1
@@ -2238,7 +2221,7 @@ fn parse_pattern_alt(tokens: List<Token>, pos: Int, filename: String) -> Pattern
         return new_pattern_result(Pattern::Wildcard, pos + 1)
 
     if tt == "DEC_INT": return new_pattern_result(Pattern::LiteralPat(Expr::IntLit(int(val))), pos + 1)
-    if tt == "FLOAT_LIT": return new_pattern_result(Pattern::LiteralPat(Expr::FloatLit(float(val))), pos + 1)
+    if tt == "FLOAT_LIT": return new_pattern_result(Pattern::LiteralPat(Expr::FloatLit(val)), pos + 1)
     if tt == "STRING_LIT": return new_pattern_result(Pattern::LiteralPat(Expr::StringLit(val)), pos + 1)
     if tt == "KW_TRUE": return new_pattern_result(Pattern::LiteralPat(Expr::BoolLit(true)), pos + 1)
     if tt == "KW_FALSE": return new_pattern_result(Pattern::LiteralPat(Expr::BoolLit(false)), pos + 1)
@@ -2253,19 +2236,26 @@ fn parse_pattern_alt(tokens: List<Token>, pos: Int, filename: String) -> Pattern
                 let p0: PatternResult = parse_pattern(tokens, p, filename)
                 pats.push(p0.pattern)
                 p = p0.pos
-                for _ in 0..20:
+                while true:
                     if peek_type(tokens, p) != "COMMA":
-                        p = expect(tokens, p, "RPAREN")
+                        p = expect(tokens, p, "RPAREN", filename)
                         return new_pattern_result(Pattern::ConstructorPat(name, pats), p)
                     p = p + 1
                     let pn: PatternResult = parse_pattern(tokens, p, filename)
                     pats.push(pn.pattern)
                     p = pn.pos
-            p = expect(tokens, p, "RPAREN")
+            p = expect(tokens, p, "RPAREN", filename)
             return new_pattern_result(Pattern::ConstructorPat(name, pats), p)
 
         return new_pattern_result(Pattern::IdentPat(val), pos + 1)
 
+    if tt == "KW_NONE": return new_pattern_result(Pattern::IdentPat("None"), pos + 1)
+    if tt == "MINUS":
+        let number: String = peek_value(tokens, pos + 1)
+        let number_tt: String = peek_type(tokens, pos + 1)
+        if number_tt == "DEC_INT": return new_pattern_result(Pattern::LiteralPat(Expr::IntLit(0 - int(number))), pos + 2)
+        if number_tt == "FLOAT_LIT": return new_pattern_result(Pattern::LiteralPat(Expr::FloatLit("-" + number)), pos + 2)
+    syntax_error(tokens, pos, "expected a pattern", filename)
     return new_pattern_result(Pattern::Wildcard, pos + 1)
 
 // ---------------------------------------------------------------------------
@@ -2277,22 +2267,22 @@ fn parse_spawn_expr(tokens: List<Token>, pos: Int, filename: String) -> ExprResu
     let name: String = peek_value(tokens, p)
     p = p + 1
 
-    p = expect(tokens, p, "LPAREN")
+    p = expect(tokens, p, "LPAREN", filename)
     let mut args: List<Expr> = []
     if peek_type(tokens, p) != "RPAREN":
         let a0: ExprResult = parse_expr(tokens, p, filename, 0)
         args.push(a0.expr)
         p = a0.pos
-        for _ in 0..50:
+        while true:
             if peek_type(tokens, p) != "COMMA":
-                p = expect(tokens, p, "RPAREN")
+                p = expect(tokens, p, "RPAREN", filename)
                 let callee_early: Expr = Expr::Ident(name)
                 return new_expr_result(Expr::Spawn(callee_early, args), p)
             p = p + 1
             let an: ExprResult = parse_expr(tokens, p, filename, 0)
             args.push(an.expr)
             p = an.pos
-    p = expect(tokens, p, "RPAREN")
+    p = expect(tokens, p, "RPAREN", filename)
     let callee_final: Expr = Expr::Ident(name)
     return new_expr_result(Expr::Spawn(callee_final, args), p)
 
@@ -2307,20 +2297,17 @@ fn parse_signal_expr(tokens: List<Token>, pos: Int, filename: String) -> ExprRes
         p = p + 1
         let er: ExprResult = parse_expr(tokens, p, filename, 0)
         p = er.pos
-        p = expect(tokens, p, "RPAREN")
+        p = expect(tokens, p, "RPAREN", filename)
         return new_expr_result(Expr::SignalVal(er.expr, false), p)
 
-    if peek_type(tokens, p) == "LBRACE":
-        let br: BlockResult = parse_block(tokens, p, filename)
-        if len(br.block.stmts) == 1:
-            let stmt: Stmt = br.block.stmts[0]
-            if stmt_kind(stmt) == "expr_stmt":
-                return new_expr_result(Expr::SignalVal(stmt_expr(stmt), true), br.pos)
-        __mn_str_eprint("error: computed signals require one scalar expression\n")
-        __mn_exit(1)
-        return new_expr_result(Expr::SignalVal(Expr::NoneLit, true), br.pos)
-
-    return new_expr_result(Expr::NoneLit, p)
+    // A computed signal keeps its block as a function without parameters.
+    if peek_type(tokens, p) != "LBRACE": syntax_error(tokens, p, "expected '(' or '{' after 'signal'", filename)
+    let br: BlockResult = parse_block(tokens, p, filename)
+    let mut body: LambdaBody = LambdaBody::BlockBody(br.block)
+    if len(br.block.stmts) == 1:
+        if stmt_kind(br.block.stmts[0]) == "expr_stmt": body = LambdaBody::ExprBody(stmt_expr(br.block.stmts[0]))
+    let no_params: List<Param> = []
+    return new_expr_result(Expr::SignalVal(Expr::Lambda(no_params, body), true), br.pos)
 
 // ---------------------------------------------------------------------------
 // List literal
@@ -2340,7 +2327,7 @@ fn parse_map_lit(tokens: List<Token>, pos: Int, filename: String) -> ExprResult:
     // First entry: key: value
     let k0: ExprResult = parse_expr(tokens, p, filename, 0)
     p = k0.pos
-    p = expect(tokens, p, "COLON")
+    p = expect(tokens, p, "COLON", filename)
     let v0: ExprResult = parse_expr(tokens, p, filename, 0)
     p = v0.pos
 
@@ -2352,9 +2339,9 @@ fn parse_map_lit(tokens: List<Token>, pos: Int, filename: String) -> ExprResult:
 
     entries.push(new MapEntry { key: k0.expr, value: v0.expr })
 
-    for _ in 0..10000:
+    while true:
         if peek_type(tokens, p) != "COMMA":
-            p = expect(tokens, p, "RBRACE")
+            p = expect(tokens, p, "RBRACE", filename)
             return new_expr_result(Expr::MapLit(entries), p)
         p = p + 1
         if peek_type(tokens, p) == "RBRACE":
@@ -2362,12 +2349,12 @@ fn parse_map_lit(tokens: List<Token>, pos: Int, filename: String) -> ExprResult:
             return new_expr_result(Expr::MapLit(entries), p)
         let kn: ExprResult = parse_expr(tokens, p, filename, 0)
         p = kn.pos
-        p = expect(tokens, p, "COLON")
+        p = expect(tokens, p, "COLON", filename)
         let vn: ExprResult = parse_expr(tokens, p, filename, 0)
         p = vn.pos
         entries.push(new MapEntry { key: kn.expr, value: vn.expr })
 
-    p = expect(tokens, p, "RBRACE")
+    p = expect(tokens, p, "RBRACE", filename)
     return new_expr_result(Expr::MapLit(entries), p)
 
 fn parse_list_lit(tokens: List<Token>, pos: Int, filename: String) -> ExprResult:
@@ -2389,9 +2376,9 @@ fn parse_list_lit(tokens: List<Token>, pos: Int, filename: String) -> ExprResult
 
     elems.push(e0.expr)
 
-    for _ in 0..10000:
+    while true:
         if peek_type(tokens, p) != "COMMA":
-            p = expect(tokens, p, "RBRACKET")
+            p = expect(tokens, p, "RBRACKET", filename)
             return new_expr_result(Expr::ListLit(elems), p)
         p = p + 1
         if peek_type(tokens, p) == "RBRACKET":
@@ -2401,7 +2388,7 @@ fn parse_list_lit(tokens: List<Token>, pos: Int, filename: String) -> ExprResult
         elems.push(en_val.expr)
         p = en_val.pos
 
-    p = expect(tokens, p, "RBRACKET")
+    p = expect(tokens, p, "RBRACKET", filename)
     return new_expr_result(Expr::ListLit(elems), p)
 
 // ---------------------------------------------------------------------------
@@ -2420,15 +2407,15 @@ fn new_comp_clause_result(clause: CompClause, pos: Int) -> CompClauseResult = ne
 
 fn parse_comp_clause(tokens: List<Token>, pos: Int, filename: String) -> CompClauseResult:
     // pos is at KW_FOR
-    let mut p: Int = expect(tokens, pos, "KW_FOR")
+    let mut p: Int = expect(tokens, pos, "KW_FOR", filename)
     let target: String = peek_value(tokens, p)
     p = p + 1
-    p = expect(tokens, p, "KW_IN")
+    p = expect(tokens, p, "KW_IN", filename)
     let iter_r: ExprResult = parse_expr(tokens, p, filename, 0)
     p = iter_r.pos
 
     let mut conditions: List<Expr> = []
-    for _ in 0..32:
+    while true:
         if peek_type(tokens, p) != "KW_IF": break
         p = p + 1
         let cond_r: ExprResult = parse_expr(tokens, p, filename, 0)
@@ -2440,23 +2427,23 @@ fn parse_comp_clause(tokens: List<Token>, pos: Int, filename: String) -> CompCla
 fn parse_list_comp_tail(tokens: List<Token>, pos: Int, filename: String, first_expr: Expr) -> ExprResult:
     let mut p: Int = pos
     let mut clauses: List<CompClause> = []
-    for _ in 0..32:
+    while true:
         if peek_type(tokens, p) != "KW_FOR": break
         let cr: CompClauseResult = parse_comp_clause(tokens, p, filename)
         clauses.push(cr.clause)
         p = cr.pos
-    p = expect(tokens, p, "RBRACKET")
+    p = expect(tokens, p, "RBRACKET", filename)
     new_expr_result(Expr::Comprehension("list", Some(first_expr), none, none, clauses), p)
 
 fn parse_map_comp_tail(tokens: List<Token>, pos: Int, filename: String, first_key: Expr, first_value: Expr) -> ExprResult:
     let mut p: Int = pos
     let mut clauses: List<CompClause> = []
-    for _ in 0..32:
+    while true:
         if peek_type(tokens, p) != "KW_FOR": break
         let cr: CompClauseResult = parse_comp_clause(tokens, p, filename)
         clauses.push(cr.clause)
         p = cr.pos
-    p = expect(tokens, p, "RBRACE")
+    p = expect(tokens, p, "RBRACE", filename)
     new_expr_result(Expr::Comprehension("map", none, Some(first_key), Some(first_value), clauses), p)
 
 // ---------------------------------------------------------------------------
@@ -2484,7 +2471,7 @@ fn parse_map_comp_tail(tokens: List<Token>, pos: Int, filename: String, first_ke
 
 fn _tensor_pad_list(list: List<Int>, min_len: Int) -> List<Int>:
     let mut out: List<Int> = list
-    for _ in 0..64:
+    while true:
         if len(out) > min_len: break
         out.push(0)
     out
@@ -2504,11 +2491,11 @@ fn parse_tensor_lit(tokens: List<Token>, pos: Int, filename: String) -> ExprResu
     // token INSIDE the outermost literal body once parse_tensor_lit returns
     // control to its body loop.
     let mut p: Int = pos + 1
-    p = expect(tokens, p, "LT")
+    p = expect(tokens, p, "LT", filename)
     let tr: TypeResult = parse_type_expr(tokens, p, filename)
     p = tr.pos
-    p = expect(tokens, p, "GT")
-    p = expect(tokens, p, "LBRACKET")
+    p = expect(tokens, p, "GT", filename)
+    p = expect(tokens, p, "LBRACKET", filename)
 
     // depth = current nesting level (0 = outermost). counts[d] counts
     // siblings seen so far at depth d. shape[d] is finalized when we close
@@ -2519,7 +2506,7 @@ fn parse_tensor_lit(tokens: List<Token>, pos: Int, filename: String) -> ExprResu
     counts.push(0)
     let mut depth: Int = 0
 
-    for _ in 0..1000000:
+    while true:
         let tt: String = peek_type(tokens, p)
         if tt == "RBRACKET":
             shape = _tensor_pad_list(shape, depth)
@@ -2559,15 +2546,15 @@ fn parse_paren_expr(tokens: List<Token>, pos: Int, filename: String) -> ExprResu
 
     // Tuple: (expr, expr, ...)
     let mut elems: List<Expr> = [er.expr]
-    for _ in 0..100:
+    while true:
         if peek_type(tokens, p) != "COMMA":
-            p = expect(tokens, p, "RPAREN")
+            p = expect(tokens, p, "RPAREN", filename)
             return new_expr_result(Expr::ListLit(elems), p)
         p = p + 1
         let en_val: ExprResult = parse_expr(tokens, p, filename, 0)
         elems.push(en_val.expr)
         p = en_val.pos
-    p = expect(tokens, p, "RPAREN")
+    p = expect(tokens, p, "RPAREN", filename)
     return new_expr_result(Expr::ListLit(elems), p)
 
 // ---------------------------------------------------------------------------
@@ -2585,7 +2572,7 @@ fn parse_type_expr(tokens: List<Token>, pos: Int, filename: String) -> TypeResul
     if tt == "NAME" || tt == "KW_TENSOR":
         let mut name: String = peek_value(tokens, pos)
         let mut p: Int = pos + 1
-        for _ in 0..10:
+        while true:
             if peek_type(tokens, p) != "DOT": break
             if peek_type(tokens, p + 1) != "NAME": break
             name = name + "." + peek_value(tokens, p + 1)
@@ -2594,6 +2581,7 @@ fn parse_type_expr(tokens: List<Token>, pos: Int, filename: String) -> TypeResul
             return parse_generic_type_at(tokens, p, name, filename)
         return new_type_result(TypeExpr::Named(name), p)
 
+    syntax_error(tokens, pos, "expected a type", filename)
     return new_type_result(TypeExpr::Named("Void"), pos + 1)
 
 fn parse_generic_type(tokens: List<Token>, pos: Int, filename: String) -> TypeResult:
@@ -2602,45 +2590,45 @@ fn parse_generic_type(tokens: List<Token>, pos: Int, filename: String) -> TypeRe
 
 fn parse_generic_type_at(tokens: List<Token>, pos: Int, name: String, filename: String) -> TypeResult:
     let mut p: Int = pos
-    p = expect(tokens, p, "LT")
+    p = expect(tokens, p, "LT", filename)
 
     let mut args: List<TypeExpr> = []
     let t0: TypeResult = parse_type_expr(tokens, p, filename)
     args.push(t0.type_expr)
     p = t0.pos
 
-    for _ in 0..20:
+    while true:
         if peek_type(tokens, p) != "COMMA":
-            p = expect(tokens, p, "GT")
+            p = expect(tokens, p, "GT", filename)
             return new_type_result(TypeExpr::Generic(name, args), p)
         p = p + 1
         let tn: TypeResult = parse_type_expr(tokens, p, filename)
         args.push(tn.type_expr)
         p = tn.pos
 
-    p = expect(tokens, p, "GT")
+    p = expect(tokens, p, "GT", filename)
     return new_type_result(TypeExpr::Generic(name, args), p)
 
 fn parse_fn_type(tokens: List<Token>, pos: Int, filename: String) -> TypeResult:
     let mut p: Int = pos + 1
-    p = expect(tokens, p, "LPAREN")
+    p = expect(tokens, p, "LPAREN", filename)
 
     let mut param_types: List<TypeExpr> = []
     if peek_type(tokens, p) != "RPAREN":
         let t0: TypeResult = parse_type_expr(tokens, p, filename)
         param_types.push(t0.type_expr)
         p = t0.pos
-        for _ in 0..20:
+        while true:
             if peek_type(tokens, p) != "COMMA":
-                p = expect(tokens, p, "RPAREN")
-                p = expect(tokens, p, "ARROW")
+                p = expect(tokens, p, "RPAREN", filename)
+                p = expect(tokens, p, "ARROW", filename)
                 let ret_early: TypeResult = parse_type_expr(tokens, p, filename)
                 return new_type_result(TypeExpr::FnTy(param_types, ret_early.type_expr), ret_early.pos)
             p = p + 1
             let tn: TypeResult = parse_type_expr(tokens, p, filename)
             param_types.push(tn.type_expr)
             p = tn.pos
-    p = expect(tokens, p, "RPAREN")
-    p = expect(tokens, p, "ARROW")
+    p = expect(tokens, p, "RPAREN", filename)
+    p = expect(tokens, p, "ARROW", filename)
     let ret_final: TypeResult = parse_type_expr(tokens, p, filename)
     return new_type_result(TypeExpr::FnTy(param_types, ret_final.type_expr), ret_final.pos)

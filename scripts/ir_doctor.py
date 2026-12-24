@@ -1626,6 +1626,9 @@ def cmd_stage2(args: argparse.Namespace) -> int:
         "lower_state.mn",
         "lower.mn",
         "emit_llvm_ir.mn",
+        "abi.mn",
+        "mir_opt.mn",
+        "ownership.mn",
         "emit_llvm.mn",
         "main.mn",
     ]

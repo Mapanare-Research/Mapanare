@@ -6,17 +6,12 @@
 // of request shapes, print the dispatch decisions, and emit a chunked
 // HTTP response + an SSE stream.
 //
-// Build and run via:
+// Run it from the repository root:
 //
-//   cat stdlib/net/http/router.mn \
-//       stdlib/net/http/streaming.mn \
-//       examples/http/router_walkthrough.mn > /tmp/walk.mn
-//   python3 -m mapanare emit-llvm /tmp/walk.mn -o /tmp/walk.ll
-//   clang /tmp/walk.ll runtime/native/libmapanare_rt.a -o /tmp/walk
-//   /tmp/walk
-//
-// (Concatenation harness mirrors the v5.34/v5.35/v5.37 stdlib tests —
-// cross-module imports are deferred to a future release.)
+//   mapanare run examples/http/router_walkthrough.mn
+
+import net::http::router
+import net::http::streaming
 
 fn show_match(app: App, method: String, path: String) {
     let p: DispatchPick = app_pick(app, method, path)

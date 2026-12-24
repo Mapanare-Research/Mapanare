@@ -7,6 +7,36 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `from_json::<T>` and `decode_to::<T>` work in the native compiler.
+- The `fixture` AI provider reads a reply from a file, so programs that ask a
+  model can be tested offline.
+
+### Fixed
+
+- A typed AI result is checked against its struct. Malformed JSON, a missing
+  field and a member of the wrong type return an error that names the place.
+  Before, `from_json::<T>` and `decode_to::<T>` trusted the reply, and an
+  absent optional field crashed the program.
+- `__struct_meta::<T>` describes list items, map values, nested structs and
+  enums. Before, it called them all strings or plain arrays.
+- The Python compiler refuses an assignment to a computed signal, as the
+  native one does. Before, it ignored the assignment.
+- JSON integers too large for an `Int` are read as `Float` and no longer wrap.
+- In the native compiler, a module keeps the functions it imports when another
+  file has a public function of the same name. Before, a function in the main
+  file could replace them. Two modules may now share a public name if no file
+  imports both.
+- The leak gate compiles, links and runs the async golden programs too. It
+  fails when any golden is missing, repeated, not run to completion or printing
+  the wrong output. Before, those cases were notes in a passing run.
+- `scripts/check_struct_registry.py` compares every compiler struct with the
+  type the built compiler emits. Before, it passed after checking nothing.
+- `scripts/verify_fixed_point.py` compares program output byte for byte.
+- The paired benchmarks accept two builds of the same version and keep their
+  caches, executables and rows apart.
+
 ## [5.62.0] - 2026-12-22
 
 ### Added

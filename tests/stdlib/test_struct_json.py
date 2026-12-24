@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import pytest
-
 from mapanare.cli import _compile_to_llvm_ir
 
 
@@ -138,15 +136,8 @@ fn main() {
         ir = _compile_mir(src)
         assert "main" in ir
 
-    @pytest.mark.xfail(
-        reason=(
-            "v4.30.0: decode_to error string not yet emitted in text emitter. "
-            "Tracked alongside the stdlib JSON rework in the v4.30.0 PLAN."
-        ),
-        strict=True,
-    )
-    def test_error_on_non_object(self) -> None:
-        """decode_to on a non-Object JsonValue should produce error path in IR."""
+    def test_input_is_checked_against_the_schema(self) -> None:
+        """decode_to checks the value before it reads any field."""
         src = _JSON_PRELUDE + """
 struct Item { name: String }
 fn main() {
@@ -156,9 +147,8 @@ fn main() {
 }
 """
         ir = _compile_mir(src)
-        assert "main" in ir
-        # Should contain the error message string
-        assert "expected JSON object" in ir
+        assert "json_check_value" in ir
+        assert r"\22name\22: {\22type\22: \22string\22}" in ir
 
 
 # ── Turbofish syntax tests ───────────────────────────────────────────

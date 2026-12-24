@@ -165,7 +165,9 @@ def _shared_lexer() -> Any:
     return SharedContext
 
 
-def _read_table(path: Path, key: bytes, transformer: Transformer[Any, Any]) -> Lark | None:
+def _read_table(
+    path: Path, key: bytes, transformer: Transformer[Any, Any], postlex: Any = None
+) -> Lark | None:
     try:
         info = path.lstat()
         if not stat.S_ISREG(info.st_mode) or info.st_size > 8 * 1024 * 1024:
@@ -187,7 +189,7 @@ def _read_table(path: Path, key: bytes, transformer: Transformer[Any, Any]) -> L
             plugins["ContextualLexer"] = _shared_lexer()
         return cast(
             Lark,
-            load(data, memo, transformer=transformer, _plugins=plugins),
+            load(data, memo, transformer=transformer, postlex=postlex, _plugins=plugins),
         )
     except Exception:
         # An unreadable, damaged or incompatible table is always a cache miss.
@@ -203,7 +205,8 @@ def _save_table(path: Path, key: bytes, parser: Lark) -> None:
         pool = _pack_rules(memo)
         _compact_states(data["parser"]["parser"])
         # Lark can expose the live options dict here. Keep it intact.
-        data["options"] = {k: v for k, v in data["options"].items() if k != "transformer"}
+        live = ("transformer", "postlex")
+        data["options"] = {k: v for k, v in data["options"].items() if k not in live}
         payload = json.dumps([data, memo, pool], separators=(",", ":")).encode("utf-8")
         checksum = hashlib.sha256(key + payload).hexdigest().encode("ascii")
         with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as stream:
@@ -219,17 +222,19 @@ def _save_table(path: Path, key: bytes, parser: Lark) -> None:
                 pass
 
 
-def build_parser(grammar: str, transformer: Transformer[Any, Any]) -> Lark:
+def build_parser(grammar: str, transformer: Transformer[Any, Any], postlex: Any = None) -> Lark:
     """Prepare a compiler parser, invalidating tables when any input changes."""
     path = _cache_path()
     # Imported grammars would also depend on files outside the source string.
     if path is None or "%import" in grammar:
-        return Lark(grammar, parser="lalr", transformer=transformer)
-    version = f"lalr-compact-v2:{lark.__version__}:{sys.version_info[:2]}:"
+        return Lark(grammar, parser="lalr", transformer=transformer, postlex=postlex)
+    # The line filter decides which terminals each lexer state must keep.
+    keep = ",".join(postlex.always_accept) if postlex is not None else ""
+    version = f"lalr-compact-v3:{keep}:{lark.__version__}:{sys.version_info[:2]}:"
     key = hashlib.sha256((version + grammar).encode("utf-8")).digest()
-    parser = _read_table(path, key, transformer)
+    parser = _read_table(path, key, transformer, postlex)
     if parser is not None:
         return parser
-    parser = Lark(grammar, parser="lalr", transformer=transformer)
+    parser = Lark(grammar, parser="lalr", transformer=transformer, postlex=postlex)
     _save_table(path, key, parser)
     return parser

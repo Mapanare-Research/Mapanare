@@ -248,6 +248,12 @@ fn scan_ident(source: String, pos: Int, line: Int, col: Int) -> Token:
 // Scan number literal
 // ---------------------------------------------------------------------------
 
+// Whether digits, perhaps after a sign, start at `pos`.
+fn has_exponent(source: String, pos: Int) -> Bool:
+    let first: String = lexer_peek(source, pos)
+    if first == "+" || first == "-": return is_digit(lexer_peek(source, pos + 1))
+    return is_digit(first)
+
 fn scan_number(source: String, pos: Int, line: Int, col: Int) -> Token:
     let mut p: Int = pos
     let mut value: String = ""
@@ -260,7 +266,7 @@ fn scan_number(source: String, pos: Int, line: Int, col: Int) -> Token:
         if ch1 == "x":
             value = "0x"
             p = p + 2
-            for _ in 0..100:
+            while true:
                 if p >= len(source): return new_token("HEX_INT", value, line, col, line, col + p - pos)
                 let hc: String = source.char_at(p)
                 if is_hex_digit(hc) { value = value + hc } else { if hc != "_" { return new_token("HEX_INT", value, line, col, line, col + p - pos) } }
@@ -269,7 +275,7 @@ fn scan_number(source: String, pos: Int, line: Int, col: Int) -> Token:
         if ch1 == "b":
             value = "0b"
             p = p + 2
-            for _ in 0..100:
+            while true:
                 if p >= len(source): return new_token("BIN_INT", value, line, col, line, col + p - pos)
                 let bc: String = source.char_at(p)
                 if bc == "0" { value = value + bc } else { if bc == "1" { value = value + bc } else { if bc != "_" { return new_token("BIN_INT", value, line, col, line, col + p - pos) } } }
@@ -278,7 +284,7 @@ fn scan_number(source: String, pos: Int, line: Int, col: Int) -> Token:
         if ch1 == "o":
             value = "0o"
             p = p + 2
-            for _ in 0..100:
+            while true:
                 if p >= len(source): return new_token("OCT_INT", value, line, col, line, col + p - pos)
                 let oc: String = source.char_at(p)
                 if oc >= "0" { if oc <= "7" { value = value + oc } else { if oc != "_" { return new_token("OCT_INT", value, line, col, line, col + p - pos) } } } else { return new_token("OCT_INT", value, line, col, line, col + p - pos) }
@@ -286,7 +292,7 @@ fn scan_number(source: String, pos: Int, line: Int, col: Int) -> Token:
             return new_token("OCT_INT", value, line, col, line, col + p - pos)
 
     // Decimal / float
-    for _ in 0..100:
+    while true:
         if p >= len(source):
             if is_float: return new_token("FLOAT_LIT", value, line, col, line, col + p - pos)
             return new_token("DEC_INT", value, line, col, line, col + p - pos)
@@ -305,6 +311,13 @@ fn scan_number(source: String, pos: Int, line: Int, col: Int) -> Token:
                     is_float = true
                     value = value + "."
                     p = p + 1
+                else if (dc == "e" || dc == "E") && has_exponent(source, p + 1):
+                    is_float = true
+                    value = value + "e"
+                    p = p + 1
+                    if !is_digit(source.char_at(p)):
+                        value = value + source.char_at(p)
+                        p = p + 1
                 else:
                     if is_float: return new_token("FLOAT_LIT", value, line, col, line, col + p - pos)
                     return new_token("DEC_INT", value, line, col, line, col + p - pos)
@@ -319,7 +332,7 @@ fn scan_string(source: String, pos: Int, line: Int, col: Int) -> Token:
     let mut p: Int = pos + 1
     let mut value: String = ""
     let mut cur_line: Int = line
-    for _ in 0..100000:
+    while true:
         if p >= len(source): return new_token("STRING_LIT", value, line, col, cur_line, col + p - pos)
         let ch: String = source.char_at(p)
         if ch == "\"":
@@ -443,7 +456,7 @@ fn scan_op(source: String, pos: Int, line: Int, col: Int) -> Token:
 // Uses return (not break) to exit the loop — return works, break doesn't.
 fn skip_comment_to_eol(source: String, pos: Int, slen: Int) -> Int:
     let mut p: Int = pos
-    for _ in 0..100000:
+    while true:
         if p >= slen: return p
         if source.char_at(p) == "\n": return p + 1
         p = p + 1

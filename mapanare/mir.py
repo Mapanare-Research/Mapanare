@@ -23,7 +23,7 @@ output).
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields
 from enum import Enum, auto
 from typing import Any
 
@@ -300,6 +300,9 @@ class FieldSet(Instruction):
     obj: Value = field(default_factory=Value)
     field_name: str = ""
     val: Value = field(default_factory=Value)
+    # `val` was read from this field and then changed, so it already holds the
+    # field's reference.
+    writeback: bool = False
 
     @property
     def has_side_effects(self) -> bool:
@@ -980,6 +983,9 @@ def pretty_print_instruction(inst: Instruction) -> str:  # noqa: C901
     if isinstance(inst, Copy):
         return f"{inst.dest.name} = copy {inst.src.name}"
 
+    if isinstance(inst, Move):
+        return f"move {inst.value.name}"
+
     if isinstance(inst, Cast):
         return f"{inst.dest.name} = cast {inst.src.name} to {_format_type(inst.target_type)}"
 
@@ -1175,8 +1181,8 @@ def pretty_print_module(module: MIRModule) -> str:
         parts.append("")
 
     # Structs
-    for name, fields in module.structs.items():
-        field_strs = ", ".join(f"{fn}: {_format_type(ft)}" for fn, ft in fields)
+    for name, struct_fields in module.structs.items():
+        field_strs = ", ".join(f"{fn}: {_format_type(ft)}" for fn, ft in struct_fields)
         parts.append(f"struct {name} {{{field_strs}}}")
 
     # Enums
@@ -1229,6 +1235,38 @@ class VerifyError:
         return f"VerifyError({loc}: {self.message})"
 
 
+def operands(inst: Instruction) -> list[Value]:
+    """Every value that ``inst`` reads."""
+
+    def values(item: Any) -> list[Value]:
+        if isinstance(item, Value):
+            return [item]
+        if isinstance(item, (list, tuple)):
+            return [v for part in item for v in values(part)]
+        return []
+
+    return [
+        value for f in fields(inst) if f.name != "dest" for value in values(getattr(inst, f.name))
+    ]
+
+
+def is_defined_value(value: Value) -> bool:
+    """False for the placeholders of a path that gives no value."""
+    return value.name not in ("", "%void", "zeroinitializer")
+
+
+def successors(inst: Instruction) -> list[str]:
+    """The labels of the blocks that a terminator can continue with."""
+    if isinstance(inst, Jump):
+        return [inst.target]
+    if isinstance(inst, Branch):
+        return [inst.true_block, inst.false_block]
+    if isinstance(inst, Switch):
+        default = [inst.default_block] if inst.default_block else []
+        return [label for _, label in inst.cases] + default
+    return []
+
+
 class MIRVerifier:
     """Verifies structural correctness of MIR.
 
@@ -1236,10 +1274,10 @@ class MIRVerifier:
     - Every block has exactly one terminator as its last instruction
     - No terminators in the middle of a block
     - All branch/jump targets reference existing blocks
-    - SSA: every value is defined before use (within dominance scope)
+    - Every value is defined on each path that leads to its use
     - SSA: no value is defined more than once in a function
     - Phi nodes only appear at the start of blocks
-    - Phi incoming labels reference existing blocks
+    - Phi nodes have one input for each block that leads to theirs
     - Functions have at least one block (entry)
     - Entry block is the first block
     """
@@ -1276,6 +1314,77 @@ class MIRVerifier:
 
         for bb in fn.blocks:
             self._verify_block(fn.name, bb, block_labels, all_defs)
+        if not self.errors:
+            self._verify_flow(fn)
+
+    def _verify_flow(self, fn: MIRFunction) -> None:
+        """Check phi inputs and definitions along the edges between blocks."""
+        blocks = {bb.label: bb for bb in fn.blocks}
+        sources: dict[str, set[str]] = {label: set() for label in blocks}
+        for bb in fn.blocks:
+            for target in successors(bb.instructions[-1]):
+                sources[target].add(bb.label)
+        reached = [fn.blocks[0].label]
+        seen = set(reached)
+        for label in reached:
+            for target in successors(blocks[label].instructions[-1]):
+                if target not in seen:
+                    seen.add(target)
+                    reached.append(target)
+
+        defined = {
+            label: {d.name for i in blocks[label].instructions if (d := self._get_dest(i))}
+            for label in reached
+        }
+        params = {p.name for p in fn.params} | {f"%{p.name}" for p in fn.params}
+        everything = params.union(*defined.values())
+        after = {label: everything for label in reached}
+        before = {label: everything for label in reached}
+        before[fn.blocks[0].label] = params
+        changed = True
+        while changed:
+            changed = False
+            for label in reached:
+                known = before[label]
+                for source in sources[label]:
+                    if source in after:
+                        known = known & after[source]
+                result = known | defined[label]
+                if known != before[label] or result != after[label]:
+                    before[label], after[label] = known, result
+                    changed = True
+
+        for label in reached:
+            known = set(before[label])
+            for inst in blocks[label].instructions:
+                if isinstance(inst, Phi):
+                    given = {source for source, _ in inst.incoming}
+                    for source in sorted(given ^ sources[label]):
+                        what = "has no input for" if source in sources[label] else "has input from"
+                        self._error(
+                            fn.name,
+                            label,
+                            f"phi '{inst.dest.name}' {what} '{source}'"
+                            + ("" if source in sources[label] else ", which does not lead here"),
+                        )
+                    for source, value in inst.incoming:
+                        if (
+                            is_defined_value(value)
+                            and source in after
+                            and value.name not in after[source]
+                        ):
+                            self._error(
+                                fn.name, label, f"'{value.name}' is not defined in '{source}'"
+                            )
+                else:
+                    for value in operands(inst):
+                        if is_defined_value(value) and value.name not in known:
+                            self._error(
+                                fn.name, label, f"'{value.name}' may be used before it is defined"
+                            )
+                dest = self._get_dest(inst)
+                if dest is not None:
+                    known.add(dest.name)
 
     def _verify_block(
         self,

@@ -1,89 +1,113 @@
-"""Shared ownership and channel rules for native agent backends."""
+"""Decide which variables hold a reference to an agent.
+
+An agent is counted by the C runtime. Every variable that gets one, whether
+from a spawn, a call or another variable, holds a reference of its own. It
+drops that reference when it is assigned again and when its function returns,
+so an agent that is returned, renamed or carried round a loop is released
+exactly once. A parameter only borrows, because the caller holds a reference
+for the whole call. Releasing the last reference waits until the agent has
+handled the messages already queued.
+
+A list, struct, closure or message would need the same counting inside its
+own cleanup, which only the native compiler does. Those uses are refused, so
+that no agent is leaked silently.
+"""
 
 from __future__ import annotations
 
-from mapanare.map_liveness import _alias_closure, _uses
+from collections.abc import Iterable
+
 from mapanare.mir import (
     AgentSend,
     AgentSpawn,
     AgentSync,
+    BinOp,
+    Call,
     Copy,
-    MIRAgentInfo,
+    Instruction,
     MIRFunction,
-    MIRType,
-    Value,
+    Phi,
+    Return,
+    operands,
 )
 from mapanare.types import TypeKind
 
+_STOP = "__mn_agent_halt"
 
-def _worker_channel_types(info: MIRAgentInfo) -> tuple[MIRType, MIRType]:
-    if (
-        len(info.inputs) != 1
-        or len(info.outputs) != 1
-        or info.state
-        or f"{info.name}_handle" not in info.method_names
-    ):
+
+def _agent_values(fn: MIRFunction, makers: set[str]) -> tuple[set[str], set[str]]:
+    """The names that hold an agent in ``fn``, and those that are not parameters."""
+    params = {
+        "%" + param.name.lstrip("%") for param in fn.params if param.ty.kind == TypeKind.AGENT
+    }
+    owned: set[str] = set()
+    grew = True
+    while grew:
+        grew = False
+        for block in fn.blocks:
+            for inst in block.instructions:
+                if isinstance(inst, AgentSpawn):
+                    holds = True
+                elif isinstance(inst, Call):
+                    holds = inst.fn_name.lstrip("%") in makers
+                elif isinstance(inst, Copy):
+                    holds = inst.src.name in params | owned
+                elif isinstance(inst, Phi):
+                    holds = any(value.name in params | owned for _, value in inst.incoming)
+                else:
+                    continue
+                if holds and inst.dest.name not in owned:
+                    owned.add(inst.dest.name)
+                    grew = True
+    return params | owned, owned
+
+
+def _kept_by(inst: Instruction, agents: set[str], functions: set[str]) -> str | None:
+    """What ``inst`` would store an agent in, or ``None`` if it only uses it."""
+    if isinstance(inst, (Copy, Phi, Return, AgentSync, BinOp)):
+        return None
+    if isinstance(inst, AgentSend):
+        return "a message" if inst.val.name in agents else None
+    if isinstance(inst, Call):
+        callee = inst.fn_name.lstrip("%")
+        if callee == _STOP or callee in functions:
+            return None
+        return f"the call to '{callee}'" if any(a.name in agents for a in inst.args) else None
+    if any(value.name in agents for value in operands(inst)):
+        return "another value"
+    return None
+
+
+def agent_makers(functions: Iterable[MIRFunction]) -> set[str]:
+    """The functions that hand their caller a reference to an agent."""
+    return {
+        fn.name.lstrip("%")
+        for fn in functions
+        if fn.blocks and fn.return_type.kind == TypeKind.AGENT
+    }
+
+
+def agent_owners(fn: MIRFunction, functions: set[str], makers: set[str]) -> set[str]:
+    """The names in ``fn`` that each hold a reference to an agent."""
+    agents, owned = _agent_values(fn, makers)
+    if not agents:
+        return set()
+    if fn.is_async and owned:
         raise ValueError(
-            f"agent {info.name} requires one input, one output and a stateless handle method"
+            f"an agent held by the async function '{fn.name.lstrip('%')}' is not supported "
+            "by the Python compiler; build with mnc"
         )
-    inp = info.input_types[info.inputs[0]]
-    out = info.output_types[info.outputs[0]]
-    supported = {TypeKind.INT, TypeKind.BOOL, TypeKind.CHAR, TypeKind.FLOAT, TypeKind.STRING}
-    if inp.kind not in supported or out.kind not in supported:
-        raise ValueError("agent channels support Int, Bool, Char, Float and String")
-    return inp, out
-
-
-def _private_agent_spawns(fn: MIRFunction) -> list[str]:
-    """Only function-local handles have a well-defined close site."""
-    spawns = [
-        inst.dest.name
-        for block in fn.blocks
-        for inst in block.instructions
-        if isinstance(inst, AgentSpawn)
-    ]
-    if not spawns:
-        return []
-    definitions = {param.name: 1 for param in fn.params}
-    aliases: dict[str, set[str]] = {}
     for block in fn.blocks:
         for inst in block.instructions:
-            dest = getattr(inst, "dest", None)
-            if isinstance(dest, Value):
-                definitions[dest.name] = definitions.get(dest.name, 0) + 1
-            if isinstance(inst, Copy):
-                aliases.setdefault(inst.src.name, set()).add(inst.dest.name)
-
-    workers = _alias_closure(set(spawns), aliases)
-    # A reassigned alias could still refer to the previous iteration's worker
-    # when the next visit to its spawn site closes it.
-    if fn.is_async or any(definitions[name] != 1 for name in workers):
-        raise ValueError(f"agent handles in {fn.name} require single-assignment synchronous locals")
-    for block in fn.blocks:
-        for inst in block.instructions:
-            if not _uses(inst).intersection(workers):
-                continue
-            if isinstance(inst, Copy) and inst.dest.ty.kind == TypeKind.AGENT:
-                continue
-            if isinstance(inst, AgentSync):
-                continue
-            if isinstance(inst, AgentSend) and inst.val.name not in workers:
-                continue
-            raise ValueError(
-                f"agent handle escapes {fn.name} via {type(inst).__name__}. "
-                "Use the handle locally for send and sync"
-            )
-    return spawns
+            keeper = _kept_by(inst, agents, functions)
+            if keeper is not None:
+                raise ValueError(
+                    f"keeping an agent in {keeper} is not supported by the Python compiler; "
+                    "build with mnc"
+                )
+    return owned
 
 
-def _agent_string_copies(fn: MIRFunction, owned: set[str] | None = None) -> set[str]:
-    """A later receive can replace a reply while a loop still reads a copy."""
-    replies: set[str] = set(owned or ())
-    copies: dict[str, set[str]] = {}
-    for block in fn.blocks:
-        for inst in block.instructions:
-            if isinstance(inst, AgentSync) and inst.dest.ty.kind == TypeKind.STRING:
-                replies.add(inst.dest.name)
-            elif isinstance(inst, Copy):
-                copies.setdefault(inst.src.name, set()).add(inst.dest.name)
-    return _alias_closure(replies, copies)
+def takes_reference(inst: Instruction) -> bool:
+    """Whether ``inst`` already hands its destination a reference of its own."""
+    return isinstance(inst, (AgentSpawn, Call))

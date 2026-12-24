@@ -44,6 +44,4 @@ fn main() {
     println!("{}", total);
     println!("__BENCH_METRICS__");
     println!("wall_time_s={:.6}", elapsed);
-    println!("cpu_time_s={:.6}", elapsed);
-    println!("peak_memory_kb=0");
 }

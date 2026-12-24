@@ -26,6 +26,10 @@
 //
 // Cache: opt-in via MAPANARE_AI_CACHE_DIR. See ask_cache.mn.
 
+extern "C" fn __mn_env_get(name: String) -> String
+
+usa ai::llm
+
 // ---------------------------------------------------------------------------
 // AskError — v5.39.7 ENUM-serde clean. Externally-tagged JSON shape:
 // {"Network": "msg"} for single-payload, "Timeout" for unit variants.
@@ -80,10 +84,11 @@ pub fn map_extract_error(e: ExtractError) -> AskError {
 // Provider config from env vars. Reads MAPANARE_AI_* with fallback to
 // MAPANARE_LLM_* (existing default_config() vars) for compatibility.
 //
-// MAPANARE_AI_PROVIDER  - "anthropic" | "openai" | "groq" | "ollama" | "local"
+// MAPANARE_AI_PROVIDER  - "anthropic" | "openai" | "groq" | "ollama" | "local" | "fixture"
 // MAPANARE_AI_MODEL     - e.g. "claude-sonnet-4-20250514", "gpt-4o", "llama3.2"
 // MAPANARE_AI_API_KEY   - provider key (anthropic/openai/groq)
 // MAPANARE_AI_LOCAL_URL - e.g. "http://localhost" for ollama (port 11434 default)
+// MAPANARE_AI_FIXTURE   - file holding the reply, for the "fixture" provider
 // ---------------------------------------------------------------------------
 
 fn env_or(primary: String, fallback: String, default_val: String) -> String {
@@ -117,6 +122,7 @@ pub fn build_config_from_env() -> LLMConfig {
         si len(model) == 0 { model = "llama-3.3-70b-versatile" }
         da groq(api_key, model)
     }
+    si prov == "fixture" { da fixture(__mn_env_get("MAPANARE_AI_FIXTURE")) }
     si prov == "ollama" || prov == "local" {
         si len(model) == 0 { model = "llama3.2" }
         si len(base_url) > 0 {
@@ -145,9 +151,12 @@ pub fn ask_text(prompt: String) -> Result<String, AskError> {
 
 // ---------------------------------------------------------------------------
 // ask_with_schema(prompt, schema) — call the LLM with a JSON schema
-// constraint and return the validated JSON string. Caller is
+// constraint and return the JSON object from its reply. The object is
+// parsed and checked against the schema first: a reply that is not JSON
+// is a MalformedResponse, and one with a missing field or a member of
+// the wrong type is a SchemaMismatch that says where. Caller is
 // responsible for passing the schema (use __struct_meta::<T>()) and
-// running from_json::<T> on the result.
+// running from_json::<T> on the result, which checks it again.
 //
 // This is the load-bearing typed-output building block. ask_typed::<T>
 // (Ai.2 intrinsic) desugars to a composition over this.

@@ -82,7 +82,7 @@ class TestLowerMnStructure:
         assert "struct MIRType" in lower_combined
 
     def test_has_public_lower_fn(self, lower_mn_source: str) -> None:
-        assert "fn lower(program: Program, module_name: String) -> MIRModule" in lower_mn_source
+        assert "pub fn lower(source: Program, module_name: String) -> MIRModule" in lower_mn_source
 
     def test_has_pretty_printer(self, lower_mn_source: str) -> None:
         assert "fn pretty_print_module" in lower_mn_source
@@ -128,8 +128,12 @@ class TestLowerMnFunctionCoverage:
             "lower_construct",
             "lower_assign",
             "lower_identifier",
-            "lower_signal_expr",
-            "lower_agent",
+            "lower_signal",
+            "lower_agent_ref",
+            "lower_message",
+            "lower_receive",
+            "lower_stream_end",
+            "lower_stream_loop",
             "lower_impl",
         ],
     )
@@ -149,8 +153,7 @@ class TestLowerMnInstructionCoverage:
         "instr",
         [
             "Const",
-            "Copy",
-            # Cast not yet in self-hosted lowerer
+            "Cast",
             "BinOp",
             "UnaryOp",
             "StructInit",
@@ -173,17 +176,20 @@ class TestLowerMnInstructionCoverage:
             "Jump",
             "Branch",
             "Switch",
-            "AgentSpawn",
-            "AgentSend",
-            "AgentSync",
-            "SignalInit",
-            "SignalGet",
-            # SignalSet, StreamOp, InterpConcat, Cast not yet in self-hosted lowerer
+            "InterpConcat",
+            "TensorInit",
+            "AwaitSuspend",
+            "BlockOn",
             "Phi",
         ],
     )
     def test_has_instruction(self, lower_mn_source: str, instr: str) -> None:
-        assert instr in lower_mn_source, f"Missing instruction type: {instr}"
+        assert f"Instruction::{instr}(" in lower_mn_source, f"Missing instruction: {instr}"
+
+    @pytest.mark.parametrize("runtime_fn", ["__mn_agent_put", "__mn_agent_take", "__mn_agent_halt"])
+    def test_agents_use_the_runtime(self, lower_mn_source: str, runtime_fn: str) -> None:
+        """Agents have no MIR instructions of their own: they lower to runtime calls."""
+        assert f'"{runtime_fn}"' in lower_mn_source
 
 
 # ===================================================================
@@ -282,7 +288,6 @@ class TestLowerMnOperatorMapping:
         [
             "binop_from_str",
             "unaryop_from_str",
-            "stream_op_from_str",
         ],
     )
     def test_has_operator_fn(self, lower_combined: str, op_fn: str) -> None:
@@ -294,5 +299,8 @@ class TestLowerMnOperatorMapping:
     def test_unaryop_enum(self, lower_combined: str) -> None:
         assert "enum UnaryOpKind" in lower_combined
 
-    def test_streamop_enum(self, lower_combined: str) -> None:
-        assert "enum StreamOpKind" in lower_combined
+    def test_streams_become_loops(self, lower_combined: str) -> None:
+        """A stream chain compiles to one loop, so MIR has no stream operations."""
+        assert "enum StreamOpKind" not in lower_combined
+        consumers = 'op == "collect" || op == "fold" || op == "for_each"'
+        assert f"fn consumes_stream(op: String) -> Bool = {consumers}" in lower_combined

@@ -196,140 +196,84 @@ class TestLLVMControlFlow:
 
 
 class TestLLVMAgentCodegen:
-    """LLVM e2e: agent spawn/send/sync compile to correct runtime calls."""
+    """LLVM e2e: agent spawn/send/sync compile to the runtime agent API."""
+
+    DOUBLER = textwrap.dedent("""\
+        agent Doubler:
+            input val: Int
+            output result: Int
+            fn handle(val: Int) -> Int:
+                return val * 2
+
+        """)
 
     def test_agent_spawn_send_sync(self) -> None:
-        source = textwrap.dedent("""\
-            agent Doubler {
-                input val: Int
-                output result: Int
-
-                fn handle(val: Int) -> Int {
-                    return val * 2
-                }
-            }
-
-            fn main() {
+        source = self.DOUBLER + textwrap.dedent("""\
+            fn main():
                 let d = spawn Doubler()
                 d.val <- 21
-                let r = sync d.result
-                print(r)
-            }
-        """)
+                d.val <- 7
+                let a: Int = sync d.result
+                let b: Int = sync d.result
+                print(str(a + b))
+            """)
         ir = _to_llvm_ir(source)
-        assert "agent_new" in ir
-        assert "agent_spawn" in ir
-        # Text emitter emits send via agent channel helper (e.g. Doubler_val)
-        # rather than a generic agent_send call
-        assert "Doubler" in ir
+        assert "call ptr @__mn_agent_start(ptr @.mn.agent.Doubler, ptr @__mn_step_Doubler" in ir
+        assert ir.count("call i64 @__mn_agent_put(") == 2
+        assert ir.count("call ptr @__mn_agent_take(") == 2
 
-    def test_agent_handler_generated(self) -> None:
+    def test_step_function_dispatches_to_handle(self) -> None:
+        """The step function must call the user's ``handle`` and box its
+        reply (Rattler #3, v4.26.0: the old wrapper replied with null)."""
         source = textwrap.dedent("""\
-            agent Echo {
+            agent Echo:
                 input msg: String
                 output reply: String
-
-                fn handle(msg: String) -> String {
+                fn handle(msg: String) -> String:
                     return msg
-                }
-            }
 
-            fn main() {
+            fn main():
                 let e = spawn Echo()
-                e.msg <- "test"
-                let r = sync e.reply
-                print(r)
-            }
-        """)
+                e.msg <- "a"
+                e.msg <- "b"
+                print(sync e.reply)
+                print(sync e.reply)
+            """)
         ir = _to_llvm_ir(source)
-        # Handler wrapper function should be generated
-        assert "Echo" in ir
-        assert "agent_new" in ir
+        step = ir.split("define ptr @__mn_step_Echo(ptr %state, ptr %msg)")[1].split("\n}", 1)[0]
+        assert "call ptr @__mn_box_new(i64 16, ptr @__mn_str_drop)" in step
+        assert "@Echo_handle(" in step
+        assert "ret ptr %reply" in step
 
-    def test_agent_wrap_dispatches_to_handle_method(self) -> None:
-        """v4.30.0 Phase 2: ``_emit_agent_wrap`` must dispatch to the
-        user's ``handle`` method, not store null and return 0.
-
-        Pre-v4.30.0, ``__mn_handler_Doubler`` was the same nine lines
-        for every agent — a ``store ptr null, ptr %out_msg`` followed
-        by ``ret i32 0``. Spawned agents received messages but
-        produced no reply; ``sync a.result`` returned garbage. The
-        v4.26.0 panel flagged it (Rattler #3 HIGH). This test is the
-        regression gate — it asserts the wrapper actually calls
-        ``Doubler_handle`` and writes a non-null buffer through
-        ``%out_msg``.
-        """
+    def test_one_message_agents_become_calls(self) -> None:
         source = textwrap.dedent("""\
-            agent Doubler {
+            agent Add10:
                 input val: Int
                 output result: Int
-
-                fn handle(val: Int) -> Int {
-                    return val * 2
-                }
-            }
-
-            fn main() {
-                let d = spawn Doubler()
-                d.val <- 21
-                let r = sync d.result
-                print(r)
-            }
-        """)
-        ir = _to_llvm_ir(source)
-        # The wrapper must exist and must call the user's handle fn.
-        assert "define i32 @__mn_handler_Doubler" in ir, "handler wrapper missing"
-        # The stub path was "store ptr null, ptr %out_msg" as the first
-        # instruction — the real wrapper never does that (it stores the
-        # malloc result). Allow the fallback stub but fail the test if
-        # the fallback is taken.
-        handler_block = ir.split("define i32 @__mn_handler_Doubler")[1]
-        handler_block = handler_block.split("\n}", 1)[0]
-        assert "fallback stub" not in handler_block, (
-            "wrapper took the fallback path:\n" + handler_block
-        )
-        assert "call i64 @Doubler_handle" in handler_block, (
-            "wrapper did not call Doubler_handle:\n" + handler_block
-        )
-        assert "call ptr @malloc" in handler_block, (
-            "wrapper did not allocate a reply buffer:\n" + handler_block
-        )
-
-    def test_multiple_agents(self) -> None:
-        source = textwrap.dedent("""\
-            agent Add10 {
-                input val: Int
-                output result: Int
-
-                fn handle(val: Int) -> Int {
+                fn handle(val: Int) -> Int:
                     return val + 10
-                }
-            }
 
-            agent Double {
+            agent Double:
                 input val: Int
                 output result: Int
-
-                fn handle(val: Int) -> Int {
+                fn handle(val: Int) -> Int:
                     return val * 2
-                }
-            }
 
-            fn main() {
+            fn main():
                 let a = spawn Add10()
                 let d = spawn Double()
                 a.val <- 5
-                let mid = sync a.result
+                let mid: Int = sync a.result
                 d.val <- mid
-                let r = sync d.result
-                print(r)
-            }
-        """)
+                let r: Int = sync d.result
+                print(str(r))
+            """)
         ir = _to_llvm_ir(source)
-        assert "Add10" in ir
-        assert "Double" in ir
-        # Two agent_new calls
-        assert ir.count("agent_new") >= 2
+        start = ir.index("@main(")
+        main = ir[start : ir.index("\n}", start)]
+        assert "call i64 @Add10_handle(" in main
+        assert "call i64 @Double_handle(" in main
+        assert "__mn_agent_start" not in main
 
 
 # ── LLVM: multiple functions ────────────────────────────────────────────────

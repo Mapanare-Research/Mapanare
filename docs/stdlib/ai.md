@@ -69,9 +69,11 @@ match json_r {
 | `MAPANARE_AI_API_KEY`      | `MAPANARE_LLM_API_KEY` | `""` (empty)                 |
 | `MAPANARE_AI_MODEL`        | `MAPANARE_LLM_MODEL`   | per-provider sensible default |
 | `MAPANARE_AI_LOCAL_URL`    | `MAPANARE_LLM_BASE_URL` | `localhost` for ollama      |
+| `MAPANARE_AI_FIXTURE`      | none                  | file with the reply, for `fixture` |
 
 Recognised providers: `anthropic`, `openai`, `groq`, `ollama`,
-`local` (alias for ollama). Unknown provider name falls back to the
+`local` (alias for ollama) and `fixture`, which reads the reply from a
+file and sends nothing (see [Recipe 6](#recipe-6--testing-without-a-network)). Unknown provider name falls back to the
 ollama default.
 
 Per-provider model defaults:
@@ -113,10 +115,35 @@ match json_r {
 }
 ```
 
-The Js.4.\* arc (v5.36.0 → v5.39.7) closes the typed-serde
-round-trip for every common LLM-response shape: primitives, structs,
-nested structs, `List<X>`, `Map<String, V>`, and tagged-union enums
-(externally-tagged shape).
+### What is checked
+
+The reply may have text around it. `ask_with_schema` takes the first JSON
+object in it, parses it and compares it with the schema. A reply that does
+not fit is sent back to the model with the reason, up to two times. After
+that the call returns an error and no value:
+
+| Reply | Error |
+|---|---|
+| No JSON object, or JSON that does not parse | `MalformedResponse`, with the line and column |
+| A required member is missing | `SchemaMismatch("owner: missing field 'hours'")` |
+| A member has the wrong type | `SchemaMismatch("steps[1].hours: expected integer, got string")` |
+
+`from_json::<T>(text)` and `decode_to::<T>(value)` make the same check
+themselves, so a struct can only be built from a value that fits it. A field
+is never filled in with a default. The rules are:
+
+- Every field is required, except one of type `Option<T>`, which may be
+  absent or `null`.
+- An `Int` must be written without a fraction. A `Float` accepts both.
+- Members the struct does not have are ignored.
+- `List`, `Map<String, V>`, nested structs and enums are checked all the way
+  down. An enum variant without a payload is its name as a string. One with a
+  payload is an object with the name as its only key.
+- A type that contains itself, a map whose keys are not strings and a type
+  with no JSON form, such as a function, are refused when the program is
+  compiled.
+
+Both compilers generate the same schema and give the same messages.
 
 ## Errors
 
@@ -265,3 +292,17 @@ new env-driven `ai::ask::ask_text(prompt)` and
 `extract_with_schema(config, schema, text, max_retries)` continues to
 ship in `ai::llm` and is the underlying retry-on-malformed-JSON
 engine for `ask_with_schema`.
+
+### Recipe 6 — Testing without a network
+
+Save a reply to a file and select the `fixture` provider. The reply goes
+through the same extraction and checks as one from a model.
+
+```bash
+export MAPANARE_AI_PROVIDER=fixture
+export MAPANARE_AI_FIXTURE=tests/replies/plan.txt
+mnc run myprog.mn
+```
+
+In a program, `ask_with_schema_config(fixture("plan.txt"), prompt, schema)`
+does the same.

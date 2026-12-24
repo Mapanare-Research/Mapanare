@@ -1,0 +1,16 @@
+Here is the plan you asked for:
+
+```json
+{
+  "goal": "Ship the release {v2}",
+  "owner": {"name": "Ada", "hours": 6},
+  "steps": [
+    {"title": "Write the notes", "hours": 2},
+    {"title": "Tag \"v2\"", "hours": 1}
+  ],
+  "risk": 0.25,
+  "notes": null
+}
+```
+
+Tell me if {anything} should change.

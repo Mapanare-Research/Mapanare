@@ -24,6 +24,8 @@ from mapanare.mir import (
     MIRType,
     Phi,
     Return,
+    StreamInit,
+    StreamOp,
     Switch,
     UnaryOp,
 )
@@ -129,7 +131,17 @@ def _instruction_borrows(inst: Instruction) -> bool:
         # Containers must come from parameters or borrowed loads, not constants.
         return _scalar(inst.ty) or inst.ty.kind in (TypeKind.STRING, TypeKind.VOID)
     if isinstance(inst, Copy):
+        if inst.src.ty.kind == TypeKind.STREAM:
+            return inst.dest.ty.kind == TypeKind.STREAM
         return _read_type(inst.dest.ty) and _read_type(inst.src.ty)
+    # Python-only stream instructions. A stream reads its list while it runs,
+    # and the lowerer never lets one be stored, passed or returned, so it is
+    # gone by the time the function returns. ``collect`` makes a list and is
+    # left out.
+    if isinstance(inst, StreamInit):
+        return inst.source.ty.kind == TypeKind.LIST and _read_type(inst.source.ty)
+    if isinstance(inst, StreamOp):
+        return inst.dest.ty.kind == TypeKind.STREAM or _scalar(inst.dest.ty)
     if isinstance(inst, IndexGet):
         return (
             inst.obj.ty.kind == TypeKind.LIST
@@ -172,6 +184,9 @@ def _instruction_borrows(inst: Instruction) -> bool:
                 and args[0].ty.kind == TypeKind.RANGE
                 and inst.dest.ty.kind == TypeKind.INT
             )
+        if inst.fn_name in ("__iter_has_next", "__iter_next", "__mn_stream_free_chain"):
+            if len(args) == 1 and args[0].ty.kind == TypeKind.STREAM:
+                return _scalar(inst.dest.ty) or inst.dest.ty.kind == TypeKind.VOID
         # Python lowering represents range loops using a private iterator;
         # unlike container iteration, these calls only touch range state.
         if inst.fn_name in ("__iter_has_next", "__iter_next", "__mn_range_free"):
