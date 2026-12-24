@@ -23,6 +23,16 @@ def list_copies_inputs(elem: TypeKind) -> bool:
     return elem in (TypeKind.STRING, TypeKind.LIST, TypeKind.STRUCT)
 
 
+def list_shares_buffer(elem: TypeKind) -> bool:
+    """Element types whose lists are reference-counted by every holder.
+
+    A list of plain values needs no element policy: releasing its buffer
+    releases everything it holds.
+    """
+    plain = (TypeKind.INT, TypeKind.FLOAT, TypeKind.BOOL, TypeKind.CHAR)
+    return list_copies_inputs(elem) or elem in plain
+
+
 def list_owned_constructor(elem: TypeKind) -> str | None:
     """Runtime constructor for owned lists, or None for the raw contract."""
     if elem == TypeKind.STRING:

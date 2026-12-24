@@ -20,12 +20,28 @@ pytestmark = pytest.mark.skipif(
     reason="build mnc-stage1 on Linux/WSL or set MAPANARE_TEST_MNC",
 )
 
+RETURNED = DOUBLER.split("fn main")[0] + """fn make() -> Doubler:
+    let a = spawn Doubler()
+    return a
+fn main():
+    let d = make()
+    d.messages <- 21
+    print(sync d.results)
+"""
+TEXT_SIGNAL = """fn main():
+    let mut s = signal("text")
+    s.value = s.value + str(1)
+    print(s.value)
+"""
+
 PROGRAMS = {
     **CASES,
     "doubler": (DOUBLER, "42\n"),
     "queued": (QUEUED, "".join(f"request-{i}\n" for i in range(32))),
     "respawn": (MIXED, "true\nfalse\n" * 3),
     "stored": (STORED, "empty\nmsg-0\nmsg-1\nmsg-2\nmsg-3\n"),
+    "returned-agent": (RETURNED, "42\n"),
+    "text-signal": (TEXT_SIGNAL, "text1\n"),
 }
 
 
@@ -79,17 +95,17 @@ def test_native_agents_signals(case: str, opt: str, tmp_path: Path) -> None:
 @pytest.mark.parametrize(
     ("source", "error"),
     [
-        (DOUBLER.replace("messages <-", "bad <-"), "agent channel"),
-        (DOUBLER.replace("sync d.results", "sync d.bad"), "agent channel"),
-        (DOUBLER.replace("output results: Int", "output results: Bool"), "handler"),
+        (DOUBLER.replace("messages <-", "bad <-"), "agent doubler has no input 'bad'"),
+        (DOUBLER.replace("sync d.results", "sync d.bad"), "agent doubler has no output 'bad'"),
+        (
+            DOUBLER.replace("output results: Int", "output results: Bool"),
+            "'handle' of agent doubler returns int, but output 'results' is bool",
+        ),
         (DOUBLER.replace("fn handle", "fn other"), "handle"),
         (
-            DOUBLER.split("fn main")[0]
-            + "fn make() -> Doubler:\n    let a = spawn Doubler()\n    return a\n",
-            "agent handle",
+            "fn main() { let mut s = signal(1)\n s.value = false }",
+            "expected int but the value is bool",
         ),
-        ('fn main() { let s = signal("text") }', "signal"),
-        ("fn main() { let mut s = signal(1)\n s.value = false }", "signal"),
     ],
 )
 def test_native_rejects_invalid_program(source: str, error: str, tmp_path: Path) -> None:

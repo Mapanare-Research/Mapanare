@@ -44,7 +44,7 @@ fn constant_fold_block(bb: BasicBlock) -> BasicBlock:
     let mut new_instrs: List<Instruction> = []
     let mut i: Int = 0
     let mut changed: Bool = false
-    for _ in 0..10000:
+    while true:
         if i >= len(bb.instructions):
             if changed:
                 return new BasicBlock { label: bb.label, instructions: new_instrs }
@@ -62,7 +62,7 @@ fn constant_fold_block(bb: BasicBlock) -> BasicBlock:
 fn constant_fold_function(f: MIRFunction) -> MIRFunction:
     let mut new_blocks: List<BasicBlock> = []
     let mut i: Int = 0
-    for _ in 0..5000:
+    while true:
         if i >= len(f.blocks):
             return new MIRFunction { name: f.name, params: f.params, return_type: f.return_type, blocks: new_blocks, decorators: f.decorators, is_public: f.is_public }
         new_blocks.push(constant_fold_block(f.blocks[i]))
@@ -81,7 +81,7 @@ struct ConstEntry:
 
 fn find_const(consts: List<ConstEntry>, name: String) -> Option<String>:
     let mut i: Int = 0
-    for _ in 0..5000:
+    while true:
         if i >= len(consts): return none
         if consts[i].name == name: return Some(consts[i].value)
         i = i + 1
@@ -89,7 +89,7 @@ fn find_const(consts: List<ConstEntry>, name: String) -> Option<String>:
 
 fn find_const_ty(consts: List<ConstEntry>, name: String) -> MIRType:
     let mut i: Int = 0
-    for _ in 0..5000:
+    while true:
         if i >= len(consts): return mir_unknown()
         if consts[i].name == name: return consts[i].ty
         i = i + 1
@@ -120,11 +120,11 @@ fn const_prop_function(f: MIRFunction) -> MIRFunction:
     // Collect all Const definitions across all blocks
     let mut consts: List<ConstEntry> = []
     let mut bi: Int = 0
-    for _ in 0..5000:
+    while true:
         if bi >= len(f.blocks): break
         let bb: BasicBlock = f.blocks[bi]
         let mut ii: Int = 0
-        for _ in 0..10000:
+        while true:
             if ii >= len(bb.instructions): break
             let inst: Instruction = bb.instructions[ii]
             if instr_kind(inst) == "const":
@@ -140,12 +140,12 @@ fn const_prop_function(f: MIRFunction) -> MIRFunction:
     // Propagate constants through instructions
     let mut new_blocks: List<BasicBlock> = []
     let mut bi2: Int = 0
-    for _ in 0..5000:
+    while true:
         if bi2 >= len(f.blocks): break
         let bb: BasicBlock = f.blocks[bi2]
         let mut new_instrs: List<Instruction> = []
         let mut ji: Int = 0
-        for _ in 0..10000:
+        while true:
             if ji >= len(bb.instructions): break
             new_instrs.push(propagate_in_instruction(bb.instructions[ji], consts))
             ji = ji + 1
@@ -165,7 +165,7 @@ fn switch_case_labels(cases_text: String) -> List<String>:
     let mut remaining: String = cases_text
     let marker: String = "label %"
     let marker_len: Int = len(marker)
-    for _ in 0..2000:
+    while true:
         let idx: Int = remaining.find(marker)
         if idx < 0: return labels
         let label_start: Int = idx + marker_len
@@ -185,7 +185,7 @@ fn prefix_switch_case_labels(cases_text: String, prefix: String) -> String:
     let mut remaining: String = cases_text
     let marker: String = "label %"
     let marker_len: Int = len(marker)
-    for _ in 0..2000:
+    while true:
         let idx: Int = remaining.find(marker)
         if idx < 0:
             result = result + remaining
@@ -214,7 +214,7 @@ fn collect_targets(inst: Instruction) -> List<String>:
         // Switch: collect case targets + default
         let labels: List<String> = switch_case_labels(instr_switch_cases(inst))
         let mut ci: Int = 0
-        for _ in 0..200:
+        while true:
             if ci >= len(labels): break
             targets.push(labels[ci])
             ci = ci + 1
@@ -223,7 +223,7 @@ fn collect_targets(inst: Instruction) -> List<String>:
 
 fn is_in_list(name: String, lst: List<String>) -> Bool:
     let mut i: Int = 0
-    for _ in 0..5000:
+    while true:
         if i >= len(lst): return false
         if lst[i] == name: return true
         i = i + 1
@@ -233,7 +233,7 @@ fn clean_phi_entries(inst: Instruction, reachable: List<String>) -> Instruction:
     let entries: List<PhiEntry> = instr_phi_entries(inst)
     let mut kept: List<PhiEntry> = []
     let mut ei: Int = 0
-    for _ in 0..200:
+    while true:
         if ei >= len(entries): break
         if is_in_list(entries[ei].block_label, reachable):
             kept.push(entries[ei])
@@ -244,13 +244,13 @@ fn clean_phi_entries(inst: Instruction, reachable: List<String>) -> Instruction:
 fn phi_needs_cleaning(bb: BasicBlock, reachable: List<String>) -> Bool:
     // Check if any PHI in this block references a non-reachable block
     let mut ji: Int = 0
-    for _ in 0..10000:
+    while true:
         if ji >= len(bb.instructions): break
         let inst: Instruction = bb.instructions[ji]
         if instr_kind(inst) == "phi":
             let entries: List<PhiEntry> = instr_phi_entries(inst)
             let mut ei: Int = 0
-            for _ in 0..200:
+            while true:
                 if ei >= len(entries): break
                 if is_in_list(entries[ei].block_label, reachable) == false:
                     return true
@@ -264,7 +264,7 @@ fn clean_phis_in_block(bb: BasicBlock, reachable: List<String>) -> BasicBlock:
     let saved_label: String = bb.label
     let mut new_instrs: List<Instruction> = []
     let mut ji: Int = 0
-    for _ in 0..10000:
+    while true:
         if ji >= len(bb.instructions): break
         let inst: Instruction = bb.instructions[ji]
         if instr_kind(inst) == "phi":
@@ -285,7 +285,7 @@ fn block_terminator_targets(bb: BasicBlock) -> List<String>:
 
 fn find_block_by_label(blocks: List<BasicBlock>, label: String) -> Option<BasicBlock>:
     let mut i: Int = 0
-    for _ in 0..5000:
+    while true:
         if i >= len(blocks): return none
         if blocks[i].label == label: return Some(blocks[i])
         i = i + 1
@@ -294,7 +294,7 @@ fn find_block_by_label(blocks: List<BasicBlock>, label: String) -> Option<BasicB
 fn add_targets_to_worklist(targets: List<String>, reachable: List<String>, worklist: List<String>) -> Bool:
     let mut ti: Int = 0
     let mut added: Bool = false
-    for _ in 0..500:
+    while true:
         if ti >= len(targets): break
         if is_in_list(targets[ti], reachable) == false:
             reachable.push(targets[ti])
@@ -307,15 +307,15 @@ fn collect_phi_refs(f: MIRFunction) -> List<String>:
     // Collect all block labels referenced by PHI entries in any block
     let mut refs: List<String> = []
     let mut bi: Int = 0
-    for _ in 0..5000:
+    while true:
         if bi >= len(f.blocks): break
         let mut ii: Int = 0
-        for _ in 0..10000:
+        while true:
             if ii >= len(f.blocks[bi].instructions): break
             if instr_kind(f.blocks[bi].instructions[ii]) == "phi":
                 let entries: List<PhiEntry> = instr_phi_entries(f.blocks[bi].instructions[ii])
                 let mut ei: Int = 0
-                for _ in 0..200:
+                while true:
                     if ei >= len(entries): break
                     if is_in_list(entries[ei].block_label, refs) == false:
                         refs.push(entries[ei].block_label)
@@ -330,16 +330,16 @@ fn dead_block_elim_function(f: MIRFunction) -> MIRFunction:
     let mut reachable: List<String> = []
     reachable.push(f.blocks[0].label)
     let mut changed: Bool = true
-    for _ in 0..1000:
+    while true:
         if changed == false: break
         changed = false
         let mut bi: Int = 0
-        for _ in 0..5000:
+        while true:
             if bi >= len(f.blocks): break
             if is_in_list(f.blocks[bi].label, reachable):
                 let targets: List<String> = block_terminator_targets(f.blocks[bi])
                 let mut ti: Int = 0
-                for _ in 0..500:
+                while true:
                     if ti >= len(targets): break
                     if is_in_list(targets[ti], reachable) == false:
                         reachable.push(targets[ti])
@@ -349,23 +349,23 @@ fn dead_block_elim_function(f: MIRFunction) -> MIRFunction:
     // Also keep blocks referenced by PHI entries to avoid dangling labels
     let phi_refs: List<String> = collect_phi_refs(f)
     let mut pi: Int = 0
-    for _ in 0..5000:
+    while true:
         if pi >= len(phi_refs): break
         if is_in_list(phi_refs[pi], reachable) == false:
             reachable.push(phi_refs[pi])
         pi = pi + 1
     // Extend reachability from PHI-preserved blocks (they may jump to other blocks)
     let mut changed2: Bool = true
-    for _ in 0..1000:
+    while true:
         if changed2 == false: break
         changed2 = false
         let mut bi2: Int = 0
-        for _ in 0..5000:
+        while true:
             if bi2 >= len(f.blocks): break
             if is_in_list(f.blocks[bi2].label, reachable):
                 let targets2: List<String> = block_terminator_targets(f.blocks[bi2])
                 let mut ti2: Int = 0
-                for _ in 0..500:
+                while true:
                     if ti2 >= len(targets2): break
                     if is_in_list(targets2[ti2], reachable) == false:
                         reachable.push(targets2[ti2])
@@ -381,7 +381,7 @@ fn dead_block_elim_function(f: MIRFunction) -> MIRFunction:
     // which is the "dangling label" class of bug.
     let mut cleaned_blocks: List<BasicBlock> = []
     let mut ki: Int = 0
-    for _ in 0..5000:
+    while true:
         if ki >= len(f.blocks): break
         if is_in_list(f.blocks[ki].label, reachable):
             let cleaned: BasicBlock = clean_phis_in_block(f.blocks[ki], reachable)
@@ -407,10 +407,8 @@ fn is_power_of_two(n: Int) -> Bool:
     // Mapanare doesn't have bitwise AND on Int, so check manually
     // Powers of 2: 1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024, ...
     let mut p: Int = 1
-    for _ in 0..63:
-        if p == n: return true
-        p = p * 2
-    return false
+    while p < n && p < 4611686018427387904: p = p * 2
+    return p == n
 
 fn power_of_two_mask(n: Int) -> Int = n - 1
     // Returns n - 1 (the bitmask for x % n when n is power of 2)
@@ -439,7 +437,7 @@ fn strength_reduce_block(bb: BasicBlock) -> BasicBlock:
     let mut new_instrs: List<Instruction> = []
     let mut i: Int = 0
     let mut changed: Bool = false
-    for _ in 0..10000:
+    while true:
         if i >= len(bb.instructions):
             if changed:
                 return new BasicBlock { label: bb.label, instructions: new_instrs }
@@ -458,7 +456,7 @@ fn strength_reduce_function(f: MIRFunction) -> MIRFunction:
     let mut new_blocks: List<BasicBlock> = []
     let mut i: Int = 0
     let mut changed: Bool = false
-    for _ in 0..5000:
+    while true:
         if i >= len(f.blocks):
             if changed:
                 return new MIRFunction { name: f.name, params: f.params, return_type: f.return_type, blocks: new_blocks, decorators: f.decorators, is_public: f.is_public }
@@ -484,7 +482,7 @@ struct FnLookupEntry:
 
 fn find_fn_by_name(lookup: List<FnLookupEntry>, name: String) -> Option<MIRFunction>:
     let mut i: Int = 0
-    for _ in 0..5000:
+    while true:
         if i >= len(lookup): return none
         if lookup[i].name == name: return Some(lookup[i].func)
         i = i + 1
@@ -493,7 +491,7 @@ fn find_fn_by_name(lookup: List<FnLookupEntry>, name: String) -> Option<MIRFunct
 fn instruction_count(f: MIRFunction) -> Int:
     let mut count: Int = 0
     let mut bi: Int = 0
-    for _ in 0..5000:
+    while true:
         if bi >= len(f.blocks): return count
         count = count + len(f.blocks[bi].instructions)
         bi = bi + 1
@@ -501,10 +499,10 @@ fn instruction_count(f: MIRFunction) -> Int:
 
 fn is_recursive(f: MIRFunction) -> Bool:
     let mut bi: Int = 0
-    for _ in 0..5000:
+    while true:
         if bi >= len(f.blocks): return false
         let mut ii: Int = 0
-        for _ in 0..10000:
+        while true:
             if ii >= len(f.blocks[bi].instructions): break
             let inst: Instruction = f.blocks[bi].instructions[ii]
             if instr_kind(inst) == "call":
@@ -593,10 +591,10 @@ struct CallCount:
 fn count_calls(f: MIRFunction, lookup: List<FnLookupEntry>) -> List<CallCount>:
     let mut counts: List<CallCount> = []
     let mut bi: Int = 0
-    for _ in 0..5000:
+    while true:
         if bi >= len(f.blocks): break
         let mut ii: Int = 0
-        for _ in 0..10000:
+        while true:
             if ii >= len(f.blocks[bi].instructions): break
             let inst: Instruction = f.blocks[bi].instructions[ii]
             if instr_kind(inst) == "call":
@@ -608,7 +606,7 @@ fn count_calls(f: MIRFunction, lookup: List<FnLookupEntry>) -> List<CallCount>:
                         // Find or create count entry
                         let mut found: Bool = false
                         let mut ci: Int = 0
-                        for _ in 0..1000:
+                        while true:
                             if ci >= len(counts): break
                             if counts[ci].name == fn_name:
                                 counts[ci] = new CallCount { name: fn_name, count: counts[ci].count + 1 }
@@ -624,7 +622,7 @@ fn count_calls(f: MIRFunction, lookup: List<FnLookupEntry>) -> List<CallCount>:
 
 fn get_call_count(counts: List<CallCount>, name: String) -> Int:
     let mut i: Int = 0
-    for _ in 0..1000:
+    while true:
         if i >= len(counts): return 0
         if counts[i].name == name: return counts[i].count
         i = i + 1
@@ -683,16 +681,6 @@ fn replace_uses_in_instr(inst: Instruction, old_name: String, new_name: String) 
         return Instruction::WrapOk(instr_dest(inst), replace_use(instr_wrap_val(inst), old_name, new_name))
     if ik == "wrap_err":
         return Instruction::WrapErr(instr_dest(inst), replace_use(instr_wrap_val(inst), old_name, new_name))
-    if ik == "signal_init":
-        return Instruction::SignalInit(instr_dest(inst), instr_signal_type(inst), replace_use(instr_signal_val(inst), old_name, new_name))
-    if ik == "signal_get":
-        return Instruction::SignalGet(instr_dest(inst), replace_use(instr_signalget_sig(inst), old_name, new_name))
-    if ik == "signal_computed":
-        let deps: List<Value> = instr_signal_deps(inst)
-        let mut replaced: List<Value> = []
-        for di in 0..len(deps):
-            replaced.push(replace_use(deps[di], old_name, new_name))
-        return Instruction::SignalComputed(instr_dest(inst), instr_signal_helper(inst), replaced)
     // Two-use instructions
     if ik == "binop":
         return Instruction::BinOp(instr_dest(inst), instr_binop_op(inst), replace_use(instr_binop_lhs(inst), old_name, new_name), replace_use(instr_binop_rhs(inst), old_name, new_name))
@@ -706,8 +694,6 @@ fn replace_uses_in_instr(inst: Instruction, old_name: String, new_name: String) 
         return Instruction::IndexGet(instr_dest(inst), replace_use(instr_indexget_obj(inst), old_name, new_name), replace_use(instr_indexget_idx(inst), old_name, new_name))
     if ik == "index_set":
         return Instruction::IndexSet(replace_use(instr_indexset_obj(inst), old_name, new_name), replace_use(instr_indexset_idx(inst), old_name, new_name), replace_use(instr_indexset_val(inst), old_name, new_name))
-    if ik == "signal_set":
-        return Instruction::SignalSet(replace_use(instr_signalset_sig(inst), old_name, new_name), replace_use(instr_signalset_val(inst), old_name, new_name))
     // Branch/switch — condition value
     if ik == "branch":
         return Instruction::Branch(replace_use(instr_branch_cond(inst), old_name, new_name), instr_branch_true(inst), instr_branch_false(inst))
@@ -725,7 +711,7 @@ fn replace_uses_in_instr(inst: Instruction, old_name: String, new_name: String) 
         let args: List<Value> = instr_call_args(inst)
         let mut new_args: List<Value> = []
         let mut ai: Int = 0
-        for _ in 0..100:
+        while true:
             if ai >= len(args): break
             new_args.push(replace_use(args[ai], old_name, new_name))
             ai = ai + 1
@@ -740,7 +726,7 @@ fn replace_uses_in_instr(inst: Instruction, old_name: String, new_name: String) 
         let entries: List<PhiEntry> = instr_phi_entries(inst)
         let mut new_entries: List<PhiEntry> = []
         let mut pi: Int = 0
-        for _ in 0..100:
+        while true:
             if pi >= len(entries): break
             new_entries.push(new PhiEntry { block_label: entries[pi].block_label, val: replace_use(entries[pi].val, old_name, new_name) })
             pi = pi + 1
@@ -750,7 +736,7 @@ fn replace_uses_in_instr(inst: Instruction, old_name: String, new_name: String) 
         let parts: List<Value> = instr_concat_parts(inst)
         let mut new_parts: List<Value> = []
         let mut ci: Int = 0
-        for _ in 0..100:
+        while true:
             if ci >= len(parts): break
             new_parts.push(replace_use(parts[ci], old_name, new_name))
             ci = ci + 1
@@ -760,7 +746,7 @@ fn replace_uses_in_instr(inst: Instruction, old_name: String, new_name: String) 
         let fields: List<FieldPair> = instr_struct_fields(inst)
         let mut new_fields: List<FieldPair> = []
         let mut fi: Int = 0
-        for _ in 0..100:
+        while true:
             if fi >= len(fields): break
             new_fields.push(new FieldPair { name: fields[fi].name, val: replace_use(fields[fi].val, old_name, new_name) })
             fi = fi + 1
@@ -770,7 +756,7 @@ fn replace_uses_in_instr(inst: Instruction, old_name: String, new_name: String) 
         let elems: List<Value> = instr_list_elements(inst)
         let mut new_elems: List<Value> = []
         let mut ei: Int = 0
-        for _ in 0..100:
+        while true:
             if ei >= len(elems): break
             new_elems.push(replace_use(elems[ei], old_name, new_name))
             ei = ei + 1
@@ -780,7 +766,7 @@ fn replace_uses_in_instr(inst: Instruction, old_name: String, new_name: String) 
         let payload: List<Value> = instr_enum_payload(inst)
         let mut new_payload: List<Value> = []
         let mut epi: Int = 0
-        for _ in 0..100:
+        while true:
             if epi >= len(payload): break
             new_payload.push(replace_use(payload[epi], old_name, new_name))
             epi = epi + 1
@@ -795,8 +781,7 @@ fn replace_uses_in_instr(inst: Instruction, old_name: String, new_name: String) 
         return Instruction::AwaitSuspend(instr_dest(inst), replace_use(instr_await_suspend_future(inst), old_name, new_name))
     if ik == "block_on":
         return Instruction::BlockOn(instr_dest(inst), replace_use(instr_block_on_future(inst), old_name, new_name))
-    // For remaining rare types (agent_spawn, agent_send, agent_sync,
-    // stream_op, tensor_init, map_init), keep as-is.
+    // For remaining rare types (tensor_init, map_init), keep as-is.
     return inst
 
 // Clone a single instruction with renamed values
@@ -849,7 +834,7 @@ fn clone_instr_for_inline(inst: Instruction, prefix: String, renames: List<Const
         let args: List<Value> = instr_call_args(inst)
         let mut new_args: List<Value> = []
         let mut ai: Int = 0
-        for _ in 0..100:
+        while true:
             if ai >= len(args): break
             new_args.push(rename_value(args[ai], prefix, renames))
             ai = ai + 1
@@ -921,7 +906,7 @@ fn clone_instr_for_inline(inst: Instruction, prefix: String, renames: List<Const
         let fields: List<FieldPair> = instr_struct_fields(inst)
         let mut new_fields: List<FieldPair> = []
         let mut fi2: Int = 0
-        for _ in 0..100:
+        while true:
             if fi2 >= len(fields): break
             new_fields.push(new FieldPair { name: fields[fi2].name, val: rename_value(fields[fi2].val, prefix, renames) })
             fi2 = fi2 + 1
@@ -934,7 +919,7 @@ fn clone_instr_for_inline(inst: Instruction, prefix: String, renames: List<Const
         let elems: List<Value> = instr_list_elements(inst)
         let mut new_elems: List<Value> = []
         let mut ei2: Int = 0
-        for _ in 0..100:
+        while true:
             if ei2 >= len(elems): break
             new_elems.push(rename_value(elems[ei2], prefix, renames))
             ei2 = ei2 + 1
@@ -947,7 +932,7 @@ fn clone_instr_for_inline(inst: Instruction, prefix: String, renames: List<Const
         let t_elems: List<Value> = instr_tensor_elements(inst)
         let mut new_t_elems: List<Value> = []
         let mut ti2: Int = 0
-        for _ in 0..100:
+        while true:
             if ti2 >= len(t_elems): break
             new_t_elems.push(rename_value(t_elems[ti2], prefix, renames))
             ti2 = ti2 + 1
@@ -976,7 +961,7 @@ fn clone_instr_for_inline(inst: Instruction, prefix: String, renames: List<Const
         let pairs: List<KVPair> = instr_map_pairs(inst)
         let mut new_pairs: List<KVPair> = []
         let mut mi2: Int = 0
-        for _ in 0..100:
+        while true:
             if mi2 >= len(pairs): break
             new_pairs.push(new KVPair { key: rename_value(pairs[mi2].key, prefix, renames), val: rename_value(pairs[mi2].val, prefix, renames) })
             mi2 = mi2 + 1
@@ -989,7 +974,7 @@ fn clone_instr_for_inline(inst: Instruction, prefix: String, renames: List<Const
         let payload: List<Value> = instr_enum_payload(inst)
         let mut new_payload: List<Value> = []
         let mut epi2: Int = 0
-        for _ in 0..100:
+        while true:
             if epi2 >= len(payload): break
             new_payload.push(rename_value(payload[epi2], prefix, renames))
             epi2 = epi2 + 1
@@ -1050,7 +1035,7 @@ fn clone_instr_for_inline(inst: Instruction, prefix: String, renames: List<Const
         let parts: List<Value> = instr_concat_parts(inst)
         let mut new_parts: List<Value> = []
         let mut ci2: Int = 0
-        for _ in 0..100:
+        while true:
             if ci2 >= len(parts): break
             new_parts.push(rename_value(parts[ci2], prefix, renames))
             ci2 = ci2 + 1
@@ -1063,82 +1048,11 @@ fn clone_instr_for_inline(inst: Instruction, prefix: String, renames: List<Const
         let entries: List<PhiEntry> = instr_phi_entries(inst)
         let mut new_entries: List<PhiEntry> = []
         let mut pi4: Int = 0
-        for _ in 0..100:
+        while true:
             if pi4 >= len(entries): break
             new_entries.push(new PhiEntry { block_label: prefix + entries[pi4].block_label, val: rename_value(entries[pi4].val, prefix, renames) })
             pi4 = pi4 + 1
         result.push(Instruction::Phi(new_dest, new_entries))
-        return result
-
-    // AgentSpawn — dest + type + list of Value
-    if ik == "agent_spawn":
-        let new_dest: Value = rename_value(instr_dest(inst), prefix, renames)
-        let a_args: List<Value> = instr_agent_args(inst)
-        let mut new_a_args: List<Value> = []
-        let mut ai2: Int = 0
-        for _ in 0..100:
-            if ai2 >= len(a_args): break
-            new_a_args.push(rename_value(a_args[ai2], prefix, renames))
-            ai2 = ai2 + 1
-        result.push(Instruction::AgentSpawn(new_dest, instr_agent_type(inst), new_a_args))
-        return result
-
-    // AgentSend — no dest (void): agent + channel + val
-    if ik == "agent_send":
-        let new_agent: Value = rename_value(instr_agentsend_agent(inst), prefix, renames)
-        let new_val: Value = rename_value(instr_agentsend_val(inst), prefix, renames)
-        result.push(Instruction::AgentSend(new_agent, instr_agentsend_channel(inst), new_val))
-        return result
-
-    // AgentSync — dest + agent + channel
-    if ik == "agent_sync":
-        let new_dest: Value = rename_value(instr_dest(inst), prefix, renames)
-        let new_agent: Value = rename_value(instr_agentsync_agent(inst), prefix, renames)
-        result.push(Instruction::AgentSync(new_dest, new_agent, instr_agentsync_channel(inst)))
-        return result
-
-    // SignalInit — dest + type + val
-    if ik == "signal_init":
-        let new_dest: Value = rename_value(instr_dest(inst), prefix, renames)
-        let new_val: Value = rename_value(instr_signal_val(inst), prefix, renames)
-        result.push(Instruction::SignalInit(new_dest, instr_signal_type(inst), new_val))
-        return result
-
-    // SignalComputed — rename the captures, keeping the helper symbol.
-    if ik == "signal_computed":
-        let deps: List<Value> = instr_signal_deps(inst)
-        let mut renamed: List<Value> = []
-        for di in 0..len(deps):
-            renamed.push(rename_value(deps[di], prefix, renames))
-        result.push(Instruction::SignalComputed(rename_value(instr_dest(inst), prefix, renames), instr_signal_helper(inst), renamed))
-        return result
-
-    // SignalGet — dest + sig
-    if ik == "signal_get":
-        let new_dest: Value = rename_value(instr_dest(inst), prefix, renames)
-        let new_sig: Value = rename_value(instr_signalget_sig(inst), prefix, renames)
-        result.push(Instruction::SignalGet(new_dest, new_sig))
-        return result
-
-    // SignalSet — no dest (void): sig + val
-    if ik == "signal_set":
-        let new_sig: Value = rename_value(instr_signalset_sig(inst), prefix, renames)
-        let new_val: Value = rename_value(instr_signalset_val(inst), prefix, renames)
-        result.push(Instruction::SignalSet(new_sig, new_val))
-        return result
-
-    // StreamOp — dest + kind + source + list of Value
-    if ik == "stream_op":
-        let new_dest: Value = rename_value(instr_dest(inst), prefix, renames)
-        let new_src: Value = rename_value(instr_streamop_source(inst), prefix, renames)
-        let s_args: List<Value> = instr_streamop_args(inst)
-        let mut new_s_args: List<Value> = []
-        let mut si2: Int = 0
-        for _ in 0..100:
-            if si2 >= len(s_args): break
-            new_s_args.push(rename_value(s_args[si2], prefix, renames))
-            si2 = si2 + 1
-        result.push(Instruction::StreamOp(new_dest, instr_streamop_kind(inst), new_src, new_s_args))
         return result
 
     // Jump — rename block label
@@ -1187,7 +1101,7 @@ fn rename_phi_pred(inst: Instruction, old_label: String, new_label: String) -> I
     let mut new_entries: List<PhiEntry> = []
     let mut changed: Bool = false
     let mut i: Int = 0
-    for _ in 0..100:
+    while true:
         if i >= len(entries): break
         if entries[i].block_label == old_label:
             new_entries.push(new PhiEntry { block_label: new_label, val: entries[i].val })
@@ -1208,7 +1122,7 @@ fn inline_small_functions(f: MIRFunction, lookup: List<FnLookupEntry>) -> MIRFun
     // Find eligible callees
     let mut eligible: List<String> = []
     let mut ci: Int = 0
-    for _ in 0..1000:
+    while true:
         if ci >= len(call_counts): break
         let cc: CallCount = call_counts[ci]
         let callee_opt: Option<MIRFunction> = find_fn_by_name(lookup, cc.name)
@@ -1222,11 +1136,11 @@ fn inline_small_functions(f: MIRFunction, lookup: List<FnLookupEntry>) -> MIRFun
 
     // Find first eligible call site and inline it
     let mut bi: Int = 0
-    for _ in 0..5000:
+    while true:
         if bi >= len(f.blocks): return f
         let bb: BasicBlock = f.blocks[bi]
         let mut ii: Int = 0
-        for _ in 0..10000:
+        while true:
             if ii >= len(bb.instructions): break
             let inst: Instruction = bb.instructions[ii]
             if instr_kind(inst) == "call":
@@ -1240,7 +1154,7 @@ fn inline_small_functions(f: MIRFunction, lookup: List<FnLookupEntry>) -> MIRFun
                         Some(callee) =>:
                             // Safety: skip if arg count != param count (name collision)
                             let call_args_pre: List<Value> = instr_call_args(inst)
-                            if len(call_args_pre) == len(callee.params):
+                            if len(call_args_pre) != len(callee.params): return f
 
                             // Use block index + instruction index for unique prefix
                             let prefix: String = "_inl" + toString(bi) + "_" + toString(ii) + "_"
@@ -1250,7 +1164,7 @@ fn inline_small_functions(f: MIRFunction, lookup: List<FnLookupEntry>) -> MIRFun
                             let mut renames: List<ConstEntry> = []
                             let call_args: List<Value> = call_args_pre
                             let mut pi2: Int = 0
-                            for _ in 0..100:
+                            while true:
                                 if pi2 >= len(callee.params): break
                                 if pi2 < len(call_args):
                                     renames.push(new ConstEntry { name: "%" + callee.params[pi2].name, value: call_args[pi2].name, ty: call_args[pi2].ty })
@@ -1259,7 +1173,7 @@ fn inline_small_functions(f: MIRFunction, lookup: List<FnLookupEntry>) -> MIRFun
                             // Split: pre-call instructions
                             let mut pre_insts: List<Instruction> = []
                             let mut ki: Int = 0
-                            for _ in 0..10000:
+                            while true:
                                 if ki >= ii: break
                                 pre_insts.push(bb.instructions[ki])
                                 ki = ki + 1
@@ -1271,11 +1185,11 @@ fn inline_small_functions(f: MIRFunction, lookup: List<FnLookupEntry>) -> MIRFun
                             // Clone callee block
                             let mut cloned_insts: List<Instruction> = []
                             let mut cli: Int = 0
-                            for _ in 0..10000:
+                            while true:
                                 if cli >= len(callee.blocks[0].instructions): break
                                 let cloned: List<Instruction> = clone_instr_for_inline(callee.blocks[0].instructions[cli], prefix, renames, merge_label)
                                 let mut cj: Int = 0
-                                for _ in 0..10:
+                                while true:
                                     if cj >= len(cloned): break
                                     cloned_insts.push(cloned[cj])
                                     cj = cj + 1
@@ -1296,7 +1210,7 @@ fn inline_small_functions(f: MIRFunction, lookup: List<FnLookupEntry>) -> MIRFun
                                 let ret_val: Value = new Value { name: "%" + prefix + "retval", ty: call_dest.ty }
                                 post_insts.push(Instruction::Copy(fresh_dest, ret_val))
                             let mut pi3: Int = ii + 1
-                            for _ in 0..10000:
+                            while true:
                                 if pi3 >= len(bb.instructions): break
                                 if do_rename:
                                     post_insts.push(replace_uses_in_instr(bb.instructions[pi3], call_dest.name, fresh_dest_name))
@@ -1316,12 +1230,12 @@ fn inline_small_functions(f: MIRFunction, lookup: List<FnLookupEntry>) -> MIRFun
                             // and fix PHI predecessors (bb.label → merge_label)
                             let orig_label: String = bb.label
                             let mut ri: Int = bi + 1
-                            for _ in 0..5000:
+                            while true:
                                 if ri >= len(f.blocks): break
                                 let rbb: BasicBlock = f.blocks[ri]
                                 let mut renamed_instrs: List<Instruction> = []
                                 let mut rii: Int = 0
-                                for _ in 0..10000:
+                                while true:
                                     if rii >= len(rbb.instructions): break
                                     let mut rinst: Instruction = rbb.instructions[rii]
                                     if do_rename:
@@ -1334,12 +1248,12 @@ fn inline_small_functions(f: MIRFunction, lookup: List<FnLookupEntry>) -> MIRFun
                             // Prepend blocks before current
                             let mut final_blocks: List<BasicBlock> = []
                             let mut fi: Int = 0
-                            for _ in 0..5000:
+                            while true:
                                 if fi >= bi: break
                                 final_blocks.push(f.blocks[fi])
                                 fi = fi + 1
                             let mut ni: Int = 0
-                            for _ in 0..5000:
+                            while true:
                                 if ni >= len(new_blocks): break
                                 final_blocks.push(new_blocks[ni])
                                 ni = ni + 1
@@ -1406,11 +1320,11 @@ fn is_loop_invariant(inst: Instruction, loop_body: List<String>, loop_defs: List
 fn collect_loop_defs(f: MIRFunction, loop_body: List<String>) -> List<String>:
     let mut defs: List<String> = []
     let mut bi: Int = 0
-    for _ in 0..5000:
+    while true:
         if bi >= len(f.blocks): break
         if is_in_list(f.blocks[bi].label, loop_body):
             let mut ii: Int = 0
-            for _ in 0..10000:
+            while true:
                 if ii >= len(f.blocks[bi].instructions): break
                 let inst: Instruction = f.blocks[bi].instructions[ii]
                 let dest: Value = instr_dest(inst)
@@ -1424,7 +1338,7 @@ fn collect_loop_defs(f: MIRFunction, loop_body: List<String>) -> List<String>:
 // Find the index of a block label that appears before position `before_idx`
 fn find_earlier_block(blocks: List<BasicBlock>, label: String, before_idx: Int) -> Int:
     let mut i: Int = 0
-    for _ in 0..5000:
+    while true:
         if i >= before_idx: return -1
         if blocks[i].label == label: return i
         i = i + 1
@@ -1435,10 +1349,10 @@ fn find_earlier_block(blocks: List<BasicBlock>, label: String, before_idx: Int) 
 // Returns -1 if none found
 fn find_invariant_in_loop(f: MIRFunction, header_idx: Int, back_idx: Int, loop_body: List<String>, loop_defs: List<String>) -> Int:
     let mut lbi: Int = header_idx + 1
-    for _ in 0..5000:
+    while true:
         if lbi > back_idx: return -1
         let mut lii: Int = 0
-        for _ in 0..10000:
+        while true:
             if lii >= len(f.blocks[lbi].instructions): break
             let linst: Instruction = f.blocks[lbi].instructions[lii]
             if is_loop_invariant(linst, loop_body, loop_defs):
@@ -1455,7 +1369,7 @@ fn hoist_instruction(f: MIRFunction, header_idx: Int, src_block_idx: Int, src_in
     // Remove from source block
     let mut src_instrs: List<Instruction> = []
     let mut ri: Int = 0
-    for _ in 0..10000:
+    while true:
         if ri >= len(f.blocks[src_block_idx].instructions): break
         if ri != src_inst_idx:
             src_instrs.push(f.blocks[src_block_idx].instructions[ri])
@@ -1465,7 +1379,7 @@ fn hoist_instruction(f: MIRFunction, header_idx: Int, src_block_idx: Int, src_in
     let mut hdr_instrs: List<Instruction> = []
     let insert_pos: Int = len(header_bb.instructions) - 1
     let mut hi2: Int = 0
-    for _ in 0..10000:
+    while true:
         if hi2 >= len(header_bb.instructions): break
         if hi2 == insert_pos:
             hdr_instrs.push(hoisted)
@@ -1474,7 +1388,7 @@ fn hoist_instruction(f: MIRFunction, header_idx: Int, src_block_idx: Int, src_in
     // Rebuild blocks
     let mut new_blocks: List<BasicBlock> = []
     let mut nbi: Int = 0
-    for _ in 0..5000:
+    while true:
         if nbi >= len(f.blocks): break
         if nbi == header_idx:
             new_blocks.push(new BasicBlock { label: header_bb.label, instructions: hdr_instrs })
@@ -1488,19 +1402,19 @@ fn hoist_instruction(f: MIRFunction, header_idx: Int, src_block_idx: Int, src_in
 // Simple LICM: find back edges, identify loop-invariant instructions, hoist to header
 fn licm_function(f: MIRFunction) -> MIRFunction:
     let mut bi: Int = 0
-    for _ in 0..5000:
+    while true:
         if bi >= len(f.blocks): return f
         let bb: BasicBlock = f.blocks[bi]
         let succs: List<String> = block_successors(bb)
         let mut s_idx: Int = 0
-        for _ in 0..10:
+        while true:
             if s_idx >= len(succs): break
             let header_idx: Int = find_earlier_block(f.blocks, succs[s_idx], bi)
             if header_idx >= 0:
                 // Found a back edge: bi → header_idx
                 let mut loop_body: List<String> = []
                 let mut li: Int = header_idx
-                for _ in 0..5000:
+                while true:
                     if li > bi: break
                     loop_body.push(f.blocks[li].label)
                     li = li + 1
@@ -1537,10 +1451,10 @@ fn is_alloc_instruction(inst: Instruction) -> Bool:
 // Check if a value name is used in ways that cause it to escape
 fn check_escape(f: MIRFunction, alloc_name: String) -> Bool:
     let mut bi: Int = 0
-    for _ in 0..5000:
+    while true:
         if bi >= len(f.blocks): break
         let mut ii: Int = 0
-        for _ in 0..10000:
+        while true:
             if ii >= len(f.blocks[bi].instructions): break
             let inst: Instruction = f.blocks[bi].instructions[ii]
             let ik: String = instr_kind(inst)
@@ -1561,13 +1475,10 @@ fn check_escape(f: MIRFunction, alloc_name: String) -> Bool:
             if ik == "call":
                 let args: List<Value> = instr_call_args(inst)
                 let mut ai: Int = 0
-                for _ in 0..100:
+                while true:
                     if ai >= len(args): break
                     if args[ai].name == alloc_name: return true
                     ai = ai + 1
-            // Agent send — escapes
-            if ik == "agent_send":
-                if instr_agentsend_val(inst).name == alloc_name: return true
             ii = ii + 1
         bi = bi + 1
     return false
@@ -1587,10 +1498,10 @@ fn escape_analysis_function(f: MIRFunction) -> MIRFunction:
     // Find all allocation sites
     let mut alloc_names: List<String> = []
     let mut bi: Int = 0
-    for _ in 0..5000:
+    while true:
         if bi >= len(f.blocks): break
         let mut ii: Int = 0
-        for _ in 0..10000:
+        while true:
             if ii >= len(f.blocks[bi].instructions): break
             let inst: Instruction = f.blocks[bi].instructions[ii]
             if is_alloc_instruction(inst):
@@ -1604,7 +1515,7 @@ fn escape_analysis_function(f: MIRFunction) -> MIRFunction:
     // Run escape analysis for each allocation
     let mut non_escaping: Int = 0
     let mut ai: Int = 0
-    for _ in 0..10000:
+    while true:
         if ai >= len(alloc_names): break
         let escapes: Bool = check_escape(f, alloc_names[ai])
         if escapes == false:
@@ -1650,13 +1561,13 @@ fn sb_reads_name(inst: Instruction, name: String) -> Bool:
         return false
     return true
 
-fn sb_add(inst: Instruction) -> Bool:
-    if instr_kind(inst) != "binop": return false
-    if instr_binop_lhs(inst).ty.kind != TK_STRING(): return false
-    if instr_binop_rhs(inst).ty.kind != TK_STRING(): return false
-    match instr_binop_op(inst):
-        Add => return true
-        _ => return false
+// `s = s + piece` on a local string, as the lowerer writes it.
+fn sb_append_to(inst: Instruction, acc: Value) -> Bool:
+    if instr_kind(inst) != "call" || instr_call_fn(inst) != "push": return false
+    let args: List<Value> = instr_call_args(inst)
+    return len(args) == 2 && args[0].name == acc.name && args[1].name != acc.name
+
+fn sb_load_of(inst: Instruction, acc: Value) -> Bool = instr_kind(inst) == "load" && instr_load_ptr(inst).name == acc.name
 
 // Return newly allocated lists directly or as direct struct fields. Bootstrap
 // drop glue recognizes these transfers; it does not yet follow lists nested
@@ -1669,7 +1580,7 @@ fn sb_args_two(a: Value, b: Value) -> List<Value>:
     let args: List<Value> = [a, b]
     return args
 
-fn sb_rewrite_block(bb: BasicBlock, bi: Int, add_idx: Int, load_idx: Int, acc: Value) -> BasicBlock:
+fn sb_rewrite_block(bb: BasicBlock, bi: Int, acc: Value) -> BasicBlock:
     let sb: Value = new_value("%__mn_sbc.builder", new_mir_type("Ptr", TK_PTR()))
     let seed: Value = new_value("%__mn_sbc.seed", mir_string())
     let done: Value = new_value("%__mn_sbc.done", mir_string())
@@ -1679,30 +1590,34 @@ fn sb_rewrite_block(bb: BasicBlock, bi: Int, add_idx: Int, load_idx: Int, acc: V
         instrs.push(Instruction::Call(done, "__mn_sb_finish", sb_args_one(sb)))
         instrs.push(Instruction::Store(acc, done))
     for ii in 0..len(bb.instructions):
+        let inst: Instruction = bb.instructions[ii]
         if bi == 0 && ii == len(bb.instructions) - 1:
             instrs.push(Instruction::Call(sb, "__mn_sb_new", sb_args_one(cap)))
             instrs.push(Instruction::Load(seed, acc))
             instrs.push(Instruction::Call(void_value(), "__mn_sb_append", sb_args_two(sb, seed)))
-        if bi == 2 && ii == add_idx:
-            let chunk: Value = instr_binop_rhs(bb.instructions[ii])
-            instrs.push(Instruction::Call(void_value(), "__mn_sb_append", sb_args_two(sb, chunk)))
-        else if bi == 2 && (ii == load_idx || ii == add_idx + 1):
+        if bi == 2 && sb_append_to(inst, acc):
+            let args: List<Value> = instr_call_args(inst)
+            instrs.push(Instruction::Call(void_value(), "__mn_sb_append", sb_args_two(sb, args[1])))
+        else if bi == 2 && sb_load_of(inst, acc):
             // The accumulator is materialized only at loop exit.
             let skipped: Int = 0
         else:
-            instrs.push(bb.instructions[ii])
+            instrs.push(inst)
     return new BasicBlock { label: bb.label, instructions: instrs }
 
-fn sb_rewrite_loop(f: MIRFunction, add_idx: Int, load_idx: Int, acc: Value) -> MIRFunction:
+fn sb_rewrite_loop(f: MIRFunction, acc: Value) -> MIRFunction:
     let mut blocks: List<BasicBlock> = []
     for bi in 0..4:
-        blocks.push(sb_rewrite_block(f.blocks[bi], bi, add_idx, load_idx, acc))
+        blocks.push(sb_rewrite_block(f.blocks[bi], bi, acc))
     return new MIRFunction { name: f.name, params: f.params, return_type: f.return_type, blocks: blocks, decorators: f.decorators, is_public: f.is_public }
 
-fn sb_safe_loop(f: MIRFunction, ai: Int, load_idx: Int, acc: Value) -> Bool:
-    let add: Instruction = f.blocks[2].instructions[ai]
-    let loaded: String = instr_binop_lhs(add).name
-    let result: String = instr_dest(add).name
+fn sb_name_is_read(f: MIRFunction, name: String) -> Bool:
+    for bi in 0..len(f.blocks):
+        for ii in 0..len(f.blocks[bi].instructions):
+            if sb_reads_name(f.blocks[bi].instructions[ii], name): return true
+    return false
+
+fn sb_safe_loop(f: MIRFunction, acc: Value) -> Bool:
     let mut local: Bool = false
     let mut seeded: Bool = false
     for bi in 0..4:
@@ -1717,27 +1632,18 @@ fn sb_safe_loop(f: MIRFunction, ai: Int, load_idx: Int, acc: Value) -> Bool:
                 if instr_alloca_type(inst).kind != TK_STRING(): return false
                 local = true
             // The slot cannot escape to a call that could observe its
-            // deliberately deferred write. Only direct loads/stores qualify.
-            if k == "load" && instr_load_ptr(inst).name == acc.name:
+            // deliberately deferred write. Only loads, stores and the
+            // appends that are being replaced qualify.
+            if sb_load_of(inst, acc):
                 if bi == 1: return false
-                if bi == 2 && ii != load_idx: return false
+                // The loop may not look at the string that it builds.
+                if bi == 2 && sb_name_is_read(f, instr_dest(inst).name): return false
             else if k == "store" && instr_store_ptr(inst).name == acc.name:
                 if instr_store_val(inst).name == acc.name: return false
                 if bi == 0 && local: seeded = true
-                if bi == 1: return false
-                if bi == 2 && ii != ai + 1: return false
+                if bi == 1 || bi == 2: return false
             else if sb_reads_name(inst, acc.name):
-                return false
-            // Removing these definitions requires their sole uses to be
-            // the concat and write-back being replaced.
-            if bi == 2 && ii == ai:
-                if instr_binop_rhs(inst).name == loaded || instr_binop_rhs(inst).name == result: return false
-            else if sb_reads_name(inst, loaded):
-                return false
-            if bi == 2 && ii == ai + 1:
-                if instr_store_ptr(inst).name == result: return false
-            else if sb_reads_name(inst, result):
-                return false
+                if bi != 2 || !sb_append_to(inst, acc): return false
     return local && seeded
 
 fn string_builder_function(f: MIRFunction) -> MIRFunction:
@@ -1746,7 +1652,7 @@ fn string_builder_function(f: MIRFunction) -> MIRFunction:
     let header: BasicBlock = f.blocks[1]
     let body: BasicBlock = f.blocks[2]
     let exit_bb: BasicBlock = f.blocks[3]
-    if len(entry.instructions) == 0 || len(header.instructions) == 0 || len(body.instructions) < 3 || len(exit_bb.instructions) == 0: return f
+    if len(entry.instructions) == 0 || len(header.instructions) == 0 || len(body.instructions) < 2 || len(exit_bb.instructions) == 0: return f
     let et: Instruction = entry.instructions[len(entry.instructions) - 1]
     let ht: Instruction = header.instructions[len(header.instructions) - 1]
     let bt: Instruction = body.instructions[len(body.instructions) - 1]
@@ -1755,41 +1661,35 @@ fn string_builder_function(f: MIRFunction) -> MIRFunction:
     if instr_branch_true(ht) != body.label || instr_branch_false(ht) != exit_bb.label: return f
     if instr_kind(exit_bb.instructions[len(exit_bb.instructions) - 1]) != "return": return f
 
-    for ai in 0..len(body.instructions) - 1:
-        let add: Instruction = body.instructions[ai]
-        let write: Instruction = body.instructions[ai + 1]
-        if sb_add(add) && instr_kind(write) == "store":
-            if instr_store_val(write).name != instr_dest(add).name: return f
-            let acc: Value = instr_store_ptr(write)
-            let loaded: String = instr_binop_lhs(add).name
-            if instr_binop_rhs(add).name == loaded: return f
-            let mut load_idx: Int = -1
-            for li in 0..ai:
-                let candidate: Instruction = body.instructions[li]
-                if instr_kind(candidate) == "load":
-                    if instr_load_ptr(candidate).name == acc.name && instr_dest(candidate).name == loaded:
-                        load_idx = li
-            if load_idx < 0: return f
-
-            if sb_safe_loop(f, ai, load_idx, acc): return sb_rewrite_loop(f, ai, load_idx, acc)
-            return f
+    for ai in 0..len(body.instructions):
+        let inst: Instruction = body.instructions[ai]
+        if instr_kind(inst) == "call" && instr_call_fn(inst) == "push":
+            let args: List<Value> = instr_call_args(inst)
+            if len(args) == 2 && args[1].ty.kind == TK_STRING():
+                if sb_append_to(inst, args[0]) && sb_safe_loop(f, args[0]): return sb_rewrite_loop(f, args[0])
     return f
 
 // ---------------------------------------------------------------------------
 // Public API: optimize a MIR module
 // ---------------------------------------------------------------------------
 
-pub fn optimize_mir(module: MIRModule) -> MIRModule:
+pub fn optimize_mir(module: MIRModule) -> MIRModule = optimize_mir_at(module, 2)
+
+// Level 0 leaves the module as lowered. Level 1 folds constants and drops
+// unreachable blocks. Levels 2 and 3 also inline small functions and build
+// strings in place.
+pub fn optimize_mir_at(module: MIRModule, level: Int) -> MIRModule:
+    if level <= 0: return module
     // Build function lookup table for inlining
     let mut lookup: List<FnLookupEntry> = []
     let mut li: Int = 0
-    for _ in 0..5000:
+    while true:
         if li >= len(module.functions): break
         lookup.push(new FnLookupEntry { name: module.functions[li].name, func: module.functions[li] })
         li = li + 1
     let mut new_fns: List<MIRFunction> = []
     let mut i: Int = 0
-    for _ in 0..5000:
+    while true:
         if i >= len(module.functions):
             return new MIRModule { name: module.name, functions: new_fns, structs: module.structs, enums: module.enums, extern_fns: module.extern_fns, agents: module.agents, pipes: module.pipes, imports: module.imports, trait_names: module.trait_names, consts: module.consts }
         let f: MIRFunction = module.functions[i]
@@ -1818,7 +1718,8 @@ pub fn optimize_mir(module: MIRModule) -> MIRModule:
         // register to a fresh prefixed name (%_inlN_M_dst) after inlining, and
         // renames all downstream uses in post-call and remaining blocks. The original
         // %tN name is never redefined. Python/self-hosted parity restored.
-        let f6: MIRFunction = inline_small_functions(f5, lookup)
+        let mut f6: MIRFunction = f5
+        if level >= 2: f6 = string_builder_function(inline_small_functions(f5, lookup))
         // Pass 6: LICM (v4.97.0) — STILL DISABLED
         // v4.111.0: disabled — block_successors crash.
         // v4.152.0: crash GONE. 3 golden regressions (05_for_loop, 21_list_ops,
@@ -1829,12 +1730,11 @@ pub fn optimize_mir(module: MIRModule) -> MIRModule:
         //   call without a fixpoint loop, and the interaction with downstream
         //   passes creates patterns that duplicate defs. Needs proper preheader
         //   insertion + fixpoint to be safe. Li.1 remains OPEN for v5.2.
-        let f7: MIRFunction = f6
         // Escape analysis currently returns its input unchanged: no allocation
         // decision consumes the computed escape set. Avoid scanning every
         // function once per allocation until codegen can use that information.
         // Structs already emit as SSA aggregates / stack storage. Heap-backed
         // containers still require alias- and lifetime-aware promotion.
-        new_fns.push(string_builder_function(f7))
+        new_fns.push(f6)
         i = i + 1
     return module

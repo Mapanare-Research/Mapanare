@@ -22,6 +22,7 @@ ALL_MODULES = [
     "lower_state.mn",
     "lower.mn",
     "emit_llvm_ir.mn",
+    "ownership.mn",
     "emit_llvm.mn",
     "main.mn",
 ]
@@ -105,6 +106,7 @@ class TestSelfModuleResolution:
             "lower_state",
             "lower",
             "emit_llvm_ir",
+            "ownership",
             "emit_llvm",
         ],
     )

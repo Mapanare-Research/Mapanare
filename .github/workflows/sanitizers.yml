@@ -136,8 +136,8 @@ jobs:
       # mnc-stage1 itself; this one instruments the binary mnc-stage1
       # produced). Suppressions live in scripts/asan_leak_suppressions.txt;
       # the baseline lives in docs/roadmap/v5/v5.4.2/baseline/
-      # asan-leak-baseline.tsv. check_leak_summary.py fails CI on any
-      # regression (new leak, worsened count, or RUN_FAIL).
+      # asan-leak-baseline.tsv. check_leak_summary.py fails CI on a new or
+      # worse leak and on any golden that was not run to completion.
       - name: Build mnc-stage1 (normal) + runtime
         run: |
           make build-rt

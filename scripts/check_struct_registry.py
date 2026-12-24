@@ -1,41 +1,36 @@
 #!/usr/bin/env python3
-"""scripts/check_struct_registry.py — Reg.1 CI gate (v4.143.0).
+"""Check the native compiler's field layout of its own structs.
 
-Cross-checks ``mapanare/self/emit_llvm.mn::build_internal_struct_list`` against
-the live struct definitions in the self-hosted ``mapanare/self/*.mn`` modules.
+Every ``struct Name`` in ``mapanare/self/*.mn`` is compared with the
+``%struct.Name = type { ... }`` definition that the built compiler emits for the
+same source: same number of fields, same order, same types.
 
 Background
 ----------
-``build_internal_struct_list`` and ``register_all_internal_structs`` in
-``mapanare/self/emit_llvm.mn`` hand-maintain ``make_entry`` / ``register_internal_struct``
-calls naming each internal struct's field names in order. The self-hosted
-emitter consults this list to generate ``insertvalue`` / ``extractvalue`` GEP
-indices for struct field access.
+The emitter used to keep a table of field names by hand
+(``build_internal_struct_list``). The table went stale between v4.132.0 and
+v4.142.0 and miscompiled about half of the emitter's own data flow. Two
+generations agreed with each other because both were wrong in the same way, so
+the fixed-point check did not see it.
 
-Ge.1 (v4.132.0 → v4.142.0) was in large part caused by this list drifting
-from the actual struct definitions — ``MIRModule`` was missing the
-``consts`` field; ``LowerState`` missed five fields; ``MatchBuildResult``,
-``VarInfo``, ``StructFieldInfo``, ``EnumVariantNames``, ``LambdaEntry``,
-``ImplEntry``, ``AgentInfo`` all had wrong or stale field names — which
-silently miscompiled ~half the self-hosted emitter's internal data flow for
-months without any byte-identity check catching it (both stage2 and stage3
-miscompiled the same way).
+Field order now comes from MIR metadata and the table is gone. A check of the
+table alone would pass by looking at nothing. This script therefore needs a
+compiler, and fails when it compares no structs. If the hand-written tables come
+back they are checked too.
 
-This gate reads every ``struct Name { field: Type, ... }`` definition in
-``mapanare/self/*.mn`` (skipping the concatenated ``mnc_all.mn``) and
-compares its field-name list against the registry hand-maintained in
-``build_internal_struct_list`` and ``register_all_internal_structs``.
+A type definition cannot show two fields of one type trading places.
+``tests/self_hosted/test_struct_field_layout.py`` runs a program for that.
 
-Any divergence fails the gate with a named per-struct report. The fix is
-either to update the registry or to justify the omission with an inline
-comment (``// registry:omit — <reason>``).
+    python3 scripts/check_struct_registry.py [--compiler mnc] [--self-dir DIR]
 
-Exit 0 on clean, 1 on drift.
+Exit 0 when every struct agrees, 1 on drift, 2 when nothing could be checked.
 """
 
 from __future__ import annotations
 
+import argparse
 import re
+import subprocess
 import sys
 from pathlib import Path
 
@@ -50,7 +45,7 @@ STRUCT_HEADER_RE = re.compile(r"^(\s*)(?:pub\s+)?struct\s+([A-Z][A-Za-z0-9_]*)\s
 # Matches a struct field: ``field_name: TypeExpr`` (with optional ``mut``,
 # optional trailing comma). Stops at the first token that isn't a valid
 # field identifier, which handles embedded nested structs safely.
-FIELD_RE = re.compile(r"^\s*(?:mut\s+)?([a-zA-Z_][a-zA-Z0-9_]*)\s*:")
+FIELD_RE = re.compile(r"^\s*(?:mut\s+)?([a-zA-Z_][a-zA-Z0-9_]*)\s*:\s*([^/]*)")
 
 # Matches ``list.push(make_entry("Name", ["field", ...]))``.
 MAKE_ENTRY_RE = re.compile(
@@ -79,7 +74,12 @@ REGISTRY_OMIT = {"StringBuilder", "MessagePart"}
 
 
 def parse_struct_defs(path: Path) -> dict[str, list[str]]:
-    """Return a ``{struct_name: [field_names]}`` map for ``path``.
+    """Return a ``{struct_name: [field_names]}`` map for ``path``."""
+    return {name: [f for f, _ in fields] for name, fields in parse_typed_structs(path).items()}
+
+
+def parse_typed_structs(path: Path) -> dict[str, list[tuple[str, str]]]:
+    """Return ``{struct_name: [(field_name, type_text)]}`` for ``path``.
 
     Handles both brace-form ``struct Name { ... }`` and colon-form
     ``struct Name:`` with indented body (v5.14.0 Te.1). For colon-form,
@@ -89,7 +89,7 @@ def parse_struct_defs(path: Path) -> dict[str, list[str]]:
     """
     text = path.read_text(encoding="utf-8")
     lines = text.splitlines()
-    out: dict[str, list[str]] = {}
+    out: dict[str, list[tuple[str, str]]] = {}
     i = 0
     while i < len(lines):
         m = STRUCT_HEADER_RE.match(lines[i])
@@ -107,7 +107,7 @@ def parse_struct_defs(path: Path) -> dict[str, list[str]]:
         if i > 0 and "registry:omit" in lines[i - 1]:
             i += 1
             continue
-        fields: list[str] = []
+        fields: list[tuple[str, str]] = []
         j = i + 1
         if delim == "{":
             # Brace-form: track brace depth; nested ``{ ... }`` in default
@@ -124,7 +124,7 @@ def parse_struct_defs(path: Path) -> dict[str, list[str]]:
                     break
                 field_m = FIELD_RE.match(line)
                 if field_m:
-                    fields.append(field_m.group(1))
+                    fields.append((field_m.group(1), field_m.group(2).strip().rstrip(",")))
                 j += 1
         else:
             # Colon-form: body terminates at first non-blank, non-comment
@@ -140,10 +140,11 @@ def parse_struct_defs(path: Path) -> dict[str, list[str]]:
                     break
                 field_m = FIELD_RE.match(line)
                 if field_m:
-                    fields.append(field_m.group(1))
+                    fields.append((field_m.group(1), field_m.group(2).strip().rstrip(",")))
                 j += 1
         out[name] = fields
-        i = j + 1
+        # A colon-form body ends on the next declaration, so look at that line again.
+        i = j + 1 if delim == "{" else j
     return out
 
 
@@ -178,25 +179,112 @@ def diff_fields(expected: list[str], actual: list[str]) -> list[str]:
     return diffs
 
 
+SCALARS = {
+    "Int": "i64",
+    "Float": "double",
+    "Bool": "i1",
+    "String": "{ptr, i64}",
+}
+GENERICS = {
+    "List": "{ptr, i64, i64, i64, i64}",
+    "Option": "{i1, ptr}",
+    "Map": "ptr",
+}
+ENUM_RE = re.compile(r"^\s*(?:pub\s+)?enum\s+([A-Z][A-Za-z0-9_]*)", re.MULTILINE)
+EMITTED_RE = re.compile(r"^%struct\.([A-Za-z0-9_]+) = type \{(.*)\}\s*$", re.MULTILINE)
+
+
+def split_types(body: str) -> list[str]:
+    """Split ``i64, {ptr, i64}`` at its outer commas."""
+    parts, depth, start = [], 0, 0
+    for at, char in enumerate(body):
+        depth += (char in "{[<(") - (char in "}]>)")
+        if char == "," and depth == 0:
+            parts.append(body[start:at].strip())
+            start = at + 1
+    parts.append(body[start:].strip())
+    return [part for part in parts if part]
+
+
+def expected_type(source_type: str, structs: set[str], enums: set[str]) -> str | None:
+    """Return the LLVM type of a field, or None if this script does not know it."""
+    head = source_type.split("<")[0].strip()
+    if source_type in SCALARS:
+        return SCALARS[source_type]
+    if head in GENERICS and "<" in source_type:
+        return GENERICS[head]
+    if source_type in structs:
+        return f"%struct.{source_type}"
+    if source_type in enums:
+        return f"%enum.{source_type}"
+    return None
+
+
+def check_layout(
+    source: dict[str, list[tuple[str, str]]], enums: set[str], module: str
+) -> list[str]:
+    """Compare declared fields with the emitted definitions. Report every struct at fault."""
+    problems: list[str] = []
+    emitted: dict[str, list[str]] = {}
+    for match in EMITTED_RE.finditer(module):
+        if match[1] in emitted:
+            problems.append(f"{match[1]}: defined twice in the emitted module")
+        emitted[match[1]] = split_types(match[2])
+    for name in sorted(set(emitted) - set(source)):
+        problems.append(f"{name}: emitted, but no source struct has this name")
+    for name, fields in source.items():
+        if name not in emitted:
+            problems.append(f"{name}: declared in the source, missing from the emitted module")
+            continue
+        actual = emitted[name]
+        if len(actual) != len(fields):
+            problems.append(f"{name}: {len(fields)} fields declared, {len(actual)} emitted")
+            continue
+        for at, ((field, text), got) in enumerate(zip(fields, actual)):
+            want = expected_type(text, set(source), enums)
+            if want is None:
+                problems.append(f"{name}.{field}: no known layout for type {text!r}")
+            elif want != got:
+                problems.append(f"{name}.{field} (field {at}, {text}): want {want}, emitted {got}")
+    return problems
+
+
+def emit_module(compiler: Path, self_dir: Path) -> str:
+    """Have the built compiler emit its own source."""
+    source = self_dir / "mnc_all.mn"
+    result = subprocess.run(
+        [str(compiler), "emit-llvm", str(source)], capture_output=True, timeout=120
+    )
+    if result.returncode or not result.stdout:
+        detail = result.stderr.decode(errors="replace").strip()[:400]
+        raise RuntimeError(f"{compiler} could not compile {source}: {detail}")
+    return result.stdout.decode()
+
+
 def main(argv: list[str]) -> int:
-    if not SELF_DIR.exists():
-        print(f"error: {SELF_DIR} does not exist", file=sys.stderr)
+    parser = argparse.ArgumentParser(description="Check the native layout of compiler structs.")
+    parser.add_argument("--self-dir", type=Path, default=SELF_DIR)
+    parser.add_argument("--compiler", type=Path, help="default: mnc-stage1 in --self-dir")
+    parser.add_argument("--module", type=Path, help="read this LLVM module, run no compiler")
+    options = parser.parse_args(argv[1:])
+    self_dir = options.self_dir
+    if not self_dir.exists():
+        print(f"error: {self_dir} does not exist", file=sys.stderr)
         return 2
 
     # Collect all struct defs across the modular self-hosted sources.
     all_structs: dict[str, tuple[Path, list[str]]] = {}
-    for mn in sorted(SELF_DIR.glob("*.mn")):
+    for mn in sorted(self_dir.glob("*.mn")):
         if mn.name in SKIP_FILES:
             continue
-        defs = parse_struct_defs(mn)
-        for name, fields in defs.items():
+        for name, fields in parse_struct_defs(mn).items():
             if name in REGISTRY_OMIT:
                 continue
             # The first-wins rule matches Mapanare's concat+compile semantics.
             if name not in all_structs:
                 all_structs[name] = (mn, fields)
 
-    registry_path = SELF_DIR / "emit_llvm.mn"
+    registry_path = self_dir / "emit_llvm.mn"
     if not registry_path.exists():
         print(f"error: {registry_path} does not exist", file=sys.stderr)
         return 2
@@ -232,29 +320,50 @@ def main(argv: list[str]) -> int:
                 f"in build_internal_struct_list vs register_all_internal_structs"
             )
 
-    # Summary / gate.
-    checked_make = len(make_map)
-    checked_reg = len(reg_map)
-    checked_defs = len(all_structs)
-
-    if violations:
-        for line in violations:
-            print(line)
+    # Rule 3: the definitions the compiler emits must match the source.
+    whole = self_dir / "mnc_all.mn"
+    if not whole.exists():
+        print(f"error: {whole} does not exist. Run scripts/concat_self.py", file=sys.stderr)
+        return 2
+    source = parse_typed_structs(whole)
+    if options.module:
+        module = options.module.read_text(encoding="utf-8")
+    else:
+        compiler = options.compiler or self_dir / "mnc-stage1"
+        if not compiler.exists():
+            print(
+                f"error: nothing checked, {compiler} does not exist. "
+                "Run python scripts/build_stage1.py first",
+                file=sys.stderr,
+            )
+            return 2
+        try:
+            module = emit_module(compiler, self_dir)
+        except (OSError, RuntimeError, subprocess.TimeoutExpired) as error:
+            print(f"error: nothing checked. {error}", file=sys.stderr)
+            return 2
+    if not source or not EMITTED_RE.search(module):
         print(
-            f"\ncheck_struct_registry: {len(violations)} violation(s). "
-            f"build_internal_struct_list / register_all_internal_structs must "
-            f"match the field order of each struct definition in "
-            f"mapanare/self/*.mn. To intentionally omit an internal struct, "
-            f"add ``// registry:omit`` on its header line or name it in "
-            f"REGISTRY_OMIT.",
+            (
+                f"error: nothing checked, {len(source)} source structs and no emitted ones"
+                if source
+                else f"error: nothing checked, no structs in {whole}"
+            ),
             file=sys.stderr,
         )
+        return 2
+    violations += check_layout(source, set(ENUM_RE.findall(whole.read_text("utf-8"))), module)
+
+    if violations:
+        print("\n".join(violations))
+        print(f"\ncheck_struct_registry: {len(violations)} violation(s)", file=sys.stderr)
         return 1
 
+    fields_checked = sum(len(fields) for fields in source.values())
+    legacy = f", {len(make_map) + len(reg_map)} legacy table entries" if make_map or reg_map else ""
     print(
-        f"check_struct_registry: clean "
-        f"({checked_make} make_entry / {checked_reg} register_internal_struct "
-        f"cross-checked against {checked_defs} source struct(s))"
+        f"check_struct_registry: clean ({len(source)} structs, "
+        f"{fields_checked} fields compared with emitted LLVM{legacy})"
     )
     return 0
 

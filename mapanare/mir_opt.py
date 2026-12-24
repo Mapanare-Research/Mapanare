@@ -13,7 +13,7 @@ Passes:
 - Unreachable block elimination: remove blocks with no predecessors
 - Branch simplification: constant conditions become Jump
 - Function inlining: small functions (< 20 instr, not recursive) inlined at call site
-- Stream fusion: fuse adjacent StreamOp instructions
+- Agent inlining: an agent spawned for one message becomes a direct call
 """
 
 from __future__ import annotations
@@ -52,19 +52,22 @@ from mapanare.mir import (
     ListInit,
     ListPush,
     MapInit,
+    MIRAgentInfo,
     MIRFunction,
     MIRLoop,
     MIRModule,
     MIRType,
+    Move,
     Phi,
     Return,
     SignalComputed,
+    StreamInit,
     StreamOp,
-    StreamOpKind,
     StructInit,
     Switch,
     UnaryOp,
     UnaryOpKind,
+    Unwrap,
     Value,
     WrapErr,
     WrapNone,
@@ -76,6 +79,7 @@ from mapanare.mir import (
     mir_string,
     mir_void,
 )
+from mapanare.param_writes import BY_REF, settle_parameter_writes
 from mapanare.types import TypeInfo, TypeKind
 
 # ---------------------------------------------------------------------------
@@ -109,7 +113,7 @@ class MIRPassStats:
     dead_fns_removed: int = 0
     unreachable_blocks_removed: int = 0
     branches_simplified: int = 0
-    streams_fused: int = 0
+    agents_inlined: int = 0
     functions_inlined: int = 0
     licm_hoisted: int = 0
     strength_reduced: int = 0
@@ -125,7 +129,7 @@ class MIRPassStats:
             + self.dead_fns_removed
             + self.unreachable_blocks_removed
             + self.branches_simplified
-            + self.streams_fused
+            + self.agents_inlined
             + self.functions_inlined
             + self.licm_hoisted
             + self.strength_reduced
@@ -141,6 +145,11 @@ class MIRPassStats:
 def _get_dest(inst: Instruction) -> Value | None:
     """Get the destination value of an instruction, if any."""
     return getattr(inst, "dest", None)
+
+
+def _is_float(value: Value, constant: object) -> bool:
+    """Whether the operand ``value``, which may have a known constant, is a float."""
+    return isinstance(constant, float) or value.ty.kind == TypeKind.FLOAT
 
 
 def _get_uses(inst: Instruction) -> list[Value]:
@@ -192,6 +201,8 @@ def _get_uses(inst: Instruction) -> list[Value]:
         uses.append(inst.agent)
     elif isinstance(inst, SignalComputed):
         uses.extend(inst.deps)
+    elif isinstance(inst, StreamInit):
+        uses.append(inst.source)
     elif isinstance(inst, StreamOp):
         uses.append(inst.source)
         uses.extend(inst.args)
@@ -290,6 +301,9 @@ def _replace_use(inst: Instruction, old_name: str, new_val: Value) -> bool:
         if inst.val.name == old_name:
             inst.val = new_val
             changed = True
+    elif isinstance(inst, Move) and inst.value.name == old_name:
+        inst.value = new_val
+        changed = True
     elif isinstance(inst, ListPush):
         if inst.list_val.name == old_name:
             inst.list_val = new_val
@@ -330,6 +344,9 @@ def _replace_use(inst: Instruction, old_name: str, new_val: Value) -> bool:
             if dep.name == old_name:
                 inst.deps[i] = new_val
                 changed = True
+    elif isinstance(inst, StreamInit) and inst.source.name == old_name:
+        inst.source = new_val
+        changed = True
     elif isinstance(inst, StreamOp):
         if inst.source.name == old_name:
             inst.source = new_val
@@ -468,8 +485,10 @@ def constant_folding(fn: MIRFunction, stats: MIRPassStats) -> bool:
                     continue
 
                 # --- Identity / annihilator rules (one operand constant) ---
+                # Only for integers: -0.0 + 0.0 is 0.0.
                 # x + 0 = x, 0 + x = x
-                if inst.op == BinOpKind.ADD:
+                whole = not (_is_float(inst.lhs, lv) or _is_float(inst.rhs, rv))
+                if inst.op == BinOpKind.ADD and whole:
                     if rv == 0 and isinstance(rv, (int, float)):
                         new_insts.append(Copy(dest=inst.dest, src=inst.lhs))
                         stats.constants_folded += 1
@@ -493,26 +512,14 @@ def constant_folding(fn: MIRFunction, stats: MIRPassStats) -> bool:
                         stats.constants_folded += 1
                         changed = True
                         continue
-                    # x * 0 = 0, 0 * x = 0
-                    if rv == 0 and isinstance(rv, (int, float)):
-                        tk = TypeKind.INT if isinstance(rv, int) else TypeKind.FLOAT
+                    # x * 0 = 0, 0 * x = 0. Not for floats, where x can be
+                    # negative, infinite or not a number.
+                    if whole and (rv == 0 or lv == 0):
                         new_insts.append(
                             Const(
                                 dest=inst.dest,
-                                ty=MIRType(TypeInfo(kind=tk)),
-                                value=type(rv)(0),
-                            )
-                        )
-                        stats.constants_folded += 1
-                        changed = True
-                        continue
-                    if lv == 0 and isinstance(lv, (int, float)):
-                        tk = TypeKind.INT if isinstance(lv, int) else TypeKind.FLOAT
-                        new_insts.append(
-                            Const(
-                                dest=inst.dest,
-                                ty=MIRType(TypeInfo(kind=tk)),
-                                value=type(lv)(0),
+                                ty=MIRType(TypeInfo(kind=TypeKind.INT)),
+                                value=0,
                             )
                         )
                         stats.constants_folded += 1
@@ -527,8 +534,12 @@ def constant_folding(fn: MIRFunction, stats: MIRPassStats) -> bool:
                         changed = True
                         continue
 
-                # x - x = 0 (same integer operand)
-                if inst.op == BinOpKind.SUB and inst.lhs.name == inst.rhs.name:
+                # x - x = 0, which an infinite or undefined float is not
+                if (
+                    inst.op == BinOpKind.SUB
+                    and inst.lhs.name == inst.rhs.name
+                    and inst.lhs.ty.kind == TypeKind.INT
+                ):
                     new_insts.append(Const(dest=inst.dest, ty=inst.dest.ty, value=0))
                     stats.constants_folded += 1
                     changed = True
@@ -624,6 +635,8 @@ def copy_propagation(fn: MIRFunction, stats: MIRPassStats) -> bool:
     # Exclude multiply-defined values and mutation targets
     def_counts: dict[str, int] = {param.name: 1 for param in fn.params}
     mutated_names: set[str] = set()
+    part_of: dict[str, str] = {}  # value -> what it was read out of
+    borrowed_names: set[str] = set()  # values that belong to an unknown variable
     copy_candidates: list[Copy] = []
     # A single definition inside a cycle may produce a new value on every
     # visit. A copy can preserve a value from an earlier visit.
@@ -654,15 +667,36 @@ def copy_propagation(fn: MIRFunction, stats: MIRPassStats) -> bool:
                 mutated_names.add(inst.obj.name)
             elif isinstance(inst, IndexSet):
                 mutated_names.add(inst.obj.name)
+            elif isinstance(inst, (Call, ClosureCall)):
+                mutated_names.update(inst.args[k].name for k in inst.writes)
+            elif isinstance(inst, (FieldGet, IndexGet)):
+                part_of[inst.dest.name] = inst.obj.name
+            elif isinstance(inst, (Phi, EnumPayload, Unwrap)):
+                borrowed_names.add(inst.dest.name)
+
+    def can_change(value: Value) -> bool:
+        """Whether the owner of ``value`` may change while a copy keeps it."""
+        if value.ty.kind in (TypeKind.INT, TypeKind.FLOAT, TypeKind.BOOL, TypeKind.CHAR):
+            return False
+        name = value.name
+        if name in borrowed_names:
+            return value.ty.kind in (TypeKind.LIST, TypeKind.STRUCT)
+        seen: set[str] = set()
+        while name in part_of and name not in seen:
+            seen.add(name)
+            name = part_of[name]
+        return bool(seen) and (name in mutated_names or def_counts.get(name, 0) > 1)
 
     copy_map: dict[str, Value] = {}
     for inst in copy_candidates:
         if (
-            def_counts.get(inst.dest.name, 0) <= 1
+            not (inst.share or inst.level)
+            and def_counts.get(inst.dest.name, 0) <= 1
             and def_counts.get(inst.src.name, 0) <= 1
             and inst.dest.name not in mutated_names
             and inst.src.name not in mutated_names
             and inst.src.name not in cyclic_defs
+            and not can_change(inst.src)
         ):
             copy_map[inst.dest.name] = inst.src
 
@@ -771,6 +805,16 @@ def dead_code_elimination(fn: MIRFunction, stats: MIRPassStats) -> bool:
         if not sweep_changed:
             break
         total_changed = True
+    if total_changed:
+        # A value that is gone has no owner left to record.
+        known = {f"%{p.name}" for p in fn.params}
+        known.update(d.name for bb in fn.blocks for i in bb.instructions if (d := _get_dest(i)))
+        for bb in fn.blocks:
+            bb.instructions = [
+                i
+                for i in bb.instructions
+                if not (isinstance(i, Move) and i.value.name not in known)
+            ]
     return total_changed
 
 
@@ -1058,63 +1102,61 @@ def branch_simplification(fn: MIRFunction, stats: MIRPassStats) -> bool:
 
 
 # ---------------------------------------------------------------------------
-# Pass 9: Stream Fusion
+# Pass 8: Agent Inlining
 # ---------------------------------------------------------------------------
 
 
-def stream_fusion(fn: MIRFunction, stats: MIRPassStats) -> bool:
-    """Fuse adjacent StreamOp instructions.
+def agent_inlining(
+    fn: MIRFunction, stats: MIRPassStats, agents: dict[str, MIRAgentInfo] | None = None
+) -> bool:
+    """Run an agent's handler directly when the agent handles a single message.
 
-    Combines consecutive map+map, map+filter, filter+filter operations
-    into single fused operations.
+    Applies to an agent with no state and only a ``handle`` method, whose
+    spawned value is used by one send followed by one sync in the same block
+    and by nothing else. The handler then runs at the sync instead of on its
+    own thread, which is one of the orders the agent could have run in. With
+    no agent information nothing is inlined.
 
     Returns True if any changes were made.
     """
+    if not agents:
+        return False
     changed = False
-    for bb in fn.blocks:
-        # Build a map of dest name -> StreamOp for this block
-        stream_defs: dict[str, tuple[int, StreamOp]] = {}
-        removable: set[int] = set()
-
-        for i, inst in enumerate(bb.instructions):
-            if not isinstance(inst, StreamOp):
+    for block in fn.blocks:
+        for spawn in [inst for inst in block.instructions if isinstance(inst, AgentSpawn)]:
+            info = agents.get(spawn.agent_type.type_info.name)
+            if info is None or info.state or spawn.args:
                 continue
-
-            # Check if this StreamOp's source was defined by another StreamOp
-            prev = stream_defs.get(inst.source.name)
-            if prev is not None:
-                prev_idx, prev_op = prev
-
-                # map + map → fused map
-                if prev_op.op_kind == StreamOpKind.MAP and inst.op_kind == StreamOpKind.MAP:
-                    # Fuse: use prev's source, combine args
-                    inst.source = prev_op.source
-                    inst.args = prev_op.args + inst.args
-                    removable.add(prev_idx)
-                    stats.streams_fused += 1
-                    changed = True
-
-                # map + filter → fused map_filter (keep as map, add filter args)
-                elif prev_op.op_kind == StreamOpKind.MAP and inst.op_kind == StreamOpKind.FILTER:
-                    inst.source = prev_op.source
-                    inst.args = prev_op.args + inst.args
-                    removable.add(prev_idx)
-                    stats.streams_fused += 1
-                    changed = True
-
-                # filter + filter → fused filter
-                elif prev_op.op_kind == StreamOpKind.FILTER and inst.op_kind == StreamOpKind.FILTER:
-                    inst.source = prev_op.source
-                    inst.args = prev_op.args + inst.args
-                    removable.add(prev_idx)
-                    stats.streams_fused += 1
-                    changed = True
-
-            stream_defs[inst.dest.name] = (i, inst)
-
-        if removable:
-            bb.instructions = [inst for i, inst in enumerate(bb.instructions) if i not in removable]
-
+            handle = f"{info.name}_handle"
+            if info.method_names != [handle]:
+                continue
+            name = spawn.dest.name
+            uses = [
+                inst
+                for b in fn.blocks
+                for inst in b.instructions
+                if any(value.name == name for value in _get_uses(inst))
+            ]
+            if len(uses) != 2:
+                continue
+            send, sync = uses
+            position = {id(inst): index for index, inst in enumerate(block.instructions)}
+            if not (
+                isinstance(send, AgentSend)
+                and isinstance(sync, AgentSync)
+                and send.agent.name == name
+                and send.val.name != name
+                and position.get(id(send), -1) >= 0
+                and position.get(id(send), -1) < position.get(id(sync), -1)
+            ):
+                continue
+            block.instructions = [
+                Call(dest=sync.dest, fn_name=handle, args=[send.val]) if inst is sync else inst
+                for inst in block.instructions
+                if inst is not send and inst is not spawn
+            ]
+            stats.agents_inlined += 1
+            changed = True
     return changed
 
 
@@ -1693,10 +1735,10 @@ def string_concat_optimization(fn: MIRFunction, stats: MIRPassStats) -> bool:
     holds:
       1. The function contains a natural loop (``find_natural_loops``).
       2. A loop-body block contains ``BinOp(ADD, lhs, rhs)`` with both
-         ``lhs`` and ``rhs`` typed ``TypeKind.STRING``.
-      3. The *next* instruction is ``Copy(dest=lhs, src=binop.dest)`` —
-         i.e. the concat result is written back to the same variable
-         (the loop accumulator).
+         ``lhs`` and ``rhs`` typed ``TypeKind.STRING``, or a chain of them
+         (``s + a + b``) in which each sum is read only by the next one.
+      3. A ``Copy`` writes the last sum back to the same variable (the
+         loop accumulator).
       4. The accumulator's only uses inside the loop body are (a) the
          BinOp's lhs we are about to rewrite and (b) the Copy's dest.
          No other loop-internal instruction reads it. No terminator
@@ -1750,32 +1792,16 @@ def string_concat_optimization(fn: MIRFunction, stats: MIRPassStats) -> bool:
 
             i = 0
             while i < len(bb.instructions) - 1:
-                inst = bb.instructions[i]
-                nxt = bb.instructions[i + 1]
-
-                if not (
-                    isinstance(inst, BinOp)
-                    and inst.op == BinOpKind.ADD
-                    and inst.lhs.ty.kind == TypeKind.STRING
-                    and inst.rhs.ty.kind == TypeKind.STRING
-                ):
+                chain = _concat_chain(fn, bb, i)
+                if not chain:
                     i += 1
                     continue
-                if not (
-                    isinstance(nxt, Copy)
-                    and nxt.src.name == inst.dest.name
-                    and nxt.dest.name == inst.lhs.name
-                ):
-                    i += 1
-                    continue
-
-                acc_name = inst.lhs.name
-                chunk_val = inst.rhs
+                first = chain[0]
+                assert isinstance(first, BinOp)
+                acc_name = first.lhs.name
 
                 # Safety check: no other uses of %acc in the loop.
-                if _accumulator_has_other_loop_uses(
-                    fn, block_map, loop.body, acc_name, concat_inst=inst, copy_inst=nxt
-                ):
+                if _accumulator_has_other_loop_uses(block_map, loop.body, acc_name, chain):
                     i += 1
                     continue
 
@@ -1809,14 +1835,19 @@ def string_concat_optimization(fn: MIRFunction, stats: MIRPassStats) -> bool:
                     ),
                 ]
 
-                # 2. Loop body: replace BinOp + Copy with __mn_sb_append(sb, chunk).
-                bb.instructions[i : i + 2] = [
-                    Call(
-                        dest=append_void,
-                        fn_name="__mn_sb_append",
-                        args=[sb_val, chunk_val],
-                    )
-                ]
+                # 2. Loop body: each BinOp becomes __mn_sb_append(sb, chunk),
+                #    and the Copy goes away.
+                body: list[Instruction] = []
+                for inst in bb.instructions:
+                    if not any(inst is link for link in chain):
+                        body.append(inst)
+                    elif isinstance(inst, BinOp):
+                        body.append(
+                            Call(
+                                dest=append_void, fn_name="__mn_sb_append", args=[sb_val, inst.rhs]
+                            )
+                        )
+                bb.instructions[:] = body
 
                 # 3. Exit block: finalize sb into the accumulator Value.
                 exit_bb.instructions.insert(
@@ -1833,16 +1864,54 @@ def string_concat_optimization(fn: MIRFunction, stats: MIRPassStats) -> bool:
     return changed
 
 
+def _concat_chain(fn: MIRFunction, bb: BasicBlock, start: int) -> list[Instruction]:
+    """The additions and the final Copy of ``s = s + a + b`` that begin at ``start``.
+
+    Instructions that compute a later operand may come between them. Empty when
+    the block does not hold that shape.
+    """
+    chain: list[Instruction] = []
+    result = ""
+    for inst in bb.instructions[start:]:
+        if isinstance(inst, Copy) and chain and inst.src.name == result:
+            first = chain[0]
+            assert isinstance(first, BinOp)
+            return [*chain, inst] if inst.dest.name == first.lhs.name else []
+        adds = (
+            isinstance(inst, BinOp)
+            and inst.op == BinOpKind.ADD
+            and inst.lhs.ty.kind == TypeKind.STRING
+            and inst.rhs.ty.kind == TypeKind.STRING
+        )
+        if chain and not (adds and isinstance(inst, BinOp) and inst.lhs.name == result):
+            if _uses_name(inst, result):
+                return []
+            continue
+        if not adds:
+            return []
+        assert isinstance(inst, BinOp)
+        first_name = chain[0].lhs.name if chain and isinstance(chain[0], BinOp) else inst.lhs.name
+        if inst.rhs.name in (inst.lhs.name, first_name):
+            return []
+        # A sum that anything else reads has to stay a string.
+        readers = sum(
+            _uses_name(other, inst.dest.name) for b in fn.blocks for other in b.instructions
+        )
+        if readers != 1:
+            return []
+        chain.append(inst)
+        result = inst.dest.name
+    return []
+
+
 def _accumulator_has_other_loop_uses(
-    fn: MIRFunction,
     block_map: dict[str, BasicBlock],
     loop_body: set[str],
     acc_name: str,
-    concat_inst: BinOp,
-    copy_inst: Copy,
+    chain: list[Instruction],
 ) -> bool:
-    """Returns True if %acc is used inside the loop outside the exact
-    ``BinOp.lhs`` and ``Copy.dest`` slots we plan to rewrite.
+    """Returns True if %acc is used inside the loop outside the first
+    ``BinOp.lhs`` and the ``Copy.dest`` that we plan to rewrite.
 
     Uses that would invalidate the transform include:
       - Any other instruction reading %acc inside a body block.
@@ -1854,7 +1923,7 @@ def _accumulator_has_other_loop_uses(
         if bb is None:
             continue
         for inst in bb.instructions:
-            if inst is concat_inst or inst is copy_inst:
+            if any(inst is link for link in chain):
                 continue
             if _uses_name(inst, acc_name):
                 return True
@@ -1988,6 +2057,9 @@ def mark_noalias_params(module: MIRModule) -> int:
                 continue
             # Skip if already marked
             if "noalias_ok" in p.attrs:
+                continue
+            # The caller's storage, not a copy of the argument
+            if BY_REF in p.attrs:
                 continue
             # Check escape analysis
             if _param_escapes(p.name, fn):
@@ -2278,6 +2350,16 @@ def inline_small_functions(
             merge_insts.extend(post_insts)
             merge_block = BasicBlock(label=merge_label, instructions=merge_insts)
 
+            # The merge block now holds the terminator, so the blocks after it
+            # are entered from there.
+            for other in fn.blocks:
+                for phi in other.instructions:
+                    if isinstance(phi, Phi):
+                        phi.incoming = [
+                            (merge_label if label == bb.label else label, value)
+                            for label, value in phi.incoming
+                        ]
+
             # Insert inlined blocks + merge block after the current block
             new_blocks = (
                 fn.blocks[: bb_idx + 1] + inlined_blocks + [merge_block] + fn.blocks[bb_idx + 1 :]
@@ -2326,6 +2408,7 @@ def optimize_function(
     level: MIROptLevel,
     stats: MIRPassStats,
     fn_lookup: dict[str, MIRFunction] | None = None,
+    agents: dict[str, MIRAgentInfo] | None = None,
 ) -> None:
     """Run optimization passes on a single function."""
     if level == MIROptLevel.O0:
@@ -2336,14 +2419,6 @@ def optimize_function(
     # Unified fixpoint loop: all passes run in sequence per iteration.
     # O2 passes create opportunities for O1 (and vice versa), so running
     # them in separate loops missed cross-level optimizations.
-    #
-    # v4.30.0 Phase 3.2: ``stream_fusion`` was previously a single
-    # pass *outside* this loop. It stays inside from v4.30.0 onward so
-    # the "unified fixpoint" phrase is not a lie — stream fusion can
-    # now create opportunities for constant folding + DCE, and the
-    # downstream passes will pick them up in the same iteration.
-    # The extra cost is negligible (fusion is O(n) in instructions and
-    # idempotent on a settled MIR).
     for iteration in range(max_iterations):
         changed = False
         # O1+: constant folding + propagation
@@ -2377,15 +2452,7 @@ def optimize_function(
             changed |= escape_analysis_promotion(fn, stats)
             # v4.95.0: loop string concat → StringBuilder
             changed |= string_concat_optimization(fn, stats)
-            # Preserve worker dispatch. A channel name does not identify a
-            # callable method, and one send in the IR can run many times.
-        # O3+: stream fusion. Folded into the fixpoint loop in v4.30.0
-        # so fused stream chains can feed back into constant folding
-        # and DCE in the same iteration. Stream fusion is structural
-        # and idempotent on a settled MIR, so once everything else
-        # stops changing, a final fusion pass is a no-op.
-        if level >= MIROptLevel.O3:
-            changed |= stream_fusion(fn, stats)
+            changed |= agent_inlining(fn, stats, agents)
         if not changed:
             break
     else:
@@ -2407,6 +2474,7 @@ def optimize_module(
     Returns the optimized module and aggregate statistics.
     """
     stats = MIRPassStats()
+    settle_parameter_writes(module)
 
     if level == MIROptLevel.O0:
         return module, stats
@@ -2419,7 +2487,7 @@ def optimize_module(
 
     # Per-function passes
     for fn in module.functions:
-        optimize_function(fn, level, stats, fn_lookup=fn_lookup)
+        optimize_function(fn, level, stats, fn_lookup=fn_lookup, agents=module.agents)
 
     # Module-level passes
     if level >= MIROptLevel.O2:

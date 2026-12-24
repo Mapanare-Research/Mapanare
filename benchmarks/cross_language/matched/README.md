@@ -173,6 +173,54 @@ python3 "$bench/run.py" "${common[@]}" --out "$work/all.csv"
 Change `--cpu 8` throughout if CPU 8 is unavailable. The runner refuses to
 overwrite an existing output. Columns use nanoseconds. For the development
 build the second column is a trial number and the digest fields are blank.
+A JSON file beside each CSV records the compilers, archives and flags used.
+
+Bootstrap emits at `-O0` for development and `-O3` for release builds. The
+native compiler has no such setting for emitted MIR. Releases up to 5.62.0
+accepted `-O0` and `-O3` and ignored them, and later compilers reject them, so
+the runner passes neither and records `native_mir` as `default`. An explicit
+`--native-mir 3` stops the run unless the compiler accepts the flag and it
+changes the emitted module.
+
+### Comparing two builds of one version
+
+The paired scripts name the checkouts `baseline` (`--previous`) and `candidate`
+(`--current`, by default the working directory). Every home, cache, executable,
+digest and CSV row uses that name, so both may report the same version. Build
+`make build-rt` and `scripts/build_stage1.py` in each checkout first.
+
+```bash
+pair=(--previous "$baseline" --current "$candidate" --cpu 8)
+python3 "$bench/runtime_bench.py" "${pair[@]}" --reference "$work/ref" --pilot --out "$work/pilot4.csv"
+python3 "$bench/runtime_bench.py" "${pair[@]}" --reference "$work/ref" --rounds 4 --out "$work/runtime4.csv"
+python3 "$bench/dev_bench.py" "${pair[@]}" --reference "$work/ref" --trials 32 --out "$work/dev4.csv"
+python3 "$bench/compile_bench.py" "${pair[@]}" --trials 32 --out "$work/emit4.csv"
+```
+
+`runtime_bench.py` times baseline native, baseline bootstrap, candidate native
+and candidate bootstrap on seeds 101 to 808. After four rounds each of them has
+met every seed in every position. `run.py --baseline "$baseline" --rounds 2`
+times the same four beside GCC, Clang, Rust and Rattle in one session.
+
+Two more paired scripts cover what the eight workloads leave out. They need no
+reference checkout.
+
+```bash
+python3 "$bench/app_bench.py" "${pair[@]}" --out "$work/apps.csv"
+python3 "$bench/rebuild_bench.py" "${pair[@]}" --trials 8 --out "$work/rebuild.csv"
+```
+
+`app_bench.py` runs the programs in [apps](apps) and compares their output with
+the Python version beside each of them. `log_report` parses a generated log,
+rejects malformed lines and totals the rest, and was used for tuning. `ledger`
+applies transfers to a map of accounts. It is kept out of tuning, so read its
+times and do not optimize for them.
+
+`rebuild_bench.py` times `mnc build --debug` on a project with several files:
+a fresh build, no change, a changed comment, a changed function body, a changed
+body in an imported file and a changed public type. After every build it also
+builds the same source in another folder without the cache, runs both programs
+and stops if their output differs.
 
 ## Library sorting
 
@@ -255,7 +303,7 @@ excluded. These separate trials can differ from the six-language comparison.
 each version, warms each compiler once, then rotates all four builds
 through eight fresh processes each. It verifies the warm-up modules with
 `llvm-as` and compares each output digest with its own warm-up. Times
-include startup, parsing, lowering and writing LLVM at `-O0`. The main
+include startup, parsing, lowering and writing LLVM, at `-O0` for Bootstrap. The main
 development benchmark also compiles that LLVM and links an executable.
 
 ```bash

@@ -68,7 +68,7 @@ fn main() -> Int:
         Ok(_) => print("FAIL r2 was Ok")
         Err(e) => print("k=" + str(ne_kind(e)))
     da 0
-"""
+"""  # noqa: E501
 
 EXPECTED = "k=3\nk=5\n"
 
@@ -128,11 +128,7 @@ def test_result_struct_ownership(backend: str, opt: str, tmp_path: Path) -> None
         capture_output=True,
         text=True,
         timeout=30,
-        # LSan is disabled because String payloads inside returned Result/enum
-        # variants currently leak when the caller only inspects the variant tag.
-        # The regression still catches the UAF/double-free crash fixed for
-        # Result<struct> branches; leak freedom for this pattern remains open.
-        env={**os.environ, "ASAN_OPTIONS": "detect_leaks=0:halt_on_error=1"},
+        env={**os.environ, "ASAN_OPTIONS": "detect_leaks=1:halt_on_error=1"},
     )
     assert run.returncode == 0, run.stdout + run.stderr
     assert run.stdout == EXPECTED

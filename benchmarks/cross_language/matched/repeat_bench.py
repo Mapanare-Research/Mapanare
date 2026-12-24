@@ -4,6 +4,7 @@ import argparse
 import csv
 import hashlib
 import os
+import site
 import subprocess
 import sys
 import tempfile
@@ -20,6 +21,7 @@ def measure_repeats(mnc: Path, output: Path, work: Path) -> None:
     original = (HERE / source.name).read_bytes()
     env = dict(os.environ, HOME=str(work), PYTHONPATH=str(ROOT), MAPANARE_RELEASE="1")
     env["MAPANARE_FORCE_PYTHON"] = "1"
+    env["PYTHONUSERBASE"] = site.getuserbase()
     env.pop("MAPANARE_NO_PARSER_CACHE", None)
     configurations = [
         (compiler, mode)
@@ -47,7 +49,8 @@ def measure_repeats(mnc: Path, output: Path, work: Path) -> None:
                 source.write_bytes(data)
                 if mode == "fresh":
                     if native:
-                        command = [str(mnc), "emit-llvm", *flags]
+                        # Native emission always uses its default MIR setting.
+                        command = [str(mnc), "emit-llvm", flags[0]]
                     else:
                         command = [sys.executable, "-m", "mapanare", "emit-llvm", *flags]
                         command += ["-o", ir.name]

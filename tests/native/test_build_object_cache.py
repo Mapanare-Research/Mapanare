@@ -40,6 +40,12 @@ int main(int argc, char **argv) {
         __mn_str_free(temp.data, (int64_t)(temp.len | ((uint64_t)temp.is_heap << 63)));
         return 0;
     }
+    if (strcmp(argv[1], "tool") == 0) {
+        MnString tool = __mn_tool_identity(key);
+        fwrite(tool.data, 1, (size_t)tool.len, stdout);
+        __mn_str_free(tool.data, (int64_t)(tool.len | ((uint64_t)tool.is_heap << 63)));
+        return 0;
+    }
     int ok = strcmp(argv[1], "store") == 0
         ? __mn_build_cache_store(key, path) : __mn_build_cache_lookup(key, path);
     return ok == 1 ? 0 : 1;
@@ -127,3 +133,32 @@ def test_temp_paths_are_process_specific_and_cleaned(cache_probe, tmp_path):
     ]
     assert paths[0] != paths[1]
     assert all(not Path(path).exists() for path in paths)
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="other systems ask the tool itself")
+def test_tool_identity_follows_the_program_that_would_run(cache_probe, tmp_path):
+    def identity(name):
+        env = dict(os.environ, PATH=f"{tmp_path / 'first'}:{tmp_path / 'second'}")
+        return subprocess.check_output(
+            [str(cache_probe), "tool", str(name), "unused"], cwd=tmp_path, env=env, text=True
+        )
+
+    for name in ("first", "second"):
+        (tmp_path / name).mkdir()
+    assert identity("tool") == ""
+    program = tmp_path / "second/tool"
+    shutil.copy(cache_probe, program)
+    found = identity("tool")
+    assert found.startswith(str(program.resolve()) + "\n")
+    assert identity(program) == found == identity("tool")
+    # An update in place, and a program that comes earlier on PATH.
+    stamp = program.stat()
+    os.utime(program, ns=(stamp.st_atime_ns, stamp.st_mtime_ns + 1))
+    assert identity("tool") not in ("", found)
+    (tmp_path / "first/tool").symlink_to(cache_probe)
+    assert identity("tool").startswith(str(cache_probe.resolve()) + "\n")
+    # A script may start any program, so it has to be asked.
+    (tmp_path / "first/tool").unlink()
+    (tmp_path / "first/tool").write_text('#!/bin/sh\nexec second/tool "$@"\n')
+    (tmp_path / "first/tool").chmod(0o755)
+    assert identity("tool") == ""

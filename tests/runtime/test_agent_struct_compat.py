@@ -120,28 +120,30 @@ def test_mapanare_agent_t_size_probe(tmp_path):
 
 
 def test_emitter_treats_agent_as_opaque_ptr():
-    """The Python LLVM emitter must declare mapanare_agent_new and
-    related functions with `ptr` returns/params, never with a named
-    struct type. This is the structural invariant that makes
-    appending fields binary-compat-safe.
+    """Compiled programs reach agents only through opaque pointers.
+
+    The Python LLVM emitter calls the ``__mn_agent_*`` API with ``ptr``
+    handles and boxes and never names ``mapanare_agent_t``, which is what
+    keeps appending fields to the struct binary-compatible.
     """
-    src = EMITTER_PY.read_text(encoding="utf-8")
-    # mapanare_agent_new declared with PTR/I32 pattern
-    m = re.search(
-        r'_ensure\("mapanare_agent_new",\s*PTR,\s*\[PTR,\s*PTR,\s*PTR,\s*I32,\s*I32\]\)',
-        src,
+    from mapanare.cli import _compile_to_llvm_ir
+
+    src = (
+        "agent D:\n    input v: Int\n    output r: Int\n    fn handle(v: Int) -> Int = v\n\n"
+        "fn main():\n    let d = spawn D()\n    d.v <- 1\n    d.v <- 2\n"
+        "    print(str(sync d.r))\n    d.stop()\n"
     )
-    assert m, (
-        "mapanare_agent_new declaration in emit_llvm_text.py does not "
-        "match the opaque-PTR shape; if this declaration changed, "
-        "verify the binary-compat contract."
-    )
-    # mapanare_agent_send is (PTR, PTR) -> I32
-    m = re.search(
-        r'_ensure\("mapanare_agent_send",\s*I32,\s*\[PTR,\s*PTR\]\)',
-        src,
-    )
-    assert m, "mapanare_agent_send declaration drifted from opaque-PTR " "shape."
+    ir = _compile_to_llvm_ir(src, "agent.mn")
+    declares = [
+        line for line in ir.splitlines() if line.startswith("declare") and "__mn_agent" in line
+    ]
+    assert sorted(declares) == [
+        "declare i64 @__mn_agent_put(ptr, ptr, i64)",
+        "declare ptr @__mn_agent_start(ptr, ptr, ptr, ptr)",
+        "declare ptr @__mn_agent_take(ptr, i64)",
+        "declare void @__mn_agent_halt(ptr)",
+    ]
+    assert "mapanare_agent" not in ir
 
 
 def test_new_fields_append_only_in_header():

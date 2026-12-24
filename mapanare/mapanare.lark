@@ -403,7 +403,7 @@ or_pattern: pattern_alt (BAR pattern_alt)*
 
 wildcard_pattern: KW_WILDCARD
 constructor_pattern: NAME LPAREN (pattern (COMMA pattern)*)? RPAREN
-literal_pattern: DEC_INT | FLOAT_LIT | STRING_LIT | KW_TRUE | KW_FALSE
+literal_pattern: MINUS? (DEC_INT | FLOAT_LIT) | STRING_LIT | KW_TRUE | KW_FALSE
 ident_pattern: NAME
 
 list_lit: LBRACKET (expr (COMMA expr)* COMMA?)? RBRACKET

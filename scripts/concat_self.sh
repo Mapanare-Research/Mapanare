@@ -21,6 +21,7 @@ MODULES=(
     emit_llvm_ir.mn
     abi.mn
     mir_opt.mn
+    ownership.mn
     emit_llvm.mn
     main.mn
 )

@@ -41,7 +41,7 @@ from mapanare.mir import (
     Value,
 )
 from mapanare.modules import ModuleResolver, ResolvedModule
-from mapanare.types import TypeInfo, TypeKind
+from mapanare.types import TypeInfo, TypeKind, program_function_name
 
 # ---------------------------------------------------------------------------
 # Dependency graph
@@ -307,6 +307,21 @@ class ImportMapping:
 
     fn_map: dict[str, str] = field(default_factory=dict)
     type_map: dict[str, str] = field(default_factory=dict)
+    # Functions that the module can call without naming their module
+    selected: set[str] = field(default_factory=set)
+
+
+def imported_results(
+    mapping: ImportMapping, known: dict[str, MIRType] | None = None
+) -> dict[str, MIRType]:
+    """Result types by the names that a module uses for its imported functions.
+
+    Two dependencies may define the same name, so the import decides.
+    """
+    known = known or {}
+    found = {name: known[new] for name, new in mapping.fn_map.items() if new in known}
+    own = {n: found[k] for n in mapping.selected if (k := program_function_name(n)) in found}
+    return {**known, **found, **own}
 
 
 def build_import_remap(
@@ -329,10 +344,9 @@ def build_import_remap(
     mapping = ImportMapping()
     root_dir = os.path.dirname(os.path.abspath(root_file))
 
-    for defn in root_program.definitions:
-        if not isinstance(defn, ImportDef):
-            continue
-
+    # A name that an import lists wins over the same name in a module imported whole.
+    imports = [defn for defn in root_program.definitions if isinstance(defn, ImportDef)]
+    for defn in sorted(imports, key=lambda found: bool(found.items)):
         dep_path = resolver.resolve_path(defn.path, root_dir)
         if dep_path is None:
             continue
@@ -343,56 +357,36 @@ def build_import_remap(
 
         fn_rename, type_rename = renames
         mod_name = module_short_name(dep_path)
-        prefix = module_prefix(dep_path)
 
         cached = resolver.get_cached(dep_path)
         if cached is None:
             continue
 
-        if defn.items:
-            # Selective import: `import encoding::json { decode, encode }`
-            for item in defn.items:
-                export = cached.exports.get(item)
-                if export is None or not export.public:
-                    continue
-                # Bare name → mangled name
-                if item in fn_rename:
-                    mapping.fn_map[item] = fn_rename[item]
-                if item in type_rename:
-                    mapping.type_map[item] = type_rename[item]
-                # Also handle enum variant names for selective enum imports
-                from mapanare.ast_nodes import EnumDef
+        # `mod::name` reaches every public name, whether or not the import lists it.
+        for name, export in cached.exports.items():
+            if not export.public:
+                continue
+            mangled = fn_rename.get(program_function_name(name))
+            if mangled is not None:
+                mapping.fn_map[f"{mod_name}_{name}"] = mangled
+            if name in type_rename:
+                mapping.type_map[f"{mod_name}_{name}"] = type_rename[name]
+            if not defn.items or name in defn.items:
+                if mangled is not None:
+                    mapping.fn_map[program_function_name(name)] = mangled
+                    mapping.selected.add(name)
+                if name in type_rename:
+                    mapping.type_map[name] = type_rename[name]
 
-                if isinstance(export.definition, EnumDef):
-                    # Register the enum type mapping
-                    mapping.type_map[item] = type_rename.get(item, prefix + item)
-                    # Register variant names as function mappings
-                    for variant in export.definition.variants:
-                        # Variant constructor calls are lowered as EnumInit,
-                        # not Call — the enum_type is what needs remapping
-                        pass
-        else:
-            # Full module import: `import encoding::json`
-            # Namespace access: json.decode → lowered as Call(fn_name="json_decode")
-            for export_name, export in cached.exports.items():
-                if not export.public:
-                    continue
-                # Namespace access pattern: {mod_name}_{export_name}
-                ns_name = f"{mod_name}_{export_name}"
-                if export_name in fn_rename:
-                    mapping.fn_map[ns_name] = fn_rename[export_name]
-                if export_name in type_rename:
-                    mapping.type_map[export_name] = type_rename[export_name]
-                    # Also map namespace access for types
-                    ns_type = f"{mod_name}_{export_name}"
-                    mapping.type_map[ns_type] = type_rename[export_name]
-
+        if not defn.items:
             # For `self::` imports, symbols are registered directly (no namespace prefix)
             is_self_import = defn.path and defn.path[0] == "self"
             if is_self_import:
                 for export_name, export in cached.exports.items():
-                    if export_name in fn_rename:
-                        mapping.fn_map[export_name] = fn_rename[export_name]
+                    key = program_function_name(export_name)
+                    if key in fn_rename:
+                        mapping.fn_map[key] = fn_rename[key]
+                        mapping.selected.add(export_name)
                     if export_name in type_rename:
                         mapping.type_map[export_name] = type_rename[export_name]
                 # Register namespace access patterns: {TypeName}_{fn} → mangled_fn
@@ -405,14 +399,19 @@ def build_import_remap(
 
 
 def remap_mir_references(mir: MIRModule, mapping: ImportMapping) -> None:
-    """Rewrite name references in a MIR module using the import mapping. Mutates in-place."""
+    """Rewrite name references in a MIR module using the import mapping. Mutates in-place.
+
+    A name that the module defines itself keeps meaning its own function.
+    """
+    own_names = {fn.name for fn in mir.functions}
+    fn_map = {name: new for name, new in mapping.fn_map.items() if name not in own_names}
     for fn in mir.functions:
         fn.return_type = _rename_mir_type(fn.return_type, mapping.type_map)
         for param in fn.params:
             param.ty = _rename_mir_type(param.ty, mapping.type_map)
         for block in fn.blocks:
             for inst in block.instructions:
-                _rename_instruction(inst, mapping.fn_map, mapping.type_map)
+                _rename_instruction(inst, fn_map, mapping.type_map)
 
 
 # ---------------------------------------------------------------------------
@@ -487,6 +486,11 @@ def resolve_cross_dep_references(
         mod_fn_map = (
             per_module_fn_map[mod_idx] if mod_idx < len(per_module_fn_map) else global_fn_map
         )
+
+        # What the module imports decides before the order of the modules does.
+        path, resolved = deps[mod_idx]
+        imports = build_import_remap(resolved.program, resolver, path, dep_renames)
+        mod_fn_map = {**mod_fn_map, **imports.fn_map}
 
         for fn in mir.functions:
             for block in fn.blocks:
@@ -694,6 +698,7 @@ def compile_multi_module_mir(
     #   return-type info from previously-lowered modules so each module's
     #   lowerer knows the return types of functions it calls cross-module.
     dep_mirs: list[MIRModule] = []
+    taken: set[str] = set()
     dep_renames: dict[str, tuple[dict[str, str], dict[str, str]]] = {}
     # Accumulates orig_fn_name → MIRType across all lowered deps
     cross_dep_ret_types: dict[str, MIRType] = {}
@@ -715,12 +720,14 @@ def compile_multi_module_mir(
         else:
             dep_ast = parse(dep_source, filename=filepath)
         dep_module_name = os.path.splitext(os.path.basename(filepath))[0]
+        dep_imports = build_import_remap(dep_ast, resolver, filepath, dep_renames)
         dep_mir = build_mir(
             dep_ast,
             module_name=dep_module_name,
             source_file=os.path.basename(filepath),
             source_directory=os.path.dirname(filepath),
-            imported_return_types=cross_dep_ret_types if cross_dep_ret_types else None,
+            imported_return_types=imported_results(dep_imports, cross_dep_ret_types),
+            imported_functions=dep_imports.selected,
             imported_struct_defs=cross_dep_struct_defs if cross_dep_struct_defs else None,
             imported_enum_defs=cross_dep_enum_defs if cross_dep_enum_defs else None,
         )
@@ -739,13 +746,20 @@ def compile_multi_module_mir(
             cross_dep_enum_defs[ename] = evariants
 
         prefix = module_prefix(filepath)
+        copy = 2
+        while prefix in taken:  # modules of the same name in different folders
+            prefix = f"{module_prefix(filepath)[:-2]}_{copy}__"
+            copy += 1
+        taken.add(prefix)
         fn_map, type_map = rename_mir_module(dep_mir, prefix)
         dep_renames[filepath] = (fn_map, type_map)
         dep_mirs.append(dep_mir)
 
-        # Also record mangled names for completeness
+        # Types that come from another module carry the mangled names.
         for fn in dep_mir.functions:
             cross_dep_ret_types[fn.name] = fn.return_type
+        cross_dep_struct_defs.update(dep_mir.structs)
+        cross_dep_enum_defs.update(dep_mir.enums)
 
     # 3.5. Resolve cross-dependency references (cross-module calls + enum variants)
     resolve_cross_dep_references(dep_mirs, dep_renames, deps, resolver)
@@ -796,19 +810,20 @@ def compile_multi_module_mir(
                     imported_enum_defs[orig] = evariants
 
     # 4. Lower root module
+    import_mapping = build_import_remap(ast, resolver, root_file, dep_renames)
     root_module_name = os.path.splitext(os.path.basename(root_file))[0]
     root_mir = build_mir(
         ast,
         module_name=root_module_name,
         source_file=os.path.basename(root_file),
         source_directory=os.path.dirname(os.path.abspath(root_file)),
-        imported_return_types=imported_ret_types,
+        imported_return_types=imported_results(import_mapping, imported_ret_types),
+        imported_functions=import_mapping.selected,
         imported_struct_defs=imported_struct_defs,
         imported_enum_defs=imported_enum_defs,
     )
 
     # 5. Remap root module's references to imported symbols
-    import_mapping = build_import_remap(ast, resolver, root_file, dep_renames)
     remap_mir_references(root_mir, import_mapping)
 
     # 5.5. Convert any remaining enum variant Calls in root module to EnumInit

@@ -1,9 +1,11 @@
-"""Measure the first and subsequent 4K blur calls across two runtime versions.
+"""Measure the first and subsequent 4K blur calls across two runtimes.
 
 Run from a Mapanare checkout on Linux x86-64 with AVX2 and GCC, for example
 
     python3 benchmarks/cross_language/matched/blur_repeat.py \
         --previous ../mapanare-5.59.0 --cpu 14 --out blur-repeat.csv
+
+The two checkouts are called baseline and candidate and may share a version.
 
 Each process makes a first call, two settling calls, then seven measured
 repeats on the same input. All calls allocate fresh results and check every
@@ -20,12 +22,16 @@ import subprocess
 import tempfile
 from pathlib import Path
 
+from trees import load_pair, write_metadata
+
 
 def measure_blur_versions(previous: Path, current: Path, work: Path, output: Path) -> None:
     builds = {}
-    for tree in (previous, current):
-        version = (tree / "VERSION").read_text().strip()
-        native = tree / "runtime/native"
+    # Only the C runtime is compiled here, so neither tree needs a compiler.
+    trees = load_pair(previous, current, native=False)
+    versions = {tree.label: tree.version for tree in trees}
+    for tree in trees:
+        native = tree.path / "runtime/native"
         for mode in ("avx2", "sse2"):
             exe = work / f"blur-{len(builds)}"
             subprocess.run(
@@ -46,15 +52,14 @@ def measure_blur_versions(previous: Path, current: Path, work: Path, output: Pat
                 ],
                 check=True,
             )
-            builds[version, mode] = exe
-    if len(builds) != 4:
-        raise ValueError("Expected two distinct runtime versions")
+            builds[tree.label, mode] = exe
+    write_metadata(output, trees={tree.label: tree.identity() for tree in trees})
     keys = list(builds)
     first: dict[tuple[str, str], list[int]] = {key: [] for key in keys}
     repeated: dict[tuple[str, str], list[float]] = {key: [] for key in keys}
     with output.open("x", newline="") as stream:
         writer = csv.writer(stream)
-        writer.writerow(["version", "mode", "seed", "position", "call", "phase", "ns"])
+        writer.writerow(["build", "version", "mode", "seed", "position", "call", "phase", "ns"])
         for trial in range(8):
             seed = 101 * (trial + 1)
             offset = trial % len(keys)
@@ -70,7 +75,9 @@ def measure_blur_versions(previous: Path, current: Path, work: Path, output: Pat
                 repeated[key].append(statistics.median(ns[3:]))
                 for call, elapsed in enumerate(ns):
                     phase = "first" if call == 0 else "settle" if call < 3 else "repeat"
-                    writer.writerow([*key, seed, pos, call + 1, phase, elapsed])
+                    writer.writerow(
+                        [key[0], versions[key[0]], key[1], seed, pos, call + 1, phase, elapsed]
+                    )
     for key in keys:
         cold = statistics.median(first[key]) / 1e6
         warm = statistics.median(repeated[key]) / 1e6
@@ -86,4 +93,4 @@ if __name__ == "__main__":
     args = parser.parse_args()
     os.sched_setaffinity(0, {args.cpu})
     with tempfile.TemporaryDirectory(prefix="mapanare-blur-") as temp:
-        measure_blur_versions(args.previous.resolve(), args.current.resolve(), Path(temp), args.out)
+        measure_blur_versions(args.previous, args.current, Path(temp), args.out.resolve())

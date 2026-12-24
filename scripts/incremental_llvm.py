@@ -142,11 +142,13 @@ def incremental_llvm(args: argparse.Namespace) -> int:
         print("incremental: hit", file=sys.stderr)
     else:
         print("incremental: miss" if entry else "incremental: bypass", file=sys.stderr)
-        flags = ["emit-llvm", str(args.source), f"-O{args.opt}"]
+        flags = ["emit-llvm", str(args.source)]
         if args.mnc:
+            # Native emit-llvm has no optimization level, and may reject one.
             result = subprocess.run([args.mnc, *flags], capture_output=True, env=env)
             ir = result.stdout
         else:
+            flags.append(f"-O{args.opt}")
             if args.target:
                 flags.extend(["--target", args.target])
             with tempfile.TemporaryDirectory() as temp:

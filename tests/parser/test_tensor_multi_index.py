@@ -97,7 +97,7 @@ class TestSingleIndexPreserved:
         _parses('let s = "abc"\nprint(s[1])')
 
     def test_map_single(self):
-        _parses('let m: Map<String, Int> = {"a": 1}\nprint(str(m["a"]))')
+        _parses('let m: Map<String, Int> = #{"a": 1}\nprint(str(m["a"]))')
 
 
 class TestChainedIndex:

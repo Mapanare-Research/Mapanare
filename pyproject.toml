@@ -38,8 +38,12 @@ include = ["mapanare*", "runtime*", "stdlib*"]
 [tool.setuptools.package-data]
 "mapanare" = ["mapanare.lark"]
 "mapanare.templates" = ["init/**/*", "init/**/.gitignore"]
-"runtime" = ["native/*.h"]
-"stdlib" = ["packed.mn", "sort.mn"]
+# A build compiles these C files when no runtime library is installed.
+"runtime" = ["native/*.h", "native/*.c", "native/*.m"]
+"stdlib" = ["**/*.mn"]
+
+[tool.setuptools.exclude-package-data]
+"stdlib" = ["**/tests/*.mn"]
 
 [project.scripts]
 mapanare = "mapanare.cli:main"

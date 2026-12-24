@@ -262,8 +262,24 @@ struct Symbol:
     kind: String
     type_info: TypeInfo
     mutable: Bool
+    // The fields of a struct or the variants of an enum.
+    members: List<Member>
 
-fn new_symbol(name: String, kind: String, ti: TypeInfo, mutable: Bool) -> Symbol = new Symbol { name: name, kind: kind, type_info: ti, mutable: mutable }
+struct Member:
+    name: String
+    type_info: TypeInfo
+
+fn new_symbol(name: String, kind: String, ti: TypeInfo, mutable: Bool) -> Symbol = new Symbol { name: name, kind: kind, type_info: ti, mutable: mutable, members: [] }
+
+fn members_of(st: SemState, type_name: String) -> List<Member>:
+    match scope_lookup(st.scope, type_name):
+        Some(sym) => return sym.members
+        _ => return []
+
+fn member_index(members: List<Member>, name: String) -> Int:
+    for i in 0..len(members):
+        if members[i].name == name: return i
+    return -1
 
 struct Scope:
     parent: Option<Scope>
@@ -283,21 +299,31 @@ fn scope_define(scope: Scope, name: String, sym: Symbol) -> Scope:
 fn scope_lookup(scope: Scope, name: String) -> Option<Symbol>:
     // Linear search through symbols (last to first for shadowing).
     let mut i: Int = len(scope.symbols) - 1
-    for _ in 0..1000000:
+    while true:
         if i < 0:
             // Not found locally; walk to parent scope.
             match scope.parent:
                 Some(parent) => return scope_lookup(parent, name)
                 _ => return none
         let sym: Symbol = scope.symbols[i]
-        if sym.name == name: return Some(sym)
+        if sym.name == name:
+            if sym.kind == "hidden": return none
+            return Some(sym)
         i = i - 1
     return none
+
+// Whether the program defines `name`, even if this module did not import it.
+fn is_defined(scope: Scope, name: String) -> Bool:
+    for i in 0..len(scope.symbols):
+        if scope.symbols[i].name == name && scope.symbols[i].kind != "hidden": return true
+    match scope.parent:
+        Some(parent) => return is_defined(parent, name)
+        _ => return false
 
 fn scope_lookup_local(scope: Scope, name: String) -> Option<Symbol>:
     // Only search the current scope (no parent walk).
     let mut i: Int = len(scope.symbols) - 1
-    for _ in 0..1000000:
+    while true:
         if i < 0: return none
         let sym: Symbol = scope.symbols[i]
         if sym.name == name: return Some(sym)
@@ -403,7 +429,7 @@ fn set_expected_type(st: SemState, et: TypeInfo) -> SemState = new SemState { er
 
 fn is_type_param(name: String) -> Bool:
     // Single uppercase letter (T, A, B, ...) or <builtin> are type parameters
-    if name == "<builtin>": return true
+    if name == "<builtin>" || name == "<variant>": return true
     if len(name) == 1:
         let c: Int = name.byte_at(0)
         if c >= 65 && c <= 90: return true
@@ -421,7 +447,7 @@ fn types_compatible(a: TypeInfo, b: TypeInfo) -> Bool:
             if len(a.param_types) != len(b.param_types): return false
             // Compare parameter types pairwise
             let mut j: Int = 0
-            for _ in 0..200:
+            while true:
                 if j >= len(a.param_types): break
                 if types_compatible(a.param_types[j], b.param_types[j]) == false: return false
                 j = j + 1
@@ -436,10 +462,29 @@ fn types_compatible(a: TypeInfo, b: TypeInfo) -> Bool:
             return true
         return false
     if a.name != b.name: return false
-    // A handle's payload width is fixed by the runtime allocation.
-    if a.name == "Signal" && len(a.args) == 1 && len(b.args) == 1:
-        return types_compatible(a.args[0], b.args[0])
     return true
+
+// `t` without the names that stand for any type.
+fn forget_params(t: TypeInfo, params: List<String>) -> TypeInfo:
+    if len(params) == 0: return t
+    let mut names: List<TypeInfo> = []
+    let mut unknown: List<TypeInfo> = []
+    for i in 0..len(params):
+        names.push(make_type(params[i]))
+        unknown.push(unknown_type())
+    return substitute_sem_type(t, names, unknown)
+
+// Whether a value of type `got` can be used where `want` is needed.
+fn accepts(want: TypeInfo, got: TypeInfo) -> Bool:
+    if want.is_function || got.is_function: return types_compatible(want, got)
+    return same_generic_shape(want, got, 0)
+
+// Reports `value` unless it fits `want`. A variant name that several enums
+// have means the one that fits.
+fn expect_type(st: SemState, want: TypeInfo, got: TypeInfo, value: Expr, what: String) -> SemState:
+    if accepts(want, got): return st
+    if scope_has_variant_for_enum(st.scope, callee_name_of(value), want.name): return st
+    return add_error_here(st, what + " expects " + type_text(want) + ", got " + type_text(got))
 
 fn is_numeric_type(name: String) -> Bool:
     if name == "Int": return true
@@ -503,7 +548,7 @@ fn check_logical_result(left: String, right: String) -> String = "Bool"
 fn bare_type_name(name: String) -> String:
     let mut last_dot: Int = 0 - 1
     let mut i: Int = 0
-    for _ in 0..500:
+    while true:
         if i >= len(name): break
         let ch: String = name.substr(i, 1)
         if ch == ".": last_dot = i
@@ -524,7 +569,7 @@ fn resolve_type_expr(te: TypeExpr) -> TypeInfo:
         let args: List<TypeExpr> = type_expr_args(te)
         let mut resolved: List<TypeInfo> = []
         let mut i: Int = 0
-        for _ in 0..200:
+        while true:
             if i >= len(args):
                 if is_builtin_generic(bare): return make_generic_type(bare, resolved)
                 return make_generic_type(name, resolved)
@@ -539,7 +584,7 @@ fn resolve_type_expr(te: TypeExpr) -> TypeInfo:
         let return_type: TypeExpr = type_expr_fn_ret(te)
         let mut params: List<TypeInfo> = []
         let mut i_fn: Int = 0
-        for _ in 0..200:
+        while true:
             if i_fn >= len(param_types):
                 let ret: TypeInfo = resolve_type_expr(return_type)
                 return make_fn_type(params, ret)
@@ -593,7 +638,7 @@ fn infer_expr(st: SemState, expr: Expr) -> InferResult:
         let cc_ops: List<String> = expr_chained_ops(expr)
         let nco: Int = len(cc_ops)
         let mut ci: Int = 0
-        for _ in 0..200:
+        while true:
             if ci >= nco: return new_infer_result(make_type("Bool"), st_chain)
             let pr: InferResult = check_binary_expr(st_chain, cc_operands[ci], cc_ops[ci], cc_operands[ci + 1])
             st_chain = pr.st
@@ -603,41 +648,51 @@ fn infer_expr(st: SemState, expr: Expr) -> InferResult:
     if ek == "call": return check_call_expr(st, expr_call_callee(expr), expr_call_args(expr))
 
     if ek == "method_call":
+        if is_port_call(expr_method_name(expr), expr_method_obj(expr)): return check_port_call(st, expr_method_obj(expr), expr_method_name(expr), expr_method_args(expr))
         let obj_r: InferResult = infer_expr(st, expr_method_obj(expr))
+        if is_agent_type(obj_r.st, obj_r.type_info) && !is_self(expr_method_obj(expr)) && expr_method_name(expr) != "stop":
+            return new_infer_result(error_type(), add_error_here(obj_r.st, "agent " + obj_r.type_info.name + " can only be used through its ports and 'stop()', not '" + expr_method_name(expr) + "'"))
         // v4.53.0: cascade suppression — ERROR receiver propagates
         if type_is_error(obj_r.type_info): return new_infer_result(error_type(), obj_r.st)
-        let mut st_method: SemState = obj_r.st
         let args: List<Expr> = expr_method_args(expr)
-        let mut i_method: Int = 0
-        for _ in 0..200:
-            if i_method >= len(args):
-                // v5.45.0 Ts.2.B + Ts.3.B — `.view()` and `.reshape()` on a
-                // tensor return Tensor<T>. Without this rule the result is
-                // unknown_type and `view[i, j] = val` multi-index writes fail
-                // semantic ("multi-index not supported for UNKNOWN").
-                let m_name: String = expr_method_name(expr)
-                if m_name == "value" && len(args) == 0 && obj_r.type_info.name == "Signal" && len(obj_r.type_info.args) == 1:
-                    return new_infer_result(obj_r.type_info.args[0], st_method)
-                if obj_r.type_info.name == "Tensor":
-                    if m_name == "view" || m_name == "reshape":
-                        return new_infer_result(obj_r.type_info, st_method)
-                return new_infer_result(unknown_type(), st_method)
-            let arg: Expr = args[i_method]
-            let ar: InferResult = infer_expr(st_method, arg)
-            st_method = ar.st
-            i_method = i_method + 1
-        return new_infer_result(unknown_type(), st_method)
+        let mut s: SemState = obj_r.st
+        let mut arg_types: List<TypeInfo> = []
+        for i in 0..len(args):
+            let r: InferResult = infer_expr(s, args[i])
+            s = r.st
+            arg_types.push(r.type_info)
+        return check_method(s, obj_r.type_info, expr_method_name(expr), args, arg_types)
 
     if ek == "field_access":
         let obj_r_field: InferResult = infer_expr(st, expr_field_obj(expr))
         // v4.53.0: cascade suppression — ERROR receiver propagates
         if type_is_error(obj_r_field.type_info): return new_infer_result(error_type(), obj_r_field.st)
-        if expr_field_name(expr) == "value" && obj_r_field.type_info.name == "Signal" && len(obj_r_field.type_info.args) == 1:
-            return new_infer_result(obj_r_field.type_info.args[0], obj_r_field.st)
+        if is_agent_type(obj_r_field.st, obj_r_field.type_info):
+            let agent: String = obj_r_field.type_info.name
+            let field: String = expr_field_name(expr)
+            if !is_self(expr_field_obj(expr)):
+                return new_infer_result(error_type(), add_error_here(obj_r_field.st, "cannot read '" + field + "' of agent " + agent + " directly; use 'sync' to wait for an output"))
+            match scope_lookup(obj_r_field.st.scope, agent + ".self." + field):
+                Some(sym) => return new_infer_result(sym.type_info, obj_r_field.st)
+                _ => return new_infer_result(error_type(), add_error_here(obj_r_field.st, "agent " + agent + " has no state '" + field + "'"))
+        if obj_r_field.type_info.name == "Signal":
+            if expr_field_name(expr) != "value":
+                return new_infer_result(error_type(), add_error_here(obj_r_field.st, "A signal has no field '" + expr_field_name(expr) + "'; read and write it through '.value'"))
+            if len(obj_r_field.type_info.args) > 0: return new_infer_result(obj_r_field.type_info.args[0], obj_r_field.st)
+        let owner: String = obj_r_field.type_info.name
+        match scope_lookup(obj_r_field.st.scope, owner):
+            Some(sym) =>:
+                if sym.kind == "struct":
+                    let index: Int = member_index(sym.members, expr_field_name(expr))
+                    if index >= 0: return new_infer_result(sym.members[index].type_info, obj_r_field.st)
+                    if len(sym.members) > 0: return new_infer_result(error_type(), add_error_here(obj_r_field.st, "struct " + owner + " has no field '" + expr_field_name(expr) + "'"))
+            _ => {}
         return new_infer_result(unknown_type(), obj_r_field.st)
 
     if ek == "namespace_access":
-        return new_infer_result(unknown_type(), st)
+        let owner: String = expr_ns_name(expr)
+        if member_index(members_of(st, owner), expr_ns_member(expr)) >= 0: return new_infer_result(make_type(owner), st)
+        return new_infer_result(unknown_type(), check_module(st, owner, expr_ns_member(expr)))
 
     if ek == "index":
         let obj_r_idx: InferResult = infer_expr(st, expr_index_obj(expr))
@@ -651,6 +706,7 @@ fn infer_expr(st: SemState, expr: Expr) -> InferResult:
             if len(obj_r_idx.type_info.args) > 0:
                 let elem_ti: TypeInfo = obj_r_idx.type_info.args[0]
                 return new_infer_result(elem_ti, idx_r.st)
+        if obj_r_idx.type_info.name == "String": return new_infer_result(make_type("String"), idx_r.st)
         return new_infer_result(unknown_type(), idx_r.st)
 
     // v5.6.1 Sh.6 Phase 2 — multi-dim tensor indexing `a[i, j]`. Walk the
@@ -662,11 +718,10 @@ fn infer_expr(st: SemState, expr: Expr) -> InferResult:
         let ti_idxs: List<Expr> = expr_ti_indices(expr)
         let mut ki: Int = 0
         let n_idx: Int = len(ti_idxs)
-        for _ in 0..128:
-            if ki < n_idx:
-                let ixr: InferResult = infer_expr(st_ti, ti_idxs[ki])
-                st_ti = ixr.st
-                ki = ki + 1
+        while ki < n_idx:
+            let ixr: InferResult = infer_expr(st_ti, ti_idxs[ki])
+            st_ti = ixr.st
+            ki = ki + 1
         if type_is_error(ti_obj_r.type_info):
             return new_infer_result(error_type(), st_ti)
         if ti_obj_r.type_info.name == "Tensor":
@@ -685,22 +740,21 @@ fn infer_expr(st: SemState, expr: Expr) -> InferResult:
         let sl_items: List<IndexItem> = expr_slice_items(expr)
         let mut sl_i: Int = 0
         let n_items: Int = len(sl_items)
-        for _ in 0..128:
-            if sl_i < n_items:
-                let it: IndexItem = sl_items[sl_i]
-                if it.kind == "scalar":
-                    let scr: InferResult = infer_expr(st_sl, it.expr)
-                    st_sl = scr.st
-                if it.kind == "range":
-                    let rs_kind: String = expr_kind(it.start)
-                    if rs_kind != "none_lit":
-                        let rsr: InferResult = infer_expr(st_sl, it.start)
-                        st_sl = rsr.st
-                    let re_kind: String = expr_kind(it.end)
-                    if re_kind != "none_lit":
-                        let rer: InferResult = infer_expr(st_sl, it.end)
-                        st_sl = rer.st
-                sl_i = sl_i + 1
+        while sl_i < n_items:
+            let it: IndexItem = sl_items[sl_i]
+            if it.kind == "scalar":
+                let scr: InferResult = infer_expr(st_sl, it.expr)
+                st_sl = scr.st
+            if it.kind == "range":
+                let rs_kind: String = expr_kind(it.start)
+                if rs_kind != "none_lit":
+                    let rsr: InferResult = infer_expr(st_sl, it.start)
+                    st_sl = rsr.st
+                let re_kind: String = expr_kind(it.end)
+                if re_kind != "none_lit":
+                    let rer: InferResult = infer_expr(st_sl, it.end)
+                    st_sl = rer.st
+            sl_i = sl_i + 1
         if type_is_error(sl_obj_r.type_info):
             return new_infer_result(error_type(), st_sl)
         if sl_obj_r.type_info.name == "Tensor":
@@ -718,6 +772,7 @@ fn infer_expr(st: SemState, expr: Expr) -> InferResult:
     if ek == "spawn": return check_spawn_expr(st, expr_spawn_callee(expr), expr_spawn_args(expr))
 
     if ek == "sync":
+        if expr_kind(expr_sync_inner(expr)) == "field_access": return check_port(st, expr_sync_inner(expr), "output")
         let ir_sync: InferResult = infer_expr(st, expr_sync_inner(expr))
         return new_infer_result(unknown_type(), ir_sync.st)
 
@@ -758,7 +813,7 @@ fn infer_expr(st: SemState, expr: Expr) -> InferResult:
         let iparts: List<Expr> = expr_interp_parts(expr)
         let mut st_interp: SemState = st
         let mut i_interp: Int = 0
-        for _ in 0..1000:
+        while true:
             if i_interp >= len(iparts): break
             let ipart: Expr = iparts[i_interp]
             let ipr: InferResult = infer_expr(st_interp, ipart)
@@ -768,30 +823,23 @@ fn infer_expr(st: SemState, expr: Expr) -> InferResult:
 
     if ek == "list_lit":
         let elements: List<Expr> = expr_list_elements(expr)
-        if len(elements) > 0:
-            let first: Expr = elements[0]
-            let fr_list: InferResult = infer_expr(st, first)
-            let mut st_list: SemState = fr_list.st
-            let mut i_list: Int = 1
-            for _ in 0..600:
-                if i_list >= len(elements):
-                    let args_list: List<TypeInfo> = []
-                    return new_infer_result(make_generic_type("List", args_list), st_list)
-                let elem: Expr = elements[i_list]
-                let er_list: InferResult = infer_expr(st_list, elem)
-                st_list = er_list.st
-                i_list = i_list + 1
-            let args2: List<TypeInfo> = []
-            return new_infer_result(make_generic_type("List", args2), st_list)
-        let empty_args: List<TypeInfo> = []
-        return new_infer_result(make_generic_type("List", empty_args), st)
+        let mut args: List<TypeInfo> = []
+        let mut s: SemState = st
+        for i in 0..len(elements):
+            let r: InferResult = infer_expr(s, elements[i])
+            s = r.st
+            if i == 0:
+                args.push(r.type_info)
+            else if !same_generic_shape(args[0], r.type_info, 0) && !(is_number(args[0]) && is_number(r.type_info)):
+                s = add_error_here(s, "a list holds one type, but this one has " + type_text(args[0]) + " and " + type_text(r.type_info))
+        return new_infer_result(make_generic_type("List", args), s)
 
     // Tensor literal (v4.42.0)
     if ek == "tensor_lit":
         let elements: List<Expr> = expr_tensor_elements(expr)
         let mut st_tens: SemState = st
         let mut i_tens: Int = 0
-        for _ in 0..2000:
+        while true:
             if i_tens >= len(elements):
                 let args_tens: List<TypeInfo> = []
                 return new_infer_result(make_generic_type("Tensor", args_tens), st_tens)
@@ -804,16 +852,7 @@ fn infer_expr(st: SemState, expr: Expr) -> InferResult:
 
     if ek == "construct":
         let name: String = expr_construct_name(expr)
-        let fields: List<FieldInit> = expr_construct_fields(expr)
-        let mut st_ctor: SemState = st
-        let mut i_ctor: Int = 0
-        for _ in 0..200:
-            if i_ctor >= len(fields): return new_infer_result(make_type(name), st_ctor)
-            let fi: FieldInit = fields[i_ctor]
-            let fr_ctor: InferResult = infer_expr(st_ctor, fi.value)
-            st_ctor = fr_ctor.st
-            i_ctor = i_ctor + 1
-        return new_infer_result(make_type(name), st_ctor)
+        return new_infer_result(make_type(name), check_fields(st, name, expr_construct_fields(expr), true))
 
     // v5.20.1 Te.5.F.C — struct update: type-check overrides + base.
     if ek == "construct_update":
@@ -823,15 +862,7 @@ fn infer_expr(st: SemState, expr: Expr) -> InferResult:
         let mut st_cu: SemState = st
         let base_r_cu: InferResult = infer_expr(st_cu, cu_base)
         st_cu = base_r_cu.st
-        let mut j_cu: Int = 0
-        let n_cu: Int = len(cu_overrides)
-        for _ in 0..200:
-            if j_cu >= n_cu: return new_infer_result(make_type(cu_name), st_cu)
-            let ovi: FieldInit = cu_overrides[j_cu]
-            let or_cu: InferResult = infer_expr(st_cu, ovi.value)
-            st_cu = or_cu.st
-            j_cu = j_cu + 1
-        return new_infer_result(make_type(cu_name), st_cu)
+        return new_infer_result(make_type(cu_name), check_fields(st_cu, cu_name, cu_overrides, false))
 
     if ek == "some_wrap":
         let vr_some: InferResult = infer_expr(st, expr_wrap_inner(expr))
@@ -849,10 +880,13 @@ fn infer_expr(st: SemState, expr: Expr) -> InferResult:
         return new_infer_result(make_generic_type("Result", args_err), vr_err.st)
 
     if ek == "signal_val":
-        let vr_signal: InferResult = infer_expr(st, expr_signal_inner(expr))
-        let mut args_signal: List<TypeInfo> = []
-        args_signal.push(vr_signal.type_info)
-        return new_infer_result(make_generic_type("Signal", args_signal), vr_signal.st)
+        let inner: InferResult = infer_expr(st, expr_signal_inner(expr))
+        if !expr_signal_computed(expr): return new_infer_result(make_generic_type("Signal", [inner.type_info]), inner.st)
+        let mut yields: TypeInfo = unknown_type()
+        match inner.type_info.return_type:
+            Some(ret) => yields = ret
+            _ => {}
+        return new_infer_result(make_generic_type("Signal", [yields]), inner.st)
 
     if ek == "assign": return check_assign_expr(st, expr_assign_target(expr), expr_assign_op(expr), expr_assign_value(expr))
     if ek == "if": return check_if_expr(st, expr_if_cond(expr), expr_if_then(expr), expr_if_else(expr))
@@ -872,7 +906,7 @@ fn infer_expr(st: SemState, expr: Expr) -> InferResult:
             let pargs_il: List<Pattern> = pattern_ctor_args(il_pat)
             let mut j_il: Int = 0
             let nargs_il: Int = len(pargs_il)
-            for _ in 0..16:
+            while true:
                 if j_il >= nargs_il: break
                 let arg_il: Pattern = pargs_il[j_il]
                 if pattern_kind(arg_il) == "ident":
@@ -902,6 +936,8 @@ fn infer_expr(st: SemState, expr: Expr) -> InferResult:
 // Binary operators
 // ---------------------------------------------------------------------------
 
+fn is_scalar_name(name: String) -> Bool = name == "Int" || name == "Float" || name == "Bool" || name == "String"
+
 fn check_binary_expr(st: SemState, left: Expr, op: String, right: Expr) -> InferResult:
     let lr: InferResult = infer_expr(st, left)
     let rr: InferResult = infer_expr(lr.st, right)
@@ -911,6 +947,8 @@ fn check_binary_expr(st: SemState, left: Expr, op: String, right: Expr) -> Infer
     // v4.53.0: cascade suppression — ERROR on either side propagates
     if lt == "<error>": return new_infer_result(error_type(), st2)
     if rt == "<error>": return new_infer_result(error_type(), st2)
+    if op != "&&" && op != "||" && lt != rt && is_scalar_name(lt) && is_scalar_name(rt):
+        return new_infer_result(error_type(), add_error_here(st2, "Operator '" + op + "' not supported for types " + lt + " and " + rt + "; convert one with int(), float() or str()"))
 
     // Arithmetic operators
     if op == "+": return check_arithmetic_binary(st2, lt, rt, op, lr.type_info, rr.type_info)
@@ -936,20 +974,20 @@ fn check_binary_expr(st: SemState, left: Expr, op: String, right: Expr) -> Infer
 
     return new_infer_result(unknown_type(), st2)
 
+// Whether two types agree wherever both are known.
 fn same_generic_shape(a: TypeInfo, b: TypeInfo, depth: Int) -> Bool:
     if depth >= 32: return false
+    if type_should_skip(a.name) || type_should_skip(b.name) || is_type_param(a.name) || is_type_param(b.name): return true
     if a.name != b.name: return false
+    if len(a.args) == 0 || len(b.args) == 0: return true
     if len(a.args) != len(b.args): return false
-    let mut i: Int = 0
-    for _ in 0..32:
-        if i >= len(a.args): return true
+    for i in 0..len(a.args):
         if !same_generic_shape(a.args[i], b.args[i], depth + 1): return false
-        i = i + 1
-    return false
+    return true
 
 fn check_arithmetic_binary(st: SemState, lt: String, rt: String, op: String, left_ti: TypeInfo, right_ti: TypeInfo) -> InferResult:
     if op == "+" && lt == "List" && rt == "List":
-        if !same_generic_shape(left_ti, right_ti, 0) || len(left_ti.args) != 1:
+        if !same_generic_shape(left_ti, right_ti, 0):
             let bad_lists: SemState = add_error_here(st, "List concatenation requires matching element types")
             return new_infer_result(error_type(), bad_lists)
         return new_infer_result(left_ti, st)
@@ -971,6 +1009,7 @@ fn check_arithmetic_binary(st: SemState, lt: String, rt: String, op: String, lef
         return new_infer_result(make_type("Tensor"), st)
 
     // Non-tensor arithmetic
+    if is_type_param(lt) || is_type_param(rt) || type_should_skip(lt) || type_should_skip(rt): return new_infer_result(unknown_type(), st)
     if !type_should_skip(lt):
         if lt != "Int":
             if lt != "Float":
@@ -1052,15 +1091,15 @@ fn check_call_expr(st: SemState, callee: Expr, args: List<Expr>) -> InferResult:
     let mut st2: SemState = st
     let mut arg_types: List<TypeInfo> = []
     let mut i: Int = 0
-    for _ in 0..200:
+    while true:
         if i >= len(args):
-            return check_call_resolved(st2, callee, arg_types)
+            return check_call_resolved(st2, callee, args, arg_types)
         let arg: Expr = args[i]
         let ar: InferResult = infer_expr(st2, arg)
         st2 = ar.st
         arg_types.push(ar.type_info)
         i = i + 1
-    return check_call_resolved(st2, callee, arg_types)
+    return check_call_resolved(st2, callee, args, arg_types)
 
 fn substitute_sem_type(t: TypeInfo, params: List<TypeInfo>, concrete: List<TypeInfo>) -> TypeInfo:
     for i in 0..len(params):
@@ -1077,10 +1116,26 @@ fn substitute_sem_type(t: TypeInfo, params: List<TypeInfo>, concrete: List<TypeI
         _ => {}
     return result
 
+// `owner::member`, where `owner` is not a type, needs an import of `owner`.
+fn check_module(st: SemState, owner: String, member: String) -> SemState:
+    if is_defined(st.scope, owner + "::"):
+        if is_defined(st.scope, owner + "::" + member): return st
+        return add_error_here(st, "module '" + owner + "' has no public '" + member + "'")
+    let first: Int = owner.byte_at(0)
+    if first < 97 || first > 122 || is_defined(st.scope, owner): return st
+    return add_error_here(st, "Unknown module '" + owner + "'")
+
 fn check_type_applied_call(st: SemState, applied: Expr, args: List<Expr>) -> InferResult:
     let callee: Expr = expr_type_apply_callee(applied)
     let mut name: String = expr_ident_name(callee)
-    if expr_kind(callee) == "namespace_access": name = expr_ns_member(callee)
+    if expr_kind(callee) == "namespace_access":
+        name = expr_ns_member(callee)
+        let builtin: Bool = name == "from_json" || name == "decode_to"
+        match scope_lookup(st.scope, expr_ns_name(callee) + "::" + name):
+            Some(_) => name = expr_ns_name(callee) + "::" + name
+            _ =>:
+                let checked: SemState = check_module(st, expr_ns_name(callee), name)
+                if !builtin && len(checked.errors) > len(st.errors): return new_infer_result(error_type(), checked)
     let annotations: List<TypeExpr> = expr_type_apply_args(applied)
     if name == "__struct_meta":
         if len(annotations) != 1 || len(args) != 0:
@@ -1112,7 +1167,30 @@ fn check_type_applied_call(st: SemState, applied: Expr, args: List<Expr>) -> Inf
             match signature.return_type:
                 Some(ret) => return new_infer_result(substitute_sem_type(ret, signature.args, concrete), s)
                 _ => return new_infer_result(unknown_type(), s)
-        _ => return new_infer_result(error_type(), add_error_here(st, "Undefined function '" + name + "'"))
+        _ => {}
+    if name == "from_json" || name == "decode_to": return check_typed_decode(st, name, annotations, args)
+    return new_infer_result(error_type(), add_error_here(st, "Undefined function '" + name + "'"))
+
+// from_json::<T>(text) and decode_to::<T>(value), which return Result<T, JsonError>.
+fn check_typed_decode(st: SemState, name: String, annotations: List<TypeExpr>, args: List<Expr>) -> InferResult:
+    if len(annotations) != 1 || len(args) != 1:
+        return new_infer_result(error_type(), add_error_here(st, "'" + name + "' takes one type argument and one value"))
+    let ty: TypeInfo = resolve_type_expr(annotations[0])
+    let mut known: Bool = false
+    match scope_lookup(st.scope, ty.name):
+        Some(sym) => known = sym.kind == "struct"
+        _ => {}
+    if !known: return new_infer_result(error_type(), add_error_here(st, "'" + name + "' needs a struct as its type argument, got '" + ty.name + "'"))
+    match scope_lookup(st.scope, "json_decode_checked"):
+        Some(_) => {}
+        _ => return new_infer_result(error_type(), add_error_here(st, "'" + name + "' needs 'import encoding::json'"))
+    let mut expected: TypeInfo = make_type("JsonValue")
+    if name == "from_json": expected = string_type()
+    let actual: InferResult = infer_expr(st, args[0])
+    let mut s: SemState = actual.st
+    if !type_should_skip(actual.type_info.name) && !types_compatible(expected, actual.type_info):
+        s = add_error_here(s, "'" + name + "' takes a " + expected.name + ", got '" + actual.type_info.name + "'")
+    return new_infer_result(make_generic_type("Result", [ty, make_type("JsonError")]), s)
 
 fn known_explicit_type(st: SemState, ty: TypeInfo) -> Bool:
     let mut known: Bool = is_primitive_type(ty.name) || is_builtin_generic(ty.name) || ty.is_function || ty.name == "Tensor"
@@ -1136,7 +1214,110 @@ fn known_explicit_type(st: SemState, ty: TypeInfo) -> Bool:
         Some(ret) => return known_explicit_type(st, ret)
         _ => return true
 
-fn check_call_resolved(st: SemState, callee: Expr, arg_types: List<TypeInfo>) -> InferResult:
+// The fields of `new Name { ... }`. All of them have to be there unless the
+// others come from another value.
+fn check_fields(st: SemState, name: String, given: List<FieldInit>, complete: Bool) -> SemState:
+    let mut s: SemState = st
+    let mut declared: List<Member> = []
+    match scope_lookup(st.scope, name):
+        Some(sym) => declared = sym.members
+        _ => s = add_error_here(st, "Undefined struct '" + name + "'")
+    let mut seen: List<String> = []
+    for i in 0..len(given):
+        let field: String = given[i].name
+        let index: Int = member_index(declared, field)
+        let previous: TypeInfo = s.expected_type
+        if index >= 0: s.expected_type = declared[index].type_info
+        let r: InferResult = infer_expr(s, given[i].value)
+        s = r.st
+        s.expected_type = previous
+        if index >= 0: s = expect_type(s, declared[index].type_info, r.type_info, given[i].value, "Field '" + field + "' of " + name)
+        if index < 0 && len(declared) > 0: s = add_error_here(s, "struct " + name + " has no field '" + field + "'")
+        if list_contains(seen, field): s = add_error_here(s, "Field '" + field + "' is given twice")
+        seen.push(field)
+    if !complete: return s
+    for i in 0..len(declared):
+        if !list_contains(seen, declared[i].name): s = add_error_here(s, "Field '" + declared[i].name + "' of " + name + " is missing")
+    return s
+
+fn check_method(st: SemState, owner: TypeInfo, method: String, args: List<Expr>, arg_types: List<TypeInfo>) -> InferResult:
+    let name: String = owner.name
+    if name == "Tensor" && (method == "view" || method == "reshape"): return new_infer_result(owner, st)
+    let mut known: List<String> = []
+    if name == "String": known = string_methods()
+    if name == "List": known = ["len", "push", "is_empty", "pop", "reverse", "sort", "concat"]
+    if name == "Map": known = ["len", "contains_key", "contains", "is_empty", "keys", "values", "get", "set", "remove", "delete"]
+    if len(known) > 0:
+        if list_contains(known, method): return new_infer_result(unknown_type(), st)
+        return new_infer_result(error_type(), add_error_here(st, "a " + name + " has no method '" + method + "'"))
+    match scope_lookup(st.scope, name + "." + method):
+        Some(sym) =>:
+            if sym.kind == "method":
+                match sym.type_info.return_type:
+                    Some(ret) => return new_infer_result(ret, check_call_args(st, name + "." + method, sym.type_info, args, arg_types))
+                    _ => {}
+            return new_infer_result(unknown_type(), st)
+        _ => {}
+    match scope_lookup(st.scope, name):
+        Some(sym) =>:
+            // A field can hold a function.
+            if (sym.kind == "struct" || sym.kind == "enum") && len(sym.members) > 0 && member_index(sym.members, method) < 0:
+                return new_infer_result(error_type(), add_error_here(st, name + " has no method '" + method + "'"))
+        _ => {}
+    return new_infer_result(unknown_type(), st)
+
+fn string_methods() -> List<String>:
+    return ["char_at", "substr", "to_upper", "to_lower", "replace", "trim", "trim_start", "trim_end", "concat", "join", "strip", "upper", "lower", "slice", "reverse", "repeat", "center", "pad_start", "pad_end", "byte_at", "find", "index", "len", "count", "starts_with", "ends_with", "contains", "is_empty", "split"]
+
+// Builtins accept several shapes and are named "<builtin>"; their calls are
+// checked when they are lowered.
+fn check_call_args(st: SemState, name: String, signature: TypeInfo, args: List<Expr>, arg_types: List<TypeInfo>) -> SemState:
+    if signature.name == "<variant>":
+        let owners: List<String> = variant_enums(st.scope, name)
+        if len(owners) == 1: return check_variant_args(st, name, owners[0], args, arg_types)
+        if list_contains(owners, st.expected_type.name): return check_variant_args(st, name, st.expected_type.name, args, arg_types)
+    if signature.name != "<fn>": return st
+    let expected: Int = len(signature.param_types)
+    if len(arg_types) != expected:
+        return add_error_here(st, "Function '" + name + "' expects " + str(expected) + " argument(s), got " + str(len(arg_types)))
+    let mut s: SemState = st
+    for i in 0..expected:
+        let want: TypeInfo = signature.param_types[i]
+        let generic: Bool = type_is_listed(signature.args, want.name)
+        if !generic: s = expect_type(s, want, arg_types[i], args[i], "Argument " + str(i + 1) + " of '" + name + "'")
+    return s
+
+// The variant `name` of `enum_name`, or of whichever enum has one that takes
+// these arguments.
+fn check_variant_args(st: SemState, name: String, enum_name: String, args: List<Expr>, arg_types: List<TypeInfo>) -> SemState:
+    let members: List<Member> = members_of(st, enum_name)
+    let index: Int = member_index(members, name)
+    if index < 0: return st
+    let want: List<TypeInfo> = members[index].type_info.param_types
+    if len(want) != len(args):
+        return add_error_here(st, enum_name + "." + name + " holds " + str(len(want)) + " value(s), but " + str(len(args)) + " given")
+    let mut s: SemState = st
+    for i in 0..len(want): s = expect_type(s, want[i], arg_types[i], args[i], "Value " + str(i + 1) + " of " + enum_name + "." + name)
+    return s
+
+fn variant_enums(scope: Scope, name: String) -> List<String>:
+    let mut found: List<String> = []
+    match scope.parent:
+        Some(parent) => found = variant_enums(parent, name)
+        _ => {}
+    for i in 0..len(scope.symbols):
+        if scope.symbols[i].name == name && scope.symbols[i].type_info.name == "<variant>":
+            match scope.symbols[i].type_info.return_type:
+                Some(owner) => found.push(owner.name)
+                _ => {}
+    return found
+
+fn type_is_listed(types: List<TypeInfo>, name: String) -> Bool:
+    for i in 0..len(types):
+        if types[i].name == name: return true
+    return false
+
+fn check_call_resolved(st: SemState, callee: Expr, args: List<Expr>, arg_types: List<TypeInfo>) -> InferResult:
     if expr_kind(callee) == "ident":
         let name: String = expr_ident_name(callee)
         let sym_opt: Option<Symbol> = scope_lookup(st.scope, name)
@@ -1145,41 +1326,47 @@ fn check_call_resolved(st: SemState, callee: Expr, arg_types: List<TypeInfo>) ->
                 if sym.kind == "function":
                     if sym.type_info.is_function:
                         match sym.type_info.return_type:
-                            Some(ret) =>:
-                                // An extern declaration always specifies a complete C
-                                // signature, even when its parameter list is empty.
-                                if sym.type_info.name == "<extern>":
-                                    let checked: SemState = check_extern_arguments(st, sym, arg_types)
-                                    return new_infer_result(ret, checked)
-                                if len(sym.type_info.param_types) > 0:
-                                    if len(arg_types) != len(sym.type_info.param_types):
-                                        let st_argc: SemState = add_error_here(st, "Function '" + name + "' argument count mismatch")
-                                        return new_infer_result(ret, st_argc)
-                                return new_infer_result(ret, st)
+                            Some(ret) => return new_infer_result(ret, check_call_args(st, name, sym.type_info, args, arg_types))
                             _ => return new_infer_result(unknown_type(), st)
                     return new_infer_result(unknown_type(), st)
                 if sym.kind == "agent":
                     return new_infer_result(make_type(sym.name), st)
                 if sym.kind == "struct":
-                    return new_infer_result(make_type(sym.name), st)
+                    let fields: List<Member> = sym.members
+                    if len(fields) != len(args):
+                        return new_infer_result(make_type(sym.name), add_error_here(st, "struct " + name + " has " + str(len(fields)) + " field(s), but " + str(len(args)) + " value(s) given"))
+                    let mut s: SemState = st
+                    for i in 0..len(fields): s = expect_type(s, fields[i].type_info, arg_types[i], args[i], "Field '" + fields[i].name + "' of " + name)
+                    return new_infer_result(make_type(sym.name), s)
                 return new_infer_result(unknown_type(), st)
             _ =>:
                 let st_undef: SemState = add_error_here(st, "Undefined function '" + name + "'")
                 return new_infer_result(error_type(), st_undef)
+    if expr_kind(callee) == "namespace_access":
+        let owner: String = expr_ns_name(callee)
+        if member_index(members_of(st, owner), expr_ns_member(callee)) >= 0:
+            return new_infer_result(make_type(owner), check_variant_args(st, expr_ns_member(callee), owner, args, arg_types))
+        // A name that several modules share, called through one of them.
+        let full: String = owner + "::" + expr_ns_member(callee)
+        match scope_lookup(st.scope, full):
+            Some(sym) =>:
+                match sym.type_info.return_type:
+                    Some(ret) => return new_infer_result(ret, check_call_args(st, full, sym.type_info, args, arg_types))
+                    _ => {}
+            _ => {}
+        match scope_lookup(st.scope, owner + "." + expr_ns_member(callee)):
+            Some(sym) =>:
+                if sym.kind == "method": return check_method(st, make_type(owner), expr_ns_member(callee), args, arg_types)
+            _ => {}
+        match scope_lookup(st.scope, owner):
+            Some(sym) =>:
+                if (sym.kind == "struct" || sym.kind == "enum") && !is_defined(st.scope, expr_ns_member(callee)):
+                    return new_infer_result(error_type(), add_error_here(st, owner + " has no function '" + expr_ns_member(callee) + "'"))
+            _ => {}
     let cr: InferResult = infer_expr(st, callee)
     // v4.53.0: cascade suppression — ERROR callee propagates
     if type_is_error(cr.type_info): return new_infer_result(error_type(), cr.st)
     return new_infer_result(unknown_type(), cr.st)
-
-fn check_extern_arguments(st: SemState, sym: Symbol, args: List<TypeInfo>) -> SemState:
-    let params: List<TypeInfo> = sym.type_info.param_types
-    if len(args) != len(params):
-        return add_error_here(st, "Function '" + sym.name + "' expects " + toString(len(params)) + " argument(s), got " + toString(len(args)))
-    let mut s: SemState = st
-    for i in 0..len(args):
-        if !types_compatible(params[i], args[i]):
-            s = add_error_here(s, "Argument " + toString(i + 1) + " of '" + sym.name + "' expects " + params[i].name + ", got " + args[i].name)
-    return s
 
 // ---------------------------------------------------------------------------
 // Assignment
@@ -1199,24 +1386,25 @@ fn check_assign_expr(st: SemState, target: Expr, op: String, value: Expr) -> Inf
                 // v4.53.0: skip type check if either side is error/unknown
                 if !type_should_skip(sym.type_info.name):
                     if !type_should_skip(vr.type_info.name):
-                        if types_compatible(sym.type_info, vr.type_info) == false:
+                        if !accepts(sym.type_info, vr.type_info):
                             st_assign = add_error_here(st_assign, "Type mismatch in assignment to '" + name + "'")
                 return new_infer_result(void_type(), st_assign)
             _ =>:
                 let st_assign_undef: SemState = add_error_here(vr.st, "Undefined variable '" + name + "'")
                 return new_infer_result(void_type(), st_assign_undef)
-    if expr_kind(target) == "field_access":
-        if expr_field_name(target) == "value":
-            let owner: InferResult = infer_expr(vr.st, expr_field_obj(target))
-            if owner.type_info.name == "Signal" && len(owner.type_info.args) == 1:
-                let actual: String = vr.type_info.name
-                let expected: String = owner.type_info.args[0].name
-                if !type_should_skip(actual) && !type_should_skip(expected) && actual != expected:
-                    return new_infer_result(void_type(), add_error_here(owner.st, "Cannot assign " + actual + " to signal of type " + expected))
-            return new_infer_result(void_type(), owner.st)
     // Field or index target — infer both sides
     let tr: InferResult = infer_expr(vr.st, target)
-    return new_infer_result(void_type(), tr.st)
+    let mut after: SemState = tr.st
+    if op == "=" && expr_kind(target) != "tensor_index" && !accepts(tr.type_info, vr.type_info) && !scope_has_variant_for_enum(after.scope, callee_name_of(value), tr.type_info.name):
+        after = add_error_here(after, "Type mismatch in assignment: expected " + tr.type_info.name + " but the value is " + vr.type_info.name)
+    if expr_kind(target) == "field_access":
+        if expr_kind(expr_field_obj(target)) == "ident":
+            let name: String = expr_ident_name(expr_field_obj(target))
+            match scope_lookup(after.scope, name):
+                Some(sym) =>:
+                    if sym.kind == "computed signal": after = add_error_here(after, "Cannot assign to '" + name + ".value': '" + name + "' is a computed signal")
+                _ => {}
+    return new_infer_result(void_type(), after)
 
 // ---------------------------------------------------------------------------
 // If expression
@@ -1260,8 +1448,8 @@ fn check_match_expr(st: SemState, subject: Expr, arms: List<MatchArm>) -> InferR
     let sr: InferResult = infer_expr(st, subject)
     let mut st2: SemState = sr.st
     let mut i: Int = 0
-    for _ in 0..200:
-        if i >= len(arms): return new_infer_result(unknown_type(), st2)
+    while true:
+        if i >= len(arms): return new_infer_result(unknown_type(), check_all_cases(st2, sr.type_info.name, arms))
         let arm: MatchArm = arms[i]
         let arm_st: SemState = push_scope(st2)
         let bound_st: SemState = bind_pattern(arm_st, arm.pattern)
@@ -1281,6 +1469,70 @@ fn check_match_expr(st: SemState, subject: Expr, arms: List<MatchArm>) -> InferR
         i = i + 1
     return new_infer_result(unknown_type(), st2)
 
+// Reports the values that no arm handles.
+fn check_all_cases(st: SemState, subject: String, arms: List<MatchArm>) -> SemState:
+    let mut covered: List<String> = []
+    let mut partly: List<String> = []
+    for i in 0..len(arms):
+        let mut guarded: Bool = false
+        match arms[i].guard:
+            Some(_) => guarded = true
+            _ => {}
+        let mut alts: List<Pattern> = [arms[i].pattern]
+        if pattern_kind(arms[i].pattern) == "or": alts = pattern_or_alts(arms[i].pattern)
+        for j in 0..len(alts):
+            let name: String = pattern_case(st, alts[j])
+            if name == "" && !guarded: return st
+            if !guarded && matches_any(st, pattern_ctor_args(alts[j])):
+                covered.push(name)
+            else:
+                partly.push(name)
+    let wanted: List<String> = all_cases(st, subject, covered, partly)
+    if len(wanted) == 0: return add_error_here(st, "this match does not handle every value; add a '_' arm")
+    for i in 0..len(wanted):
+        // Nested patterns may cover a case together; they are not examined.
+        if !list_contains(covered, wanted[i]) && !list_contains(partly, wanted[i]):
+            return add_error_here(st, "this match does not handle '" + wanted[i] + "'")
+    return st
+
+// The variant or literal a pattern is about, or "" when it takes any value.
+fn pattern_case(st: SemState, pat: Pattern) -> String:
+    let kind: String = pattern_kind(pat)
+    if kind == "constructor": return pattern_ctor_name(pat)
+    if kind == "literal":
+        let value: Expr = pattern_literal_expr(pat)
+        if expr_kind(value) == "bool_lit": return str(expr_bool_val(value))
+        return "a literal"
+    if kind == "ident":
+        let name: String = pattern_ident_name(pat)
+        if name == "None" || len(variant_enums(st.scope, name)) > 0: return name
+    return ""
+
+fn matches_any(st: SemState, pats: List<Pattern>) -> Bool:
+    for i in 0..len(pats):
+        if pattern_kind(pats[i]) == "or" || pattern_case(st, pats[i]) != "": return false
+    return true
+
+// Every case of the matched type, which the arms tell when the checker does
+// not know it. Empty when the cases cannot be listed.
+fn all_cases(st: SemState, subject: String, covered: List<String>, partly: List<String>) -> List<String>:
+    let used: List<String> = covered + partly
+    if list_contains(used, "a literal"): return []
+    if len(used) == 0 || list_contains(used, "true") || list_contains(used, "false"): return ["true", "false"]
+    if list_contains(used, "Some") || list_contains(used, "None"): return ["Some", "None"]
+    if list_contains(used, "Ok") || list_contains(used, "Err"): return ["Ok", "Err"]
+    let mut owners: List<String> = variant_enums(st.scope, used[0])
+    if list_contains(owners, subject): owners = [subject]
+    for i in 0..len(owners):
+        let members: List<Member> = members_of(st, owners[i])
+        let mut names: List<String> = []
+        for j in 0..len(members): names.push(members[j].name)
+        let mut all: Bool = true
+        for j in 0..len(used):
+            if !list_contains(names, used[j]): all = false
+        if all: return names
+    return used
+
 fn check_match_arm_body(st: SemState, body: MatchArmBody) -> SemState:
     if match_arm_body_kind(body) == "expr":
         let r: InferResult = infer_expr(st, match_arm_body_expr(body))
@@ -1299,7 +1551,7 @@ fn bind_pattern(st: SemState, pat: Pattern) -> SemState:
         let args: List<Pattern> = pattern_ctor_args(pat)
         let mut st2: SemState = st
         let mut i: Int = 0
-        for _ in 0..200:
+        while true:
             if i >= len(args): return st2
             let arg: Pattern = args[i]
             st2 = bind_pattern(st2, arg)
@@ -1323,7 +1575,7 @@ fn check_lambda_expr(st: SemState, params: List<Param>, body: LambdaBody) -> Inf
     let mut i: Int = 0
 
     // Register parameters
-    for _ in 0..200:
+    while true:
         if i >= len(params):
             // Check body
             let body_result: InferResult = check_lambda_body(st2, body)
@@ -1369,19 +1621,18 @@ fn check_spawn_expr(st: SemState, callee: Expr, args: List<Expr>) -> InferResult
     // Infer arguments first
     let mut st2: SemState = st
     let mut i: Int = 0
-    for _ in 0..200:
-        if i < len(args):
-            let arg: Expr = args[i]
-            let ar: InferResult = infer_expr(st2, arg)
-            st2 = ar.st
-            i = i + 1
+    while i < len(args):
+        let arg: Expr = args[i]
+        let ar: InferResult = infer_expr(st2, arg)
+        st2 = ar.st
+        i = i + 1
+    if len(args) > 0: st2 = add_error_here(st2, "'spawn' takes no arguments; give the agent its first values in a message")
     // Then check callee (no nested match-in-if-in-for)
     check_spawn_callee(st2, callee)
 
-fn check_send_expr(st: SemState, value: Expr, target: Expr) -> SemState:
-    let vr: InferResult = infer_expr(st, value)
-    let tr: InferResult = infer_expr(vr.st, target)
-    tr.st
+fn check_send_expr(st: SemState, target: Expr, value: Expr) -> SemState:
+    if expr_kind(target) == "field_access": return check_message(st, target, value)
+    return add_error_here(st, "'<-' sends to an input of an agent, as in 'worker.input <- value'")
 
 // ---------------------------------------------------------------------------
 // Pipe expression
@@ -1433,13 +1684,11 @@ fn check_pipe_expr(st: SemState, left: Expr, right: Expr) -> InferResult:
 // ---------------------------------------------------------------------------
 
 fn check_block(st: SemState, block: Block) -> SemState:
-    let mut st2: SemState = set_span(st, block.span)
-    let mut i: Int = 0
-    for _ in 0..600:
-        if i >= len(block.stmts): return st2
-        let stmt: Stmt = block.stmts[i]
-        st2 = check_stmt(st2, stmt)
-        i = i + 1
+    let mut st2: SemState = st
+    for i in 0..len(block.stmts):
+        if i < len(block.starts): st2 = set_span(st2, block.starts[i])
+        st2 = check_stmt(st2, block.stmts[i])
+    st2.current_span = st.current_span
     return st2
 
 fn check_stmt(st: SemState, stmt: Stmt) -> SemState:
@@ -1453,8 +1702,12 @@ fn check_stmt(st: SemState, stmt: Stmt) -> SemState:
         let value_opt: Option<Expr> = stmt_return_val(stmt)
         match value_opt:
             Some(value) =>:
-                let r_ret: InferResult = infer_expr(st, value)
-                return r_ret.st
+                let previous: TypeInfo = st.expected_type
+                let mut s: SemState = set_expected_type(st, st.current_fn_return)
+                let r: InferResult = infer_expr(s, value)
+                s = set_expected_type(r.st, previous)
+                if st.current_fn_name == "": return s
+                return expect_type(s, st.current_fn_return, r.type_info, value, "'" + st.current_fn_name + "' returns a different type: it")
             _ => return st
     if sk == "for":
         return check_for_stmt(st, stmt_for_var(stmt), stmt_for_iter(stmt), stmt_for_body(stmt))
@@ -1473,10 +1726,6 @@ fn check_stmt(st: SemState, stmt: Stmt) -> SemState:
     if sk == "assert":
         let ar: InferResult = infer_expr(st, stmt_assert_expr(stmt))
         return ar.st
-    if sk == "signal_decl":
-        return check_signal_decl(st, stmt_signal_name(stmt), stmt_signal_mutable(stmt), stmt_signal_type(stmt), stmt_signal_value(stmt))
-    if sk == "stream_decl":
-        return check_stream_decl(st, stmt_stream_name(stmt), stmt_stream_type(stmt), stmt_stream_value(stmt))
     // v5.20.1 Te.5.F.D — let destructure: type-check value + bind
     // each leaf field name in the surrounding scope.
     if sk == "let_destructure":
@@ -1523,17 +1772,16 @@ fn check_let_stmt(st: SemState, name: String, mutable: Bool, type_ann: Option<Ty
     // v4.53.0: skip if either side is unknown/error (cascade suppression)
     if !type_should_skip(ann_type.name):
         if !type_should_skip(value_ti.name):
-            if types_compatible(ann_type, value_ti) == false:
+            if !accepts(ann_type, value_ti):
                 st2 = add_error_here(st2, "Type mismatch: declared type " + ann_type.name + " but initial value is " + value_ti.name)
 
     // Use annotation if available, otherwise inferred
-    let resolved: TypeInfo = ann_type
-    if type_should_skip(ann_type.name):
-        let resolved2: TypeInfo = value_ti
-        let sym: Symbol = new_symbol(name, "variable", resolved2, mutable)
-        return define_in_scope(st2, name, sym)
-    let sym2: Symbol = new_symbol(name, "variable", resolved, mutable)
-    return define_in_scope(st2, name, sym2)
+    let mut resolved: TypeInfo = ann_type
+    if type_should_skip(ann_type.name): resolved = value_ti
+    let mut kind: String = "variable"
+    if expr_kind(value) == "signal_val":
+        if expr_signal_computed(value): kind = "computed signal"
+    return define_in_scope(st2, name, new_symbol(name, kind, resolved, mutable))
 
 // v5.47.0 Cl.1 (Lf.4): get the callee name of a CallExpr or
 // Identifier, returning "" otherwise. Used by check_let_stmt
@@ -1557,30 +1805,17 @@ fn scope_has_variant_for_enum(scope: Scope, variant_name: String, enum_name: Str
     if variant_name == "": return false
     if enum_name == "": return false
     let mut i: Int = len(scope.symbols) - 1
-    let mut hit: Bool = false
-    let mut at_root: Bool = false
-    for _ in 0..1000000:
-        if i < 0: at_root = true
-        if at_root: i = -1
-        if hit: i = -1
-        if i >= 0:
-            let sym: Symbol = scope.symbols[i]
-            if sym.name == variant_name:
-                // Variant constructors store the enum's TypeInfo as
-                // their function-type return_type; bare-variant
-                // symbols store the enum's TypeInfo directly. Check
-                // both shapes.
-                if sym.type_info.name == enum_name: hit = true
-                let ret_opt: Option<TypeInfo> = sym.type_info.return_type
-                let mut got_ret: TypeInfo = unknown_type()
-                let mut have_ret: Bool = false
-                match ret_opt:
-                    Some(rt) => got_ret = rt; have_ret = true
-                    _ => have_ret = false
-                if have_ret:
-                    if got_ret.name == enum_name: hit = true
-            i = i - 1
-    if hit: return true
+    while i >= 0:
+        let sym: Symbol = scope.symbols[i]
+        if sym.name == variant_name:
+            // A variant with a payload is a function that returns the enum;
+            // one without is a value of it.
+            if sym.type_info.name == enum_name: return true
+            match sym.type_info.return_type:
+                Some(made) =>:
+                    if made.name == enum_name: return true
+                _ => {}
+        i = i - 1
     match scope.parent:
         Some(parent) => return scope_has_variant_for_enum(parent, variant_name, enum_name)
         _ => return false
@@ -1597,7 +1832,7 @@ fn define_pattern_bindings(st: SemState, pattern: StructPattern, outer_mut: Bool
     let mut s: SemState = st
     let n: Int = len(pattern.fields)
     let mut i: Int = 0
-    for _ in 0..200:
+    while true:
         if i >= n: return s
         let fp: FieldPattern = pattern.fields[i]
         match fp.sub_pattern:
@@ -1624,7 +1859,7 @@ fn check_let_else(st: SemState, pattern: Pattern, scrutinee: Expr, else_block: B
         let pargs: List<Pattern> = pattern_ctor_args(pattern)
         let mut j: Int = 0
         let nargs: Int = len(pargs)
-        for _ in 0..16:
+        while true:
             if j >= nargs: break
             let arg: Pattern = pargs[j]
             if pattern_kind(arg) == "ident":
@@ -1647,7 +1882,7 @@ fn check_while_let(st: SemState, pattern: Pattern, scrutinee: Expr, body: Block)
         let pargs: List<Pattern> = pattern_ctor_args(pattern)
         let mut j: Int = 0
         let nargs: Int = len(pargs)
-        for _ in 0..16:
+        while true:
             if j >= nargs: break
             let arg: Pattern = pargs[j]
             if pattern_kind(arg) == "ident":
@@ -1666,51 +1901,15 @@ fn check_for_stmt(st: SemState, var_name: String, iterable: Expr, body: Block) -
     let inner: SemState = push_scope(ir.st)
     // Infer loop variable type from iterable
     let mut var_type: TypeInfo = unknown_type()
-    if ir.type_info.kind == "range":
-        var_type = int_type()
-    if ir.type_info.kind == "list":
-        if len(ir.type_info.args) > 0:
-            var_type = ir.type_info.args[0]
+    let source: String = ir.type_info.name
+    if source == "Range": var_type = int_type()
+    if source == "String": var_type = ir.type_info
+    if source == "List" || source == "Map":
+        if len(ir.type_info.args) > 0: var_type = ir.type_info.args[0]
     let sym: Symbol = new_symbol(var_name, "variable", var_type, false)
     let bound: SemState = define_in_scope(inner, var_name, sym)
     let after: SemState = check_block(bound, body)
     return pop_scope(after)
-
-// ---------------------------------------------------------------------------
-// Signal / Stream declarations
-// ---------------------------------------------------------------------------
-
-fn check_signal_decl(st: SemState, name: String, mutable: Bool, type_ann: Option<TypeExpr>, value: Expr) -> SemState:
-    let vr: InferResult = infer_expr(st, value)
-    let ann_type: TypeInfo = resolve_type_opt(type_ann)
-    let resolved: TypeInfo = ann_type
-    if type_should_skip(ann_type.name):
-        let resolved2: TypeInfo = vr.type_info
-        let mut args: List<TypeInfo> = []
-        args.push(resolved2)
-        let sig_type: TypeInfo = make_generic_type("Signal", args)
-        let sym: Symbol = new_symbol(name, "variable", sig_type, mutable)
-        return define_in_scope(vr.st, name, sym)
-    let mut args2: List<TypeInfo> = []
-    args2.push(resolved)
-    let sig_type2: TypeInfo = make_generic_type("Signal", args2)
-    let sym2: Symbol = new_symbol(name, "variable", sig_type2, mutable)
-    return define_in_scope(vr.st, name, sym2)
-
-fn check_stream_decl(st: SemState, name: String, type_ann: Option<TypeExpr>, value: Expr) -> SemState:
-    let vr: InferResult = infer_expr(st, value)
-    let ann_type: TypeInfo = resolve_type_opt(type_ann)
-    let resolved: TypeInfo = ann_type
-    if type_should_skip(ann_type.name):
-        let resolved2: TypeInfo = vr.type_info
-        let args: List<TypeInfo> = []
-        let stream_type: TypeInfo = make_generic_type("Stream", args)
-        let sym: Symbol = new_symbol(name, "variable", stream_type, false)
-        return define_in_scope(vr.st, name, sym)
-    let args2: List<TypeInfo> = []
-    let stream_type2: TypeInfo = make_generic_type("Stream", args2)
-    let sym2: Symbol = new_symbol(name, "variable", stream_type2, false)
-    return define_in_scope(vr.st, name, sym2)
 
 // ---------------------------------------------------------------------------
 // Definition registration (first pass)
@@ -1719,37 +1918,21 @@ fn check_stream_decl(st: SemState, name: String, type_ann: Option<TypeExpr>, val
 fn register_definitions(st: SemState, program: Program) -> SemState:
     let mut st2: SemState = st
     let mut i: Int = 0
-    for _ in 0..2000:
+    while true:
         if i >= len(program.definitions): return st2
         let def: Definition = program.definitions[i]
         st2 = register_def(st2, def)
         i = i + 1
     return st2
 
-// Match a typed parameter so the self-hosted lowerer preserves the
-// TypeExpr payload. An omitted C return type means Void.
+// A C function without a return type returns nothing.
 fn extern_return_type(annotation: Option<TypeExpr>) -> TypeInfo:
     match annotation:
         Some(t) => return resolve_type_expr(t)
         _ => return void_type()
 
-fn register_extern_signature(st: SemState, def: Definition) -> SemState:
-    let abi: String = def_extern_abi(def)
-    if abi != "C":
-        return add_error_here(st, "Unsupported ABI '" + abi + "'")
-    let name: String = def_extern_name(def)
-    let params: List<Param> = def_extern_params(def)
-    let mut types: List<TypeInfo> = []
-    for i in 0..len(params):
-        types.push(resolve_type_opt(params[i].type_annotation))
-    let ret: TypeInfo = extern_return_type(def_extern_return_type(def))
-    let mut signature: TypeInfo = make_fn_type(types, ret)
-    signature.name = "<extern>"
-    return define_in_scope(st, name, new_symbol(name, "function", signature, false))
-
 fn register_def(st: SemState, def: Definition) -> SemState:
     let dk: String = def_kind(def)
-    if dk == "extern_fn_def": return register_extern_signature(st, def)
     // v4.78.0 (CARRY_FORWARD A10b): handle const_def early, before the
     // long if-chain, to work around a codegen issue where later branches
     // are unreachable in the compiled binary.
@@ -1763,7 +1946,7 @@ fn register_def(st: SemState, def: Definition) -> SemState:
         let data: FnDefData = def_fn_data(def)
         let mut params: List<TypeInfo> = []
         let mut pi: Int = 0
-        for _ in 0..200:
+        while true:
             if pi >= len(data.params):
                 let ret: TypeInfo = resolve_type_opt(data.return_type)
                 let mut fn_type: TypeInfo = make_fn_type(params, ret)
@@ -1774,39 +1957,64 @@ fn register_def(st: SemState, def: Definition) -> SemState:
                 return define_in_scope(st, data.name, sym_fn)
             let p: Param = data.params[pi]
             let pt: TypeInfo = resolve_type_opt(p.type_annotation)
-            if len(data.type_params) > 0: params.push(pt)
+            params.push(pt)
             pi = pi + 1
         return st
+    if dk == "extern_fn_def":
+        let name: String = def_extern_name(def)
+        let declared: List<Param> = def_extern_params(def)
+        let mut params: List<TypeInfo> = []
+        for i in 0..len(declared): params.push(resolve_type_opt(declared[i].type_annotation))
+        if def_extern_abi(def) != "C": return add_error_here(st, "Unsupported ABI '" + def_extern_abi(def) + "'")
+        let signature: TypeInfo = make_fn_type(params, extern_return_type(def_extern_return_type(def)))
+        return define_in_scope(st, name, new_symbol(name, "function", signature, false))
     if dk == "agent_def":
         let data: AgentDefData = def_agent_data(def)
-        let sym_agent: Symbol = new_symbol(data.name, "agent", make_type(data.name), false)
-        return define_in_scope(st, data.name, sym_agent)
+        let mut with_ports: SemState = define_in_scope(st, data.name, new_symbol(data.name, "agent", make_type(data.name), false))
+        for i in 0..len(data.inputs):
+            let port: String = data.name + "." + data.inputs[i].name
+            with_ports = define_in_scope(with_ports, port, new_symbol(port, "input", resolve_type_expr(data.inputs[i].type_annotation), false))
+        for i in 0..len(data.outputs):
+            let port: String = data.name + "." + data.outputs[i].name
+            with_ports = define_in_scope(with_ports, port, new_symbol(port, "output", resolve_type_expr(data.outputs[i].type_annotation), false))
+        return with_ports
     if dk == "pipe_def":
         let sym_pipe: Symbol = new_symbol("pipe", "pipe", unknown_type(), false)
         return define_in_scope(st, "pipe", sym_pipe)
     if dk == "struct_def":
         let data: StructDefData = def_struct_data(def)
-        let sym_struct: Symbol = new_symbol(data.name, "struct", make_type(data.name), false)
-        let mut st2: SemState = define_in_scope(st, data.name, sym_struct)
-        // Register __new_StructName constructor function
-        let ctor_name: String = "__new_" + data.name
-        let ctor_type: TypeInfo = make_builtin_fn_type(make_type(data.name))
-        let ctor_sym: Symbol = new_symbol(ctor_name, "function", ctor_type, false)
-        st2 = define_in_scope(st2, ctor_name, ctor_sym)
-        return st2
+        let mut sym_struct: Symbol = new_symbol(data.name, "struct", make_type(data.name), false)
+        for i in 0..len(data.fields):
+            let ty: TypeInfo = forget_params(resolve_type_expr(data.fields[i].type_annotation), data.type_params)
+            sym_struct.members.push(new Member { name: data.fields[i].name, type_info: ty })
+        return define_in_scope(st, data.name, sym_struct)
     if dk == "enum_def":
         let data: EnumDefData = def_enum_data(def)
-        let sym_enum: Symbol = new_symbol(data.name, "enum", make_type(data.name), false)
+        let mut sym_enum: Symbol = new_symbol(data.name, "enum", make_type(data.name), false)
+        for i in 0..len(data.variants):
+            let mut variant: TypeInfo = make_builtin_fn_type(make_type(data.name))
+            variant.name = "<variant>"
+            let types: List<TypeExpr> = data.variants[i].fields
+            for j in 0..len(types): variant.param_types.push(forget_params(resolve_type_expr(types[j]), data.type_params))
+            sym_enum.members.push(new Member { name: data.variants[i].name, type_info: variant })
         let mut st2: SemState = define_in_scope(st, data.name, sym_enum)
-        let mut vi: Int = 0
-        for _ in 0..200:
-            if vi >= len(data.variants): return st2
-            let v: EnumVariant = data.variants[vi]
-            let variant_type: TypeInfo = make_builtin_fn_type(make_type(data.name))
-            let vsym: Symbol = new_symbol(v.name, "function", variant_type, false)
-            st2 = define_in_scope(st2, v.name, vsym)
-            vi = vi + 1
+        for i in 0..len(sym_enum.members):
+            let variant: Member = sym_enum.members[i]
+            st2 = define_in_scope(st2, variant.name, new_symbol(variant.name, "function", variant.type_info, false))
         return st2
+    if dk == "impl_def":
+        let target: String = def_impl_target(def)
+        let methods: List<FnDefData> = def_impl_methods(def)
+        let mut s: SemState = st
+        for i in 0..len(methods):
+            let key: String = target + "." + methods[i].name
+            let mut params: List<TypeInfo> = []
+            for j in 0..len(methods[i].params):
+                let param: Param = methods[i].params[j]
+                if param.name != "self": params.push(forget_params(resolve_type_opt(param.type_annotation), methods[i].type_params))
+            let ret: TypeInfo = forget_params(resolve_type_opt(methods[i].return_type), methods[i].type_params)
+            s = define_in_scope(s, key, new_symbol(key, "method", make_fn_type(params, ret), false))
+        return s
     if dk == "type_alias":
         let name: String = def_type_alias_name(def)
         let resolved: TypeInfo = resolve_type_expr(def_type_alias_type(def))
@@ -1818,7 +2026,7 @@ fn register_def(st: SemState, def: Definition) -> SemState:
         let mut st2: SemState = st
         if len(items) > 0:
             let mut ii: Int = 0
-            for _ in 0..200:
+            while true:
                 if ii >= len(items): return st2
                 let item: String = items[ii]
                 let sym_item: Symbol = new_symbol(item, "variable", unknown_type(), false)
@@ -1844,7 +2052,7 @@ fn register_def(st: SemState, def: Definition) -> SemState:
         let mut st2_trait: SemState = define_in_scope(st, trait_name, sym_trait)
         // Register each trait method as "TraitName.method_name" for impl validation
         let mut tmi: Int = 0
-        for _ in 0..200:
+        while true:
             if tmi >= len(trait_methods): return st2_trait
             let tm: FnDefData = trait_methods[tmi]
             let tm_key: String = trait_name + "." + tm.name
@@ -1872,12 +2080,14 @@ fn register_def(st: SemState, def: Definition) -> SemState:
 
 fn check_definitions(st: SemState, program: Program) -> SemState:
     let mut st2: SemState = st
-    let mut i: Int = 0
-    for _ in 0..2000:
-        if i >= len(program.definitions): return st2
-        let def: Definition = program.definitions[i]
-        st2 = check_def(st2, def)
-        i = i + 1
+    for i in 0..len(program.definitions):
+        if i < len(program.origins): st2 = enter_definition(st2, program.origins[i])
+        st2 = check_def(st2, program.definitions[i])
+    return st2
+
+fn enter_definition(st: SemState, origin: SourcePos) -> SemState:
+    let mut st2: SemState = set_span(st, origin.span)
+    st2.filename = origin.file
     return st2
 
 fn check_def(st: SemState, def: Definition) -> SemState:
@@ -1897,19 +2107,102 @@ fn check_def(st: SemState, def: Definition) -> SemState:
 // Function body checking
 // ---------------------------------------------------------------------------
 
+// Whether `block` always ends with a value, or never gets to its end.
+fn gives_value(block: Block) -> Bool:
+    if len(block.stmts) == 0: return false
+    let last: Stmt = block.stmts[len(block.stmts) - 1]
+    let kind: String = stmt_kind(last)
+    if kind == "return" || kind == "break" || kind == "continue": return true
+    if kind == "while":
+        match stmt_while_cond(last):
+            BoolLit(forever) => return forever && !has_break(stmt_while_body(last))
+            _ => return false
+    if kind != "expr_stmt": return false
+    let e: Expr = stmt_expr(last)
+    let ek: String = expr_kind(e)
+    if ek == "assign" || ek == "send": return false
+    if ek == "if": return gives_value(expr_if_then(e)) && else_gives_value(expr_if_else(e))
+    if ek == "if_let":
+        match expr_iflet_else(e):
+            Some(otherwise) => return gives_value(expr_iflet_then(e)) && gives_value(otherwise)
+            _ => return false
+    if ek == "match":
+        let arms: List<MatchArm> = expr_match_arms(e)
+        for i in 0..len(arms):
+            if match_arm_body_kind(arms[i].body) == "block" && !gives_value(match_arm_body_block(arms[i].body)): return false
+    return true
+
+fn else_gives_value(clause: Option<ElseClause>) -> Bool:
+    match clause:
+        Some(ec) =>:
+            if else_clause_kind(ec) == "else_block": return gives_value(else_clause_block(ec))
+            return gives_value(else_clause_then(ec)) && else_gives_value(else_clause_else(ec))
+        _ => return false
+
+// Whether a `break` in `block` ends the loop around it.
+fn has_break(block: Block) -> Bool:
+    for i in 0..len(block.stmts):
+        let s: Stmt = block.stmts[i]
+        if stmt_kind(s) == "break": return true
+        if stmt_kind(s) == "expr_stmt":
+            let e: Expr = stmt_expr(s)
+            if expr_kind(e) == "if" && (has_break(expr_if_then(e)) || else_has_break(expr_if_else(e))): return true
+            if expr_kind(e) == "if_let":
+                if has_break(expr_iflet_then(e)): return true
+                match expr_iflet_else(e):
+                    Some(otherwise) =>:
+                        if has_break(otherwise): return true
+                    _ => {}
+            if expr_kind(e) == "match":
+                let arms: List<MatchArm> = expr_match_arms(e)
+                for j in 0..len(arms):
+                    if match_arm_body_kind(arms[j].body) == "block" && has_break(match_arm_body_block(arms[j].body)): return true
+    return false
+
+fn else_has_break(clause: Option<ElseClause>) -> Bool:
+    match clause:
+        Some(ec) =>:
+            if else_clause_kind(ec) == "else_block": return has_break(else_clause_block(ec))
+            return has_break(else_clause_then(ec)) || else_has_break(else_clause_else(ec))
+        _ => return false
+
+// `body`, with a plain value at its end written as a `return`.
+fn with_result(body: Block) -> Block:
+    let last: Int = len(body.stmts) - 1
+    if last < 0 || stmt_kind(body.stmts[last]) != "expr_stmt": return body
+    let result: Expr = stmt_expr(body.stmts[last])
+    let kind: String = expr_kind(result)
+    if list_contains(["if", "if_let", "match", "assign", "send"], kind): return body
+    if kind == "call" && expr_kind(expr_call_callee(result)) == "ident":
+        if list_contains(["panic", "abort", "exit", "__mn_exit"], expr_ident_name(expr_call_callee(result))): return body
+    let mut changed: Block = body
+    changed.stmts[last] = Stmt::Return(Some(result))
+    return changed
+
 fn check_fn_body(st: SemState, data: FnDefData) -> SemState:
-    let inner: SemState = push_scope(set_span(st, data.span))
+    let mut inner: SemState = push_scope(st)
+    if data.span.line > 0: inner = set_span(inner, data.span)
+    for i in 0..len(data.aliases):
+        // An imported module has no target, nor does a name that its import does not list.
+        if data.aliases[i].target == "":
+            let kind: String = if data.aliases[i].name.ends_with("::") { "module" } else { "hidden" }
+            inner = define_in_scope(inner, data.aliases[i].name, new_symbol(data.aliases[i].name, kind, unknown_type(), false))
+        match scope_lookup(inner.scope, data.aliases[i].target):
+            Some(sym) => inner = define_in_scope(inner, data.aliases[i].name, new_symbol(data.aliases[i].name, sym.kind, sym.type_info, sym.mutable))
+            _ => {}
     // v4.52.0: set function context for ? operator validation
     let ret_type: TypeInfo = resolve_type_opt(data.return_type)
     let mut st2: SemState = set_fn_context(inner, data.name, ret_type)
 
     // Register parameters
     let mut pi: Int = 0
-    for _ in 0..200:
+    while true:
         if pi >= len(data.params):
-            // Check body
-            let after: SemState = check_block(st2, data.body)
-            return pop_scope(after)
+            let mut body: Block = data.body
+            if ret_type.name != "Void" && !type_should_skip(ret_type.name):
+                if !gives_value(body): st2 = add_error_here(st2, "'" + data.name + "' can end without returning a value of type " + type_text(ret_type))
+                body = with_result(body)
+            return pop_scope(check_block(st2, body))
         let p: Param = data.params[pi]
         let pt: TypeInfo = resolve_type_opt(p.type_annotation)
         let sym: Symbol = new_symbol(p.name, "param", pt, false)
@@ -1922,52 +2215,118 @@ fn check_fn_body(st: SemState, data: FnDefData) -> SemState:
 // Agent body checking
 // ---------------------------------------------------------------------------
 
+fn is_self(expr: Expr) -> Bool:
+    return expr_kind(expr) == "ident" && expr_ident_name(expr) == "self"
+
 fn check_agent_body(st: SemState, data: AgentDefData) -> SemState:
-    let inner: SemState = push_scope(set_span(st, data.span))
-    let mut st2: SemState = inner
+    let who: String = "agent " + data.name
+    let mut s: SemState = push_scope(st)
+    if len(data.inputs) != 1: s = add_error_here(s, who + " needs exactly one input, but has " + toString(len(data.inputs)))
+    if len(data.outputs) > 1: s = add_error_here(s, who + " can have only one output, but has " + toString(len(data.outputs)))
 
-    // Register self
-    let self_sym: Symbol = new_symbol("self", "variable", make_type(data.name), false)
-    st2 = define_in_scope(st2, "self", self_sym)
+    for i in 0..len(data.state):
+        let name: String = stmt_let_name(data.state[i])
+        let value: Expr = stmt_let_value(data.state[i])
+        let mut ty: TypeInfo = resolve_type_opt(stmt_let_type(data.state[i]))
+        let vr: InferResult = infer_expr(s, value)
+        s = vr.st
+        if type_should_skip(ty.name):
+            if literal_type_name(value) == "": s = add_error_here(s, "state '" + name + "' of " + who + " needs a type, as in 'let " + name + ": Int = ...'")
+            ty = vr.type_info
+        else if !types_compatible(ty, vr.type_info):
+            s = add_error_here(s, "Type mismatch: state '" + name + "' of " + who + " is " + ty.name + " but its first value is " + vr.type_info.name)
+        s = define_in_scope(s, data.name + ".self." + name, new_symbol(data.name + ".self." + name, "state", ty, true))
 
-    // Register inputs
-    let mut ii: Int = 0
-    for _ in 0..200:
-        if ii >= len(data.inputs):
-            // Register outputs
-            let mut oi: Int = 0
-            for _ in 0..200:
-                if oi >= len(data.outputs):
-                    // Check state bindings
-                    let mut si_idx: Int = 0
-                    for _ in 0..200:
-                        if si_idx >= len(data.state):
-                            // Check methods
-                            let mut mi: Int = 0
-                            for _ in 0..200:
-                                if mi >= len(data.methods):
-                                    return pop_scope(st2)
-                                let method: FnDefData = data.methods[mi]
-                                st2 = check_fn_body(st2, method)
-                                mi = mi + 1
-                            return pop_scope(st2)
-                        let state_stmt: Stmt = data.state[si_idx]
-                        st2 = check_stmt(st2, state_stmt)
-                        si_idx = si_idx + 1
-                    return pop_scope(st2)
-                let out: AgentOutput = data.outputs[oi]
-                let out_type: TypeInfo = resolve_type_expr(out.type_annotation)
-                let out_sym: Symbol = new_symbol(out.name, "variable", out_type, false)
-                st2 = define_in_scope(st2, out.name, out_sym)
-                oi = oi + 1
-            return pop_scope(st2)
-        let inp: AgentInput = data.inputs[ii]
-        let inp_type: TypeInfo = resolve_type_expr(inp.type_annotation)
-        let inp_sym: Symbol = new_symbol(inp.name, "variable", inp_type, false)
-        st2 = define_in_scope(st2, inp.name, inp_sym)
-        ii = ii + 1
+    s = define_in_scope(s, "self", new_symbol("self", "variable", make_type(data.name), false))
+    let mut handles: Bool = false
+    for i in 0..len(data.methods):
+        let method: FnDefData = drop_self_param(data.methods[i])
+        if method.name == "handle":
+            handles = true
+            s = check_agent_handler(s, data, method)
+        if (method.name == "on_init" || method.name == "on_stop") && len(method.params) > 0:
+            s = add_error_here(s, "'" + method.name + "' of " + who + " takes no parameters")
+        s = check_fn_body(s, method)
+    if !handles: s = add_error_here(s, who + " needs a 'handle' function for its messages")
+    return pop_scope(s)
 
-    return pop_scope(st2)
+// `self` is always available in an agent, so writing it is optional.
+fn drop_self_param(method: FnDefData) -> FnDefData:
+    let mut kept: List<Param> = []
+    for i in 0..len(method.params):
+        if i > 0 || method.params[i].name != "self": kept.push(method.params[i])
+    let mut plain: FnDefData = method
+    plain.params = kept
+    return plain
+
+// `handle` takes one message and returns one reply.
+fn check_agent_handler(st: SemState, data: AgentDefData, handler: FnDefData) -> SemState:
+    let mut s: SemState = st
+    let who: String = "'handle' of agent " + data.name
+    if len(handler.params) != 1: return add_error_here(s, who + " takes exactly one message")
+    if len(data.inputs) == 1:
+        let want: String = type_text(resolve_type_expr(data.inputs[0].type_annotation))
+        let got: String = type_text(resolve_type_opt(handler.params[0].type_annotation))
+        if want != got: s = add_error_here(s, who + " takes " + got + ", but input '" + data.inputs[0].name + "' is " + want)
+    let mut returned: String = "nothing"
+    match handler.return_type:
+        Some(ret) =>:
+            returned = type_text(resolve_type_expr(ret))
+            if returned == "Void": returned = "nothing"
+        _ => {}
+    let mut reply: String = "nothing"
+    if len(data.outputs) == 1: reply = type_text(resolve_type_expr(data.outputs[0].type_annotation))
+    if returned == reply: return s
+    if len(data.outputs) == 0: return add_error_here(s, who + " returns " + returned + ", but the agent has no output")
+    return add_error_here(s, who + " returns " + returned + ", but output '" + data.outputs[0].name + "' is " + reply)
+
+fn is_number(t: TypeInfo) -> Bool = t.name == "Int" || t.name == "Float"
+
+fn type_text(t: TypeInfo) -> String:
+    if len(t.args) == 0: return t.name
+    let mut args: List<String> = []
+    for i in 0..len(t.args): args.push(type_text(t.args[i]))
+    return t.name + "<" + join(", ", args) + ">"
+
+fn is_agent_type(st: SemState, ty: TypeInfo) -> Bool:
+    match scope_lookup(st.scope, ty.name):
+        Some(sym) => return sym.kind == "agent"
+        _ => return false
+
+// Check `expr`, which names an agent's `want` port ("input" or "output"), and
+// give the type that travels through it.
+fn check_port(st: SemState, expr: Expr, want: String) -> InferResult:
+    let obj: InferResult = infer_expr(st, expr_field_obj(expr))
+    if type_should_skip(obj.type_info.name): return new_infer_result(unknown_type(), obj.st)
+    let name: String = expr_field_name(expr)
+    let who: String = "agent " + obj.type_info.name
+    if !is_agent_type(obj.st, obj.type_info): return new_infer_result(error_type(), add_error_here(obj.st, "only an agent has an " + want + " '" + name + "', but this is " + type_text(obj.type_info)))
+    match scope_lookup(obj.st.scope, obj.type_info.name + "." + name):
+        Some(sym) =>:
+            if sym.kind == want: return new_infer_result(sym.type_info, obj.st)
+            return new_infer_result(error_type(), add_error_here(obj.st, "'" + name + "' is an " + sym.kind + " of " + who + ", not an " + want))
+        _ => return new_infer_result(error_type(), add_error_here(obj.st, who + " has no " + want + " '" + name + "'"))
+
+fn check_message(st: SemState, port: Expr, value: Expr) -> SemState:
+    let want: InferResult = check_port(st, port, "input")
+    let mut hinted: SemState = want.st
+    if !type_should_skip(want.type_info.name): hinted = set_expected_type(want.st, want.type_info)
+    let got: InferResult = infer_expr(hinted, value)
+    let s: SemState = set_expected_type(got.st, st.expected_type)
+    if types_compatible(want.type_info, got.type_info): return s
+    return add_error_here(s, "cannot send " + type_text(got.type_info) + " to input '" + expr_field_name(port) + "': expected " + type_text(want.type_info))
+
+// `a.port.try_send(value)` and `a.port.recv_timeout(ms)`.
+fn is_port_call(method: String, obj: Expr) -> Bool = (method == "try_send" || method == "recv_timeout") && expr_kind(obj) == "field_access"
+
+fn check_port_call(st: SemState, port: Expr, method: String, args: List<Expr>) -> InferResult:
+    if len(args) != 1: return new_infer_result(error_type(), add_error_here(st, "'" + method + "' takes one argument"))
+    if method == "try_send": return new_infer_result(bool_type(), check_message(st, port, args[0]))
+    let reply: InferResult = check_port(st, port, "output")
+    let ms: InferResult = infer_expr(reply.st, args[0])
+    let mut s: SemState = ms.st
+    if !types_compatible(int_type(), ms.type_info): s = add_error_here(s, "'recv_timeout' takes a number of milliseconds")
+    return new_infer_result(make_generic_type("Option", [reply.type_info]), s)
 
 // ---------------------------------------------------------------------------
 // Impl block checking
@@ -1996,7 +2355,7 @@ fn check_impl_body(st: SemState, target: String, trait_name_opt: Option<String>,
         _ => {}
 
     let mut mi: Int = 0
-    for _ in 0..200:
+    while true:
         if mi >= len(methods): return st2
         let method: FnDefData = methods[mi]
         st2 = check_fn_body(st2, method)
@@ -2006,18 +2365,13 @@ fn check_impl_body(st: SemState, target: String, trait_name_opt: Option<String>,
 fn validate_trait_methods(st: SemState, trait_name: String, target: String, impl_methods: List<FnDefData>) -> SemState:
     // Build list of implemented method names
     let mut impl_names: List<String> = []
-    let mut ii: Int = 0
-    for _ in 0..200:
-        if ii >= len(impl_methods): ii = len(impl_methods) + 1
-        if ii < len(impl_methods):
-            impl_names.push(impl_methods[ii].name)
-            ii = ii + 1
+    for i in 0..len(impl_methods): impl_names.push(impl_methods[i].name)
 
     // Check each registered trait method "TraitName.method" exists in impl
     let mut st2: SemState = st
     let mut ti: Int = 0
     let scope_syms: List<Symbol> = st.scope.symbols
-    for _ in 0..10000:
+    while true:
         if ti >= len(scope_syms): return st2
         let sym: Symbol = scope_syms[ti]
         if sym.kind == "trait_method":
@@ -2033,7 +2387,7 @@ fn validate_trait_methods(st: SemState, trait_name: String, target: String, impl
 
 fn list_contains(lst: List<String>, item: String) -> Bool:
     let mut i: Int = 0
-    for _ in 0..200:
+    while true:
         if i >= len(lst): return false
         if lst[i] == item: return true
         i = i + 1
@@ -2078,7 +2432,7 @@ fn check_pipe_stages(st: SemState, data: PipeDefData) -> SemState:
     let mut prev_output: TypeInfo = unknown_type()
     let mut si_idx: Int = 0
 
-    for _ in 0..200:
+    while true:
         if si_idx >= len(data.stages): return st2
         let stage: Expr = data.stages[si_idx]
         prev_output = check_pipe_stage_type(st2, stage, data.name)
@@ -2099,6 +2453,17 @@ fn register_builtins(st: SemState) -> SemState:
     st2 = define_in_scope(st2, "print", print_sym)
     let println_sym: Symbol = new_symbol("println", "function", make_builtin_fn_type(void_type()), false)
     st2 = define_in_scope(st2, "println", println_sym)
+
+    let mut panic_type: TypeInfo = make_builtin_fn_type(void_type())
+    panic_type.name = "<fn>"
+    panic_type.param_types.push(string_type())
+    st2 = define_in_scope(st2, "panic", new_symbol("panic", "function", panic_type, false))
+
+    // String builder. `sb_to_string` ends it: do not use the builder afterwards.
+    let builder: TypeInfo = make_type("StringBuilder")
+    st2 = define_in_scope(st2, "sb_create", new_symbol("sb_create", "function", make_builtin_fn_type(builder), false))
+    st2 = define_in_scope(st2, "sb_append", new_symbol("sb_append", "function", make_fn_type([builder, string_type()], void_type()), false))
+    st2 = define_in_scope(st2, "sb_to_string", new_symbol("sb_to_string", "function", make_fn_type([builder], string_type()), false))
 
     // len -> Int
     let len_sym: Symbol = new_symbol("len", "function", make_builtin_fn_type(int_type()), false)
@@ -2167,7 +2532,7 @@ fn register_builtins(st: SemState) -> SemState:
     st2 = define_in_scope(st2, "__mn_str_eprintln", eprintln_sym)
     let system_sym: Symbol = new_symbol("__mn_system", "function", make_builtin_fn_type(int_type()), false)
     st2 = define_in_scope(st2, "__mn_system", system_sym)
-    let fwrite_sym: Symbol = new_symbol("__mn_file_write", "function", make_builtin_fn_type(void_type()), false)
+    let fwrite_sym: Symbol = new_symbol("__mn_file_write", "function", make_builtin_fn_type(int_type()), false)
     st2 = define_in_scope(st2, "__mn_file_write", fwrite_sym)
     let cache_lookup_sym: Symbol = new_symbol("__mn_build_cache_lookup", "function", make_builtin_fn_type(int_type()), false)
     st2 = define_in_scope(st2, "__mn_build_cache_lookup", cache_lookup_sym)

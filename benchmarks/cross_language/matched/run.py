@@ -15,10 +15,14 @@ import time
 from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
 
+from trees import load_pair, native_mir_flags, write_metadata
+
 PIN = "89620a4caf077aabd7fe805491d1100e516b73e4"
 RATTLE_SHA = "f33002fbf311d44a0c1d4df229dbcbed5bdb06e401a992fb12f615fdc35747e0"
 HERE = Path(__file__).resolve().parent
 PROGRAMS = ["gcc", "clang", "Rattle", "Rust", "Mapanare", "Bootstrap"]
+# Added by --baseline: the same two compilers from an earlier checkout.
+BASELINE = ["Baseline-Mapanare", "Baseline-Bootstrap"]
 SEEDS = [101, 202, 303, 404, 505, 606, 707, 808]
 CASES = ["csv", "sort", "sorted", "lookup16K", "lookup64M", "blur", "hist", "histSkew"]
 HELPERS = ["bench_start", "bench_stop", "bench_read_u32", "bench_write_u32", "bench_write_u8"]
@@ -54,7 +58,8 @@ def prepare(args):
     shutil.copyfile(HERE / "bench.c", "bench.c")
     shutil.copyfile(args.runtime, "runtime.a")
     shutil.copy2(args.mnc, "mnc")
-    if sha((args.rattle / "bin/rattle").read_bytes()) != RATTLE_SHA:
+    # Paired Mapanare runs need no Rattle. The reference data are still checked.
+    if args.rattle and sha((args.rattle / "bin/rattle").read_bytes()) != RATTLE_SHA:
         raise RuntimeError("Unexpected Rattle compiler hash")
     sp.run(["clang", "-O2", "-c", "bench.c", "-o", "bench.o"], check=True)
     seeds = [17] if args.pilot else [17, *SEEDS]
@@ -81,6 +86,16 @@ def build(args, program, opt, iteration):
     flag = f"-O{opt}"
     vector = ["-mavx2"] if opt else []
     commands = []
+    mnc, runtime, env = "./mnc", "runtime.a", None
+    trees = getattr(args, "trees", None)
+    if trees and program.removeprefix("Baseline-") in ("Mapanare", "Bootstrap"):
+        tree = trees[0] if program.startswith("Baseline-") else trees[1]
+        mnc, runtime = f"./{tree.label}/mnc", f"{tree.label}/runtime.a"
+        env = tree.env(Path(tree.label).absolute())
+    native = program.endswith("Mapanare")
+    # Probe before the clock starts. Unsupported requests stop the run here.
+    mir = getattr(args, "native_mir", "default")
+    mir = native_mir_flags(Path(mnc).absolute(), Path("tasks.mn"), mir) if native else ()
     if program in ("clang", "gcc"):
         commands.append(([program, "-std=c17", flag, *vector, "tasks.c", "-o", exe], None))
     elif program == "Rust":
@@ -127,8 +142,8 @@ def build(args, program, opt, iteration):
             )
         )
     else:
-        if program == "Mapanare":
-            commands.append((["./mnc", "emit-llvm", "tasks.mn", flag], ll))
+        if native:
+            commands.append(([mnc, "emit-llvm", "tasks.mn", *mir], ll))
         else:
             commands.append(
                 ([sys.executable, "-m", "mapanare", "emit-llvm", "tasks.mn", flag, "-o", ll], None)
@@ -141,7 +156,7 @@ def build(args, program, opt, iteration):
                     *vector,
                     ll,
                     "bench.o",
-                    "runtime.a",
+                    runtime,
                     "-lm",
                     "-lpthread",
                     "-ldl",
@@ -155,11 +170,11 @@ def build(args, program, opt, iteration):
     for cmd, redirect in commands:
         if redirect:
             with redirect.open("wb") as stdout:
-                sp.run(cmd, check=True, stdout=stdout)
+                sp.run(cmd, check=True, stdout=stdout, env=env)
         else:
-            sp.run(cmd, check=True, stdout=sp.DEVNULL)
+            sp.run(cmd, check=True, stdout=sp.DEVNULL, env=env)
     elapsed = time.monotonic_ns() - start
-    if program == "Mapanare":
+    if native:
         ir = ll.read_text()
         for name in HELPERS:
             if not re.search(r"declare .*@" + name + r"\(", ir):
@@ -195,7 +210,12 @@ def measure(exe, case, seed, info):
     return int(timing[1])
 
 
-def order(i):
+def order(i, round=0):
+    if len(PROGRAMS) != 6 or round:
+        # Eight builds take each position once over eight seeds. Later rounds
+        # shift again so that a seed does not always meet the same order.
+        offset = (i + 3 * round) % len(PROGRAMS)
+        return PROGRAMS[offset:] + PROGRAMS[:offset]
     # Six positions once, then two complementary orders to balance early/late slots.
     offset = i % len(PROGRAMS) if i < 6 else 2
     items = PROGRAMS[offset:] + PROGRAMS[:offset]
@@ -210,7 +230,19 @@ def report(label, rows):
     )
 
 
+def add_baseline(args):
+    """Install both checkouts beside the shared inputs and time all eight builds."""
+    args.trees = load_pair(args.baseline, args.current)
+    for tree in args.trees:
+        Path(tree.label).mkdir()
+        shutil.copy2(tree.mnc, f"{tree.label}/mnc")
+        shutil.copyfile(tree.runtime, f"{tree.label}/runtime.a")
+    PROGRAMS.extend(BASELINE)
+
+
 def run(args):
+    if args.baseline:
+        add_baseline(args)
     fixtures = prepare(args)
     os.sched_setaffinity(0, {args.cpu})
     print("Prepared and checked inputs. Pinned to", os.sched_getaffinity(0), flush=True)
@@ -222,10 +254,22 @@ def run(args):
             measure(exe, case, 17, fixtures[17][case])
         print("Pilot passed", program, flush=True)
 
+    write_metadata(
+        args.out,
+        programs=PROGRAMS,
+        native_mir=args.native_mir,
+        bootstrap_mir={"dev": "-O0", "release": "-O3"},
+        clang={"dev": "-O0", "release": "-O3 -mavx2"},
+        rounds=args.rounds,
+        mnc_sha256=sha(args.mnc.read_bytes()),
+        runtime_sha256=sha(args.runtime.read_bytes()),
+        trees={tree.label: tree.identity() for tree in getattr(args, "trees", [])},
+    )
     with args.out.open("x", newline="") as output:
         writer = csv.writer(output)
         writer.writerow(
             ["case", "seed_or_trial", "compiler", "position", "ns", "input_sha256", "output_sha256"]
+            + ["round"]
         )
         times = {name: [] for name in PROGRAMS}
         for i in range(-1, 0 if args.pilot else 8):
@@ -234,7 +278,7 @@ def run(args):
                 for case in CASES:
                     measure(exe, case, 17, fixtures[17][case])
                 if i >= 0:
-                    writer.writerow(["dev", i + 1, name, pos, elapsed, "", ""])
+                    writer.writerow(["dev", i + 1, name, pos, elapsed, "", "", 1])
                     times[name].append(elapsed)
         if args.pilot:
             print("All development and release pilots passed.")
@@ -243,25 +287,48 @@ def run(args):
         report("dev", times)
         for case in CASES:
             times = {name: [] for name in PROGRAMS}
-            for i, seed in enumerate(SEEDS):
-                info = fixtures[seed][case]
-                for pos, name in enumerate(order(i)):
-                    elapsed = measure(binaries[name], case, seed, info)
-                    writer.writerow(
-                        [case, seed, name, pos, elapsed, info["input_sha256"], info["expected"]]
-                    )
-                    times[name].append(elapsed)
-                output.flush()
+            for turn in range(args.rounds):
+                for i, seed in enumerate(SEEDS):
+                    info = fixtures[seed][case]
+                    digests = [info["input_sha256"], info["expected"]]
+                    for pos, name in enumerate(order(i, turn)):
+                        elapsed = measure(binaries[name], case, seed, info)
+                        writer.writerow([case, seed, name, pos, elapsed, *digests, turn + 1])
+                        times[name].append(elapsed)
+                    output.flush()
             report(case, times)
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    for arg in ["reference", "runtime", "mnc", "rattle", "out"]:
+    for arg in ["reference", "rattle", "out"]:
         parser.add_argument("--" + arg, required=True, type=lambda s: Path(s).resolve())
+    for arg in ["runtime", "mnc"]:
+        parser.add_argument(
+            "--" + arg, type=lambda s: Path(s).resolve(), help="default: the one in --current"
+        )
+    parser.add_argument("--current", type=lambda s: Path(s).resolve(), default=Path.cwd())
+    parser.add_argument(
+        "--baseline",
+        type=lambda s: Path(s).resolve(),
+        help="also time both compilers from this built checkout; its version may be the same",
+    )
+    parser.add_argument("--rounds", type=int, default=1, help="passes over the eight seeds")
+    parser.add_argument(
+        "--native-mir",
+        default="default",
+        choices=["default", "0", "1", "2", "3"],
+        help="pass -O to native emit-llvm. Stops if that compiler rejects or ignores it",
+    )
     parser.add_argument("--cpu", type=int, default=min(os.sched_getaffinity(0)))
     parser.add_argument("--pilot", action="store_true")
     options = parser.parse_args()
+    if options.baseline and (options.mnc or options.runtime):
+        parser.error("--baseline takes the compiler and runtime from --current")
+    options.mnc = options.mnc or options.current / "mapanare/self/mnc-stage1"
+    options.runtime = options.runtime or options.current / "runtime/native/libmapanare_rt.a"
+    if options.rounds < 1:
+        parser.error("--rounds must be positive")
     if (
         sys.byteorder != "little"
         or platform.machine() != "x86_64"

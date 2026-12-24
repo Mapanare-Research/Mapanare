@@ -4,7 +4,7 @@
 Strips ``import self::*`` lines so the result can be compiled as a single
 file without multi-module support.  Modules are ordered by dependency:
 ast → lexer → parser → semantic → mir → lower_state → lower →
-emit_llvm_ir → abi → mir_opt → emit_llvm → main.
+emit_llvm_ir → abi → mir_opt → ownership → emit_llvm → main.
 
 Run without arguments to regenerate the seed input. Use --check to verify
 the tracked snapshot without writing it. Both modes accept a custom path.
@@ -28,6 +28,7 @@ MODULE_ORDER = [
     "emit_llvm_ir.mn",
     "abi.mn",
     "mir_opt.mn",
+    "ownership.mn",
     "emit_llvm.mn",
     # Transpiler modules excluded: they define clashing symbols (new_token,
     # PyToken) and are not needed for core compiler operation — the compile

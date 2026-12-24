@@ -7,6 +7,94 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [5.63.0] - 2026-12-24
+
+### Added
+
+- `from_json::<T>` and `decode_to::<T>` work in the native compiler.
+- The `fixture` AI provider reads a reply from a file, so programs that ask a
+  model can be tested offline.
+- `benchmarks/cross_language/matched/app_bench.py` compares two compiler builds
+  on whole programs, and `benchmarks/cross_language/matched/rebuild_bench.py`
+  compares them on repeated builds of a small project.
+
+### Changed
+
+- Appending to a string grows it in place when nothing else holds it, so
+  building text in a loop takes linear time in both compilers.
+- Adding an `Int` to a list with free room no longer calls the runtime, and a
+  store into a list needs fewer instructions, in both compilers.
+- The Python compiler skips its map and `Option` analyses for functions that
+  use neither.
+- `mnc build` checks its cache with less work and links with GCC when it is
+  installed, which starts faster than Clang.
+- Cascabel moved from the compiler examples into the independent
+  [Mapanare-Research/cascabel](https://github.com/Mapanare-Research/cascabel)
+  repository. Its chess execution tests moved with it; the former example
+  README now points to the standalone project.
+
+### Fixed
+
+- `pip install mapanare` gives a compiler that works. The package was missing the
+  C runtime sources and all but two standard library modules, so `mapanare run`
+  and most imports failed.
+- A typed AI result is checked against its struct. Malformed JSON, a missing
+  field and a member of the wrong type return an error that names the place.
+  Before, `from_json::<T>` and `decode_to::<T>` trusted the reply, and an
+  absent optional field crashed the program.
+- `__struct_meta::<T>` describes list items, map values, nested structs and
+  enums. Before, it called them all strings or plain arrays.
+- The Python compiler refuses an assignment to a computed signal, as the
+  native one does. Before, it ignored the assignment.
+- JSON integers too large for an `Int` are read as `Float` and no longer wrap.
+- In the native compiler, a module keeps the functions it imports when another
+  file has a public function of the same name. Before, a function in the main
+  file could replace them. Two modules may now share a public name if no file
+  imports both.
+- The native compiler follows the import rules of the Python one. A file sees
+  only the `pub` names of the modules that it imports itself. A program that
+  used another name now gets an error: add `pub` to it, or the missing
+  `import`.
+- The leak gate compiles, links and runs the async golden programs too. It
+  fails when any golden is missing, repeated, not run to completion or printing
+  the wrong output. Before, those cases were notes in a passing run.
+- `scripts/check_struct_registry.py` compares every compiler struct with the
+  type the built compiler emits. Before, it passed after checking nothing.
+- `scripts/verify_fixed_point.py` compares program output byte for byte.
+- A write through a list parameter reaches the caller, and never an earlier
+  copy or another parameter. Both compilers and the C backend follow the same
+  rule, which is in `docs/SPEC.md` §4.5.
+- Shadowed variables, closure captures and results, matches on literals, and
+  functions named like a builtin or a C library function gave wrong output or
+  did not compile in the Python compiler.
+- The Python compiler releases what an `Option` or `Result` holds exactly once.
+  Before, matching the same `Option` twice freed its text twice, a map inside a
+  `Result` was used after it was freed, and payloads that a loop or an early
+  return ignored leaked.
+- A `match` or `if` whose branches give values of different types no longer
+  overwrites memory at `-O0` when nothing uses its value.
+- An `if` without a value before `return Ok(...)` no longer overwrites memory in
+  the Python compiler, and an `if` or `match` between `Ok` and `Err` keeps the
+  type of both.
+- Setting a variable to the `Result` that it already holds no longer frees the
+  enum in it. That enum is not released yet.
+- The C backend defines a struct before the `Result` that holds it.
+- `x?` passes the error on when the two `Result` types have different `Ok`
+  types. Before, the Python compiler read the error from the wrong place.
+- `if` and `match` can choose between `Ok`, `Err`, `Some` and `None` in the
+  native compiler when the result type is known.
+- A list of `Result` values no longer reads past its elements in programs built
+  by the Python compiler.
+- `text[i]` is a one-character `String` in both compilers, and arithmetic or
+  comparison between different types is an error in both, as the specification
+  says.
+- Reading a missing map key stops the program with a message in programs built
+  by the Python compiler. Before, it crashed.
+- `map.contains(key)` and `map.delete(key)` work in both compilers.
+- Two threads that change a shared list at the same time each get their own copy.
+- The paired benchmarks accept two builds of the same version and keep their
+  caches, executables and rows apart.
+
 ## [5.62.0] - 2026-12-22
 
 ### Added
@@ -13511,7 +13599,8 @@ The v4.0.0 release marks Mapanare as production-ready. All v3.x milestones are c
 - **Tensor operations** (`tensor.py`) — experimental
 - `CONTRIBUTING.md`, `LICENSE` (MIT), and project scaffolding
 
-[Unreleased]: https://github.com/Mapanare-Research/Mapanare/compare/v5.56.0...HEAD
+[Unreleased]: https://github.com/Mapanare-Research/Mapanare/compare/v5.63.0...HEAD
+[5.63.0]: https://github.com/Mapanare-Research/Mapanare/compare/v5.54.1...v5.63.0
 [5.56.0]: https://github.com/Mapanare-Research/Mapanare/compare/v5.55.0...v5.56.0
 [5.55.0]: https://github.com/Mapanare-Research/Mapanare/compare/v5.54.2...v5.55.0
 [5.54.2]: https://github.com/Mapanare-Research/Mapanare/compare/v5.54.1...v5.54.2

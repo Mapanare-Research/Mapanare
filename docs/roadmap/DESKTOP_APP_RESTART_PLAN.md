@@ -6,6 +6,16 @@ The next product milestone should be a Windows calculator that an AI coding agen
 
 Mapanare has a substantial compiler foundation and can execute meaningful native programs. It does not yet provide the complete desktop application platform this goal requires. Prioritize runtime correctness, Windows execution, a small UI package, and distribution around one working application. Expand toward Faro after a second application proves the workflow is reusable.
 
+## Progress on the first implementation branch
+
+On `codex/desktop-app-foundation`, the first compiler fix is committed as `d4481ef8`: C extern calls now use the target ABI on Win64, with focused regression tests. The broader LLVM/FFI suite passed 690 cases with 152 skips in the available WSL environment. A Windows calculator interaction spike at `examples/desktop-calculator/` now compiles through the Python bootstrap, links with a thin Win32 host, and passes an automated GUI smoke for button events, arithmetic, clear, division by zero, and shutdown.
+
+This is partial progress toward milestones 1 through 3. A fresh Win64 self-hosted compiler built from this branch emits the calculator and counter; both executables pass GUI smoke tests. The older available `mnc-stage1.exe` reports 5.54.0 and crashes on the calculator; that stale binary is not a current-source regression result. The minimal public `desktop::window` module and shared build script are reused by both apps without app-specific native glue. The calculator's self-hosted build passed 100,000 state changes with flat private memory and handle counts. The host also passed 100 sequential window opens and closes in one process with zero measured memory and handle growth. A desktop template, richer controls, one-hour soak, and installer remain release gates below.
+
+The self-hosted semantic checker now registers C extern declarations, and its LLVM emitter uses the target C ABI for those calls. Native semantic tests pass, calculator IR passes `llvm-as` under Linux, and fresh Win64 IR declares 16-byte `String` arguments as `ptr` and calls them through stored pointers. The fresh Windows executable passes the same GUI smoke as the Python-bootstrap build.
+
+A repeated-event test found a stack overflow in the self-hosted calculator after roughly 40,000 state changes: fixed-size `alloca` instructions were emitted inside its event loop. The bootstrap build completed 100,000 changes with flat private memory and handles. The self-hosted emitter now places MIR and C-call scratch allocations in the function entry block; a fresh default-stack Windows build also completed 100,000 changes with flat private memory and 87 handles after warm-up. A separate fixture passed 100 window lifecycles in one process through both compiler paths. A one-hour soak remains outstanding.
+
 ## Current position
 
 | Area | Evidence at the assessed baseline | Implication |

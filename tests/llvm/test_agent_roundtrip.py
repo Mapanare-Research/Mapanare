@@ -12,6 +12,8 @@ import pytest
 from mapanare import cli
 from mapanare.cli import _compile_to_c, _compile_to_llvm_ir
 from mapanare.mir_opt import MIROptLevel
+from mapanare.semantic import SemanticErrors
+from tests.integration.both_compilers import build_runtime, link_program, run_program
 
 ROOT = Path(__file__).resolve().parents[2]
 RUNTIME = ROOT / "runtime/native/libmapanare_rt.a"
@@ -71,6 +73,11 @@ fn main():
 """
 
 
+@pytest.fixture(scope="module")
+def sanitized(tmp_path_factory: pytest.TempPathFactory) -> list[Path]:
+    return build_runtime(tmp_path_factory.mktemp("agent-runtime"))
+
+
 def test_bootstrap_run_example(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str]
 ) -> None:
@@ -103,16 +110,19 @@ def test_agent_roundtrip(
 ) -> None:
     emit = _compile_to_c if backend == "c" else _compile_to_llvm_ir
     code = emit(source, "agent.mn", opt_level=level)
-    if backend == "llvm":
-        assert "call ptr @mapanare_agent_new_worker(ptr @__mn_worker_" in code
-        assert "call void @mapanare_agent_send_copy(" in code
-        assert "call void @mapanare_agent_recv_blocking_copy(" in code
-        assert "call void @mapanare_agent_close(" in code
+    if source == DOUBLER and level == MIROptLevel.O2:
+        # One request and one reply: the optimizer calls the handler directly.
+        assert "__mn_agent_start(" not in code
+    elif backend == "llvm":
+        assert "call ptr @__mn_agent_start(" in code
+        assert "call i64 @__mn_agent_put(" in code
+        assert "call ptr @__mn_agent_take(" in code
+        assert "call void @__mn_box_release(" in code
     else:
-        assert "mapanare_agent_new_worker(__mn_worker_" in code
-        assert "mapanare_agent_send_copy(" in code
-        assert "mapanare_agent_recv_blocking_copy(" in code
-        assert "mapanare_agent_close(" in code
+        assert "= __mn_agent_start(" in code
+        assert "__mn_agent_put(" in code
+        assert "__mn_agent_take(" in code
+        assert "__mn_box_release(" in code
     clang = shutil.which("clang")
     if not clang or not RUNTIME.is_file() or sys.platform != "linux":
         pytest.skip("agent execution needs Linux, clang and libmapanare_rt.a")
@@ -148,19 +158,25 @@ def test_agent_roundtrip(
 @pytest.mark.parametrize(
     ("source", "error"),
     [
-        (DOUBLER.replace("messages <-", "unknown <-"), "unknown agent input channel"),
-        (DOUBLER.replace("sync d.results", "sync d.unknown"), "unknown agent output channel"),
-        (DOUBLER.replace("output results: Int", "output results: Bool"), "handle signature"),
-        (DOUBLER.replace("fn handle", "fn missing"), "stateless handle method"),
+        (DOUBLER.replace("messages <-", "unknown <-"), "has no input 'unknown'"),
+        (
+            DOUBLER.replace("sync d.results", "sync d.unknown"),
+            "has no output 'unknown'",
+        ),
+        (
+            DOUBLER.replace("output results: Int", "output results: Bool"),
+            "output 'results' is Bool",
+        ),
+        (DOUBLER.replace("fn handle", "fn missing"), "the method 'missing' is not supported"),
         (
             DOUBLER.split("    d.messages <-")[0].replace("messages: Int", "messages: List<Int>"),
-            "channels support",
+            "a message of type List<Int>",
         ),
     ],
 )
 def test_invalid_agent_shape(backend: str, source: str, error: str) -> None:
     emit = _compile_to_c if backend == "c" else _compile_to_llvm_ir
-    with pytest.raises(ValueError, match=error):
+    with pytest.raises((ValueError, SemanticErrors), match=error):
         emit(source, "invalid.mn")
 
 
@@ -198,8 +214,29 @@ fn main():
     ],
     ids=["returned", "returned-alias", "loop-carried"],
 )
-def test_agent_handle_escape(backend: str, body: str, level: MIROptLevel) -> None:
+def test_agent_handle_escape(
+    backend: str, body: str, level: MIROptLevel, sanitized: list[Path], tmp_path: Path
+) -> None:
+    """A handle that leaves its function is still released exactly once."""
     source = DOUBLER.split("fn main():")[0] + body
     emit = _compile_to_c if backend == "c" else _compile_to_llvm_ir
-    with pytest.raises(ValueError, match="agent handle"):
-        emit(source, "escape.mn", opt_level=level)
+    program = emit(source, "escape.mn", opt_level=level)
+    result = run_program(link_program(program, sanitized, tmp_path, language=backend))
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == "42\n" * body.count("print") * (3 if "0..3" in body else 1)
+
+
+@pytest.mark.parametrize("backend", ["llvm", "c"])
+@pytest.mark.parametrize(
+    "body",
+    [
+        "fn main():\n    let many = [spawn Doubler()]\n    print(len(many))\n",
+        "fn main():\n    let maybe = Some(spawn Doubler())\n    print(1)\n",
+    ],
+    ids=["list", "option"],
+)
+def test_agent_kept_in_a_value_is_refused(backend: str, body: str) -> None:
+    source = DOUBLER.split("fn main():")[0] + body
+    emit = _compile_to_c if backend == "c" else _compile_to_llvm_ir
+    with pytest.raises(ValueError, match="keeping an agent in .*; build with mnc"):
+        emit(source, "kept.mn")

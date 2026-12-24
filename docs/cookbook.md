@@ -864,7 +864,7 @@ fn main() {
 }
 ```
 
-The `__struct_meta::<T>()` builtin generates a JSON schema at compile time from the struct definition. The LLM is prompted to return JSON matching that schema. If the response is malformed, `extract_with_schema()` retries automatically (up to 2 times by default).
+The `__struct_meta::<T>()` builtin generates a JSON schema at compile time from the struct definition. The LLM is prompted to return JSON matching that schema, and the reply is checked against it. If the reply is not JSON, lacks a field or has a member of the wrong type, `extract_with_schema()` asks again (up to 2 times by default) and then returns an error.
 
 ### Step 3: Embed and Search
 

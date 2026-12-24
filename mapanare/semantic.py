@@ -240,6 +240,7 @@ class Symbol:
     mutable: bool = False
     node: ASTNode | None = None
     const_value: ConstantValue | None = None
+    computed_signal: bool = False
 
 
 class Scope:
@@ -289,6 +290,44 @@ _OP_TO_TRAIT: dict[str, str] = {"+": "Add", "-": "Sub", "*": "Mul", "/": "Div"}
 # ---------------------------------------------------------------------------
 
 
+def _gives_value(node: object) -> bool:
+    """Whether a block or expression always ends with a value or never ends."""
+    if isinstance(node, Block):
+        if not node.stmts:
+            return False
+        last = node.stmts[-1]
+        if isinstance(last, WhileLoop):
+            forever = isinstance(last.condition, BoolLiteral) and last.condition.value
+            return forever and not _has_break(last.body)
+        if isinstance(last, ExprStmt):
+            return _gives_value(last.expr)
+        return isinstance(last, (ReturnStmt, BreakStmt, ContinueStmt))
+    if isinstance(node, (IfExpr, IfLetExpr)):
+        return _gives_value(node.then_block) and _gives_value(node.else_block)
+    if isinstance(node, MatchExpr):
+        return all(_gives_value(arm.body) for arm in node.arms)
+    return node is not None and not isinstance(node, (AssignExpr, SendExpr))
+
+
+def _is_plain_value(expr: Expr) -> bool:
+    """Whether an expression is itself the value, and control goes past it."""
+    if isinstance(expr, CallExpr) and isinstance(expr.callee, Identifier):
+        return expr.callee.name not in ("panic", "abort", "exit", "__mn_exit")
+    return not isinstance(expr, (IfExpr, IfLetExpr, MatchExpr, AssignExpr, SendExpr))
+
+
+def _has_break(node: object) -> bool:
+    """Whether a ``break`` in ``node`` ends the loop around it."""
+    if isinstance(node, Block):
+        return any(
+            isinstance(s, BreakStmt) or (isinstance(s, ExprStmt) and _has_break(s.expr))
+            for s in node.stmts
+        )
+    if isinstance(node, (IfExpr, IfLetExpr)):
+        return _has_break(node.then_block) or _has_break(node.else_block)
+    return isinstance(node, MatchExpr) and any(_has_break(arm.body) for arm in node.arms)
+
+
 class SemanticChecker:
     """Walks the AST and performs semantic analysis.
 
@@ -314,6 +353,10 @@ class SemanticChecker:
         self.resolver = resolver
         # Track resolved modules for this checker (module name -> exports)
         self._resolved_modules: dict[str, dict[str, ModuleExport]] = {}
+        # name listed in an import -> (file it comes from, module name)
+        self._selected_from: dict[str, tuple[str, str]] = {}
+        # name -> each definition of it that a module imported whole brings in
+        self._brought_in: dict[str, list[tuple[Definition, str]]] = {}
         # Track trait implementations: (trait_name, type_name) pairs
         self._trait_impls: set[tuple[str, str]] = set()
         # Type parameters of the current function (for generic type resolution)
@@ -321,6 +364,10 @@ class SemanticChecker:
         # v4.33.0: track enclosing function's return type for `?` operator
         # type checking. Set by _check_fn, read by the ErrorPropExpr handler.
         self._current_fn_return_type: TypeInfo | None = None
+        # (enum, variant) -> the enum definition and what the variant holds.
+        self._variant_fields: dict[tuple[str, str], tuple[EnumDef, list[TypeExpr]]] = {}
+        # What `return` has to give: None where that is not declared.
+        self._declared_return: TypeInfo | None = None
         self._current_fn_name: str = ""
         # v4.55.0: const folding table (name -> folded value)
         self._const_table: dict[str, ConstantValue] = {}
@@ -527,6 +574,7 @@ class SemanticChecker:
             if sym is None:
                 self._error(f"Undefined variable '{expr.name}'", expr)
                 return UNKNOWN_TYPE
+            self._check_one_source(expr.name, sym, expr)
             # v5.47.0 Cl.1 (Lf.4): bare-variant collision (no payload)
             # — same disambiguation logic as in _check_call.
             alts = self._variant_alternatives.get(expr.name)
@@ -587,6 +635,8 @@ class SemanticChecker:
                 ret = _str_method_types.get(expr.method)
                 if ret is not None:
                     return ret
+            if obj_type.kind == TypeKind.MAP and expr.method in ("contains", "contains_key"):
+                return BOOL_TYPE
             # v5.45.0 Ts.2.B + Ts.3.B — tensor methods that return Tensor.
             # Without this rule the result type is UNKNOWN, which makes
             # multi-index writes (`v[i, j] = val`) on a `.view()` result
@@ -696,6 +746,8 @@ class SemanticChecker:
                 return obj_type.args[0]
             if obj_type.kind == TypeKind.MAP and len(obj_type.args) >= 2:
                 return obj_type.args[1]
+            if obj_type.kind == TypeKind.STRING:
+                return STRING_TYPE
             return UNKNOWN_TYPE
         if isinstance(expr, PipeExpr):
             return self._check_pipe_expr(expr)
@@ -759,11 +811,12 @@ class SemanticChecker:
                 return TypeInfo(kind=TypeKind.MAP, args=[key_type, val_type])
             return TypeInfo(kind=TypeKind.MAP, args=[UNKNOWN_TYPE, UNKNOWN_TYPE])
         if isinstance(expr, ConstructExpr):
-            for fi in expr.fields:
-                self._infer_expr(fi.value)
+            given = {fi.name: self._infer_expr(fi.value) for fi in expr.fields}
             # Look up the struct/enum in scope
             sym = self.global_scope.lookup(expr.name)
             if sym is not None:
+                if isinstance(sym.node, StructDef):
+                    self._check_fields(sym.node, given, expr)
                 if sym.kind == SymbolKind.STRUCT:
                     return TypeInfo(kind=TypeKind.STRUCT, name=expr.name)
                 elif sym.kind == SymbolKind.ENUM:
@@ -1011,6 +1064,61 @@ class SemanticChecker:
 
     # -- Call expression ------------------------------------------------
 
+    def _check_fields(
+        self, struct: StructDef, given: dict[str, TypeInfo], expr: ConstructExpr
+    ) -> None:
+        """Check the fields of ``new Struct { ... }``."""
+        declared = {f.name: f.type_annotation for f in struct.fields}
+        for fi in expr.fields:
+            if fi.name not in declared:
+                self._error(f"struct {struct.name} has no field '{fi.name}'", fi)
+        missing = [name for name in declared if name not in given]
+        if missing:
+            self._error(f"struct {struct.name} needs a value for '{missing[0]}'", expr)
+        for name, got in given.items():
+            if name in declared:
+                what = f"Field '{name}' of {struct.name}"
+                self._check_member(struct, declared[name], got, what, expr)
+
+    def _check_members(
+        self,
+        owner: StructDef | EnumDef,
+        name: str,
+        wanted: list[tuple[str, TypeExpr | None]],
+        given: list[TypeInfo],
+        node: ASTNode,
+    ) -> None:
+        """Check the values given to a struct constructor or an enum variant."""
+        if len(wanted) != len(given):
+            self._error(f"{name} holds {len(wanted)} value(s), but {len(given)} given", node)
+            return
+        for (what, annotation), got in zip(wanted, given):
+            self._check_member(owner, annotation, got, f"{what} of {name}", node)
+
+    def _check_member(
+        self,
+        owner: StructDef | EnumDef,
+        annotation: TypeExpr | None,
+        got: TypeInfo,
+        what: str,
+        node: ASTNode,
+    ) -> None:
+        saved = self._current_type_params
+        self._current_type_params = set(owner.type_params or ())
+        want = self._resolve_type_expr(annotation)
+        self._current_type_params = saved
+        if got.kind != TypeKind.ERROR and not want.is_compatible_with(got):
+            self._error(
+                f"{what} expects {_type_display(want)}, got {_type_display(got)}",
+                node,
+            )
+
+    def _check_variant(self, enum: str, name: str, given: list[TypeInfo], node: ASTNode) -> None:
+        if (enum, name) in self._variant_fields:
+            owner, fields = self._variant_fields[enum, name]
+            wanted = [(f"Value {i + 1}", field) for i, field in enumerate(fields)]
+            self._check_members(owner, f"{enum}.{name}", list(wanted), given, node)
+
     def _check_call(self, expr: CallExpr) -> TypeInfo:
         # Infer argument types
         arg_types = [self._infer_expr(a) for a in expr.args]
@@ -1034,9 +1142,15 @@ class SemanticChecker:
                 # pre-parsed JsonValue. Same return type either way.
                 if len(expr.type_args) != 1:
                     self._error(f"{name} expects exactly one type argument", expr)
+                arg_kind = "String" if name == "from_json" else "JsonValue"
                 if len(expr.args) != 1:
-                    arg_kind = "String" if name == "from_json" else "JsonValue"
                     self._error(f"{name} expects exactly one argument ({arg_kind})", expr)
+                want = STRING_TYPE
+                if name == "decode_to":
+                    want = TypeInfo(kind=TypeKind.ENUM, name="JsonValue")
+                for arg, got in zip(expr.args, arg_types):
+                    if got.kind != TypeKind.ERROR and not want.is_compatible_with(got):
+                        self._error(f"{name} takes a {arg_kind}, got {_type_display(got)}", arg)
                 type_arg = expr.type_args[0]
                 type_name = type_arg.name if hasattr(type_arg, "name") else ""
                 return TypeInfo(
@@ -1059,6 +1173,7 @@ class SemanticChecker:
             if sym is None:
                 self._error(f"Undefined function '{expr.callee.name}'", expr.callee)
                 return UNKNOWN_TYPE
+            self._check_one_source(expr.callee.name, sym, expr.callee)
             # v5.47.0 Cl.1 (Lf.4): variant-name collision resolution.
             # If the called name is a variant of multiple enums and we
             # have a declared-type context (e.g. from let-binding
@@ -1098,7 +1213,13 @@ class SemanticChecker:
                                 expr,
                             )
                             break
+                if expr.callee.name == "panic" and sym.node is None:
+                    if [a.kind for a in arg_types] not in ([TypeKind.STRING], [TypeKind.UNKNOWN]):
+                        self._error("'panic' takes one String, the message", expr)
                 if sym.type_info.is_function and sym.type_info.return_type:
+                    if sym.type_info.return_type.kind == TypeKind.ENUM:
+                        owner = sym.type_info.return_type.name
+                        self._check_variant(owner, expr.callee.name, arg_types, expr)
                     # Empty parameter metadata can denote a builtin, but an
                     # explicit zero-argument C declaration is an exact signature.
                     exact = bool(sym.type_info.param_types) or isinstance(sym.node, ExternFnDef)
@@ -1136,15 +1257,29 @@ class SemanticChecker:
             if sym.kind == SymbolKind.AGENT:
                 return TypeInfo(kind=TypeKind.AGENT, name=sym.name)
             if sym.kind == SymbolKind.STRUCT:
+                if isinstance(sym.node, StructDef):
+                    wanted = [(f"Field '{f.name}'", f.type_annotation) for f in sym.node.fields]
+                    self._check_members(sym.node, sym.name, list(wanted), arg_types, expr)
                 return TypeInfo(kind=TypeKind.STRUCT, name=sym.name)
             # Calling a variable that might be a function type
             return UNKNOWN_TYPE
 
         # Method or other callee
         self._infer_expr(expr.callee)
+        if isinstance(expr.callee, NamespaceAccessExpr):
+            self._check_variant(expr.callee.namespace, expr.callee.member, arg_types, expr)
         return UNKNOWN_TYPE
 
     # -- Assignment -----------------------------------------------------
+
+    def _is_computed_signal(self, expr: Expr) -> bool:
+        """Whether ``expr`` is a computed signal, or a variable that holds one."""
+        if isinstance(expr, SignalExpr):
+            return expr.is_computed
+        if isinstance(expr, Identifier):
+            sym = self.current_scope.lookup(expr.name)
+            return sym is not None and sym.computed_signal
+        return False
 
     def _check_assign(self, expr: AssignExpr) -> TypeInfo:
         value_type = self._infer_expr(expr.value)
@@ -1176,9 +1311,20 @@ class SemanticChecker:
                     f"Cannot assign {val_s} to variable " f"'{expr.target.name}' of type {var_s}",
                     expr,
                 )
+            # Only a write that is sure to run makes a computed signal; the
+            # runtime refuses the writes that depend on control flow.
+            certain = self.current_scope.lookup_local(expr.target.name) is sym
+            sym.computed_signal = certain and self._is_computed_signal(expr.value)
             return VOID_TYPE
         if isinstance(expr.target, FieldAccessExpr) and expr.target.field_name == "value":
             obj_type = self._infer_expr(expr.target.object)
+            if isinstance(expr.target.object, Identifier):
+                name = expr.target.object.name
+                sym = self.current_scope.lookup(name)
+                if sym is not None and sym.computed_signal:
+                    self._error(
+                        f"Cannot assign to '{name}.value': '{name}' is a computed signal", expr
+                    )
             if obj_type.kind == TypeKind.SIGNAL and obj_type.args:
                 payload = obj_type.args[0]
                 if (
@@ -1503,6 +1649,8 @@ class SemanticChecker:
         sym = self.current_scope.lookup(ns)
         if sym is not None and sym.kind == SymbolKind.ENUM:
             return TypeInfo(kind=TypeKind.ENUM, name=ns)
+        if sym is None and ns[:1].islower() and self.resolver is not None:
+            self._error(f"Unknown module '{ns}'", expr)
 
         return UNKNOWN_TYPE
 
@@ -1519,7 +1667,10 @@ class SemanticChecker:
                 Symbol(name=p.name, kind=SymbolKind.PARAM, type_info=pt),
             )
         if isinstance(expr.body, Block):
+            saved_declared = self._declared_return
+            self._declared_return = None
             self._check_block(expr.body)
+            self._declared_return = saved_declared
             ret = UNKNOWN_TYPE
         else:
             ret = self._infer_expr(expr.body)
@@ -1709,6 +1860,7 @@ class SemanticChecker:
             if sym is None:
                 self._error(f"Undefined function '{expr.right.name}'", expr.right)
                 return UNKNOWN_TYPE
+            self._check_one_source(expr.right.name, sym, expr.right)
             if sym.kind == SymbolKind.FUNCTION and sym.type_info.is_function:
                 # Check that piped value type matches first param
                 if sym.type_info.param_types:
@@ -1813,7 +1965,7 @@ class SemanticChecker:
             self._infer_expr(stmt.expr)
         elif isinstance(stmt, ReturnStmt):
             if stmt.value is not None:
-                self._infer_expr(stmt.value)
+                self._check_result(stmt.value)
         elif isinstance(stmt, ForLoop):
             self._check_for(stmt)
         elif isinstance(stmt, ForAwaitLoop):
@@ -1883,6 +2035,7 @@ class SemanticChecker:
                 kind=SymbolKind.VARIABLE,
                 type_info=resolved,
                 mutable=let.mutable,
+                computed_signal=self._is_computed_signal(let.value),
             ),
         )
 
@@ -2123,6 +2276,7 @@ class SemanticChecker:
             )
             # Register enum variants as constructors (both short and qualified names)
             for variant in defn.variants:
+                self._variant_fields[defn.name, variant.name] = (defn, variant.fields)
                 if variant.fields:
                     # Variants with payloads are constructors (functions)
                     variant_sym = Symbol(
@@ -2314,6 +2468,10 @@ class SemanticChecker:
             return
 
         mod_name = defn.path[-1] if defn.path else ""
+        # `mod::name` reaches every public name, whether or not the import lists it.
+        self._resolved_modules[mod_name] = {
+            name: exp for name, exp in resolved.exports.items() if exp.public
+        }
 
         if defn.items:
             # Selective import: `import foo { bar, baz }`
@@ -2331,13 +2489,20 @@ class SemanticChecker:
                         defn,
                     )
                     continue
+                first, first_name = self._selected_from.setdefault(
+                    item, (resolved.filepath, mod_name)
+                )
+                if first != resolved.filepath:
+                    self._error(
+                        f"'{item}' is imported from both '{first_name}' and '{mod_name}'; "
+                        f"import one of them and call the other by its module name",
+                        defn,
+                    )
+                    continue
                 # Register the imported definition in the current scope
                 self._register_imported_def(item, export)
         else:
             # Full module import: `import foo` — register as module
-            self._resolved_modules[mod_name] = {
-                name: exp for name, exp in resolved.exports.items() if exp.public
-            }
             self.global_scope.define(
                 mod_name,
                 Symbol(
@@ -2350,8 +2515,27 @@ class SemanticChecker:
             # (same compilation unit — no visibility barrier)
             is_self_import = defn.path and defn.path[0] == "self"
             for exp_name, exp in resolved.exports.items():
-                if exp.public or is_self_import:
+                if not exp.public and not is_self_import:
+                    continue
+                if not is_self_import:
+                    found = self._brought_in.setdefault(exp_name, [])
+                    if all(exp.definition is not known for known, _ in found):
+                        found.append((exp.definition, mod_name))
+                if exp_name not in self._selected_from:
                     self._register_imported_def(exp_name, exp)
+
+    def _check_one_source(self, name: str, sym: Symbol, node: Expr) -> None:
+        """Refuse a bare name that two modules imported whole both define."""
+        found = self._brought_in.get(name, [])
+        if len(found) < 2 or name in self._selected_from:
+            return
+        if any(sym.node is definition for definition, _ in found):
+            modules = " and ".join(f"'{module}'" for _, module in found)
+            self._error(
+                f"'{name}' is defined in {modules}; write '{found[0][1]}::{name}' "
+                f"or '{found[1][1]}::{name}'",
+                node,
+            )
 
     def _register_imported_def(self, name: str, export: ModuleExport) -> None:
         """Register an imported symbol from a resolved module export."""
@@ -2478,11 +2662,43 @@ class SemanticChecker:
                 p.name,
                 Symbol(name=p.name, kind=SymbolKind.PARAM, type_info=pt),
             )
-        self._check_block(fn.body)
+        declared = self._current_fn_return_type
+        known = declared.kind not in (TypeKind.VOID, TypeKind.UNKNOWN, TypeKind.UNRESOLVED)
+        saved_declared = self._declared_return
+        self._declared_return = declared if known else None
+        tail = fn.body.stmts[-1] if known and fn.body.stmts else None
+        if isinstance(tail, ExprStmt) and _is_plain_value(tail.expr):
+            self._check_block(Block(stmts=fn.body.stmts[:-1]))
+            self._check_result(tail.expr)
+        else:
+            self._check_block(fn.body)
+        if known and not _gives_value(fn.body):
+            self._error(
+                f"'{fn.name}' can end without returning a value of type {_type_display(declared)}",
+                fn,
+            )
+        self._declared_return = saved_declared
         self._pop_scope()
         self._current_type_params = saved_type_params
         self._current_fn_return_type = saved_fn_return
         self._current_fn_name = saved_fn_name
+
+    def _check_result(self, value: Expr) -> None:
+        """Check the value of a ``return``."""
+        want = self._declared_return
+        saved_expected = self._expected_type
+        if want is not None:
+            self._expected_type = want
+        try:
+            got = self._infer_expr(value)
+        finally:
+            self._expected_type = saved_expected
+        if want is not None and got.kind != TypeKind.ERROR and not want.is_compatible_with(got):
+            self._error(
+                f"'{self._current_fn_name}' returns a different type: it expects "
+                f"{_type_display(want)}, got {_type_display(got)}",
+                value,
+            )
 
     def _check_async_fn(self, fn: AsyncFnDef) -> None:
         """v4.69.0: check an async fn body with async context active."""

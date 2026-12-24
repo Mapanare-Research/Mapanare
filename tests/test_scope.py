@@ -6,9 +6,11 @@ and that `import mapanare` doesn't pull in heavy dependencies.
 
 from __future__ import annotations
 
-import importlib
+import subprocess
 import sys
 from pathlib import Path
+
+import pytest
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -41,22 +43,11 @@ class TestExperimentalIsolation:
 class TestNoDependencyLeakage:
     """Verify that importing the core compiler doesn't load experimental deps."""
 
-    def test_import_mapanare_no_torch(self) -> None:
-        # Force re-import to be safe
-        importlib.import_module("mapanare")
-        assert "torch" not in sys.modules
-
-    def test_import_mapanare_no_numpy(self) -> None:
-        importlib.import_module("mapanare")
-        assert "numpy" not in sys.modules
-
-    def test_import_mapanare_no_onnx(self) -> None:
-        importlib.import_module("mapanare")
-        assert "onnx" not in sys.modules
-
-    def test_import_mapanare_no_tensorflow(self) -> None:
-        importlib.import_module("mapanare")
-        assert "tensorflow" not in sys.modules
+    @pytest.mark.parametrize("package", ["torch", "numpy", "onnx", "tensorflow"])
+    def test_import_mapanare_does_not_load(self, package: str) -> None:
+        # A fresh process: other tests load optional packages into this one.
+        code = f"import sys, mapanare, mapanare.cli; sys.exit({package!r} in sys.modules)"
+        assert subprocess.run([sys.executable, "-c", code], timeout=60).returncode == 0
 
     def test_semantic_no_toplevel_experimental_import(self) -> None:
         """The semantic module should not have top-level imports from experimental."""
