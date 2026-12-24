@@ -35,6 +35,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `pip install mapanare` gives a compiler that works. The package was missing the
+  C runtime sources and all but two standard library modules, so `mapanare run`
+  and most imports failed.
 - A typed AI result is checked against its struct. Malformed JSON, a missing
   field and a member of the wrong type return an error that names the place.
   Before, `from_json::<T>` and `decode_to::<T>` trusted the reply, and an
