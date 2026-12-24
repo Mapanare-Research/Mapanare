@@ -1,23 +1,32 @@
-"""Which matches may take the struct out of an ``Option`` or ``Result``.
+"""Who releases the contents of an ``Option`` or ``Result``.
 
-``Some``, ``Ok`` and ``Err`` give what they wrap references of its own. A match
-that is the only reader of a new container takes them. Any other match leaves
-them in place and takes references of its own. ``owned_containers`` finds the
-containers whose function has to release what no match took.
+``Some``, ``Ok`` and ``Err`` give what they wrap references of its own. The
+variable that a container is made for owns them until the function ends or the
+variable gets another container. A parameter stays with the caller, and a
+result belongs to it.
+
+Every other variable that gets the container takes references of its own. Two
+things avoid that: a variable or a match that is the only reader of a container
+takes the contents over, and a variable set once from another is only a second
+name for it.
 """
 
 from __future__ import annotations
 
 from collections import defaultdict
+from dataclasses import dataclass
 
 from mapanare.mir import (
     BinOp,
     Call,
+    ClosureCall,
     Const,
     Copy,
     EnumInit,
     EnumPayload,
     EnumTag,
+    FieldGet,
+    IndexGet,
     Instruction,
     InterpConcat,
     MIRFunction,
@@ -37,15 +46,7 @@ from mapanare.types import TypeKind
 
 _CONTAINERS = (TypeKind.OPTION, TypeKind.RESULT)
 _WRAPS = (WrapErr, WrapOk, WrapSome)
-
-
-def _variant(inst: Instruction) -> str:
-    """The variant that a payload read belongs to; ``x?`` reads Some or Ok."""
-    if isinstance(inst, EnumPayload):
-        return inst.variant
-    assert isinstance(inst, Unwrap)
-    return "Some" if inst.val.ty.kind == TypeKind.OPTION else "Ok"
-
+_EMPTY = "zeroinitializer"  # what a path that returns nothing gives
 
 Places = dict[str, list[tuple[str, Instruction]]]
 
@@ -65,120 +66,86 @@ def _places(fn: MIRFunction) -> tuple[Places, Places]:
     return made, read
 
 
-def _returns_fresh(fn: MIRFunction, fresh: set[str]) -> bool:
-    """Whether every container that ``fn`` returns is new and held by nothing else."""
+class _Flow:
+    """Which blocks can run after which."""
+
+    def __init__(self, fn: MIRFunction) -> None:
+        self.after = {
+            block.label: {label for inst in block.instructions for label in successors(inst)}
+            for block in fn.blocks
+        }
+
+    def reaches(self, start: str, target: str, without: str | None = None) -> bool:
+        """Whether ``target`` can run after ``start``, and not through ``without``."""
+        seen: set[str] = set()
+        pending = [start]
+        while pending:
+            for label in self.after.get(pending.pop(), ()):
+                if label == target:
+                    return True
+                if label != without and label not in seen:
+                    seen.add(label)
+                    pending.append(label)
+        return False
+
+    def repeats(self, label: str, maker: str) -> bool:
+        """Whether block ``label`` can run twice for one run of block ``maker``."""
+        return label != maker and self.reaches(label, label, without=maker)
+
+
+def repeated_copies(fn: MIRFunction) -> set[str]:
+    """The variables that a Copy in a loop reads again in a later pass."""
     made, read = _places(fn)
-    returned = {
-        value.name
-        for block in fn.blocks
-        for inst in block.instructions
-        if isinstance(inst, Return)
-        for value in operands(inst)
+    flow = _Flow(fn)
+    return {
+        name
+        for name, uses in read.items()
+        for label, inst in uses
+        if isinstance(inst, Copy)
+        and any(flow.repeats(label, maker) for maker, _ in made[name] or [("", inst)])
     }
-    seen = set(returned)
-    pending = list(returned)
-    while pending:
-        name = pending.pop()
-        if name == "zeroinitializer":
-            continue  # a path that returns nothing holds nothing
-        # A match only reads the container, because the return needs it too.
-        holders = [inst for _, inst in read[name] if not isinstance(inst, (EnumPayload, Unwrap))]
-        if not made[name] or (
-            any(not isinstance(inst, Return) for inst in holders)
-            if name in returned
-            else len(holders) != 1
-        ):
-            return False
-        for _, inst in made[name]:
-            if isinstance(inst, (Copy, Phi)):
-                sources = {value.name for value in operands(inst)}
-                if sources & seen:
-                    return False
-                seen |= sources
-                pending.extend(sources)
-            elif isinstance(inst, Call):
-                if inst.fn_name.lstrip("%") not in fresh:
-                    return False
-            elif isinstance(inst, EnumPayload):
-                # The return copies an Option that was read out of an enum.
-                if name not in returned or inst.dest.ty.kind != TypeKind.OPTION:
-                    return False
-            elif not isinstance(inst, (Const, WrapErr, WrapNone, WrapOk, WrapSome)):
-                return False
-    return bool(returned)
 
 
-def fresh_results(functions: list[MIRFunction]) -> set[str]:
-    """The functions whose ``Option`` or ``Result`` belongs to the caller alone."""
-    checked = {
-        fn.name.lstrip("%"): fn
+def container_functions(functions: list[MIRFunction]) -> set[str]:
+    """The functions that give their caller an ``Option`` or ``Result`` to release."""
+    return {
+        fn.name.lstrip("%")
         for fn in functions
         if fn.blocks and not fn.is_async and fn.return_type.kind in _CONTAINERS
     }
-    fresh = set(checked)
-    while True:
-        kept = {name for name in fresh if _returns_fresh(checked[name], fresh)}
-        if kept == fresh:
-            return fresh
-        fresh = kept
 
 
-def moved_payloads(fn: MIRFunction, in_loop: set[str], fresh: set[str] | None) -> set[str]:
-    """The match variables that take the struct out of their container.
+def _variant(inst: Instruction) -> str:
+    """The variant that a payload read belongs to; ``x?`` reads Some or Ok."""
+    if isinstance(inst, EnumPayload):
+        return inst.variant
+    assert isinstance(inst, Unwrap)
+    return "Some" if inst.val.ty.kind == TypeKind.OPTION else "Ok"
 
-    ``in_loop`` holds the blocks that can run more than once in a call, and
-    ``fresh`` the functions from ``fresh_results``. Without ``fresh``, a match
-    qualifies whatever made its container.
+
+def _source(name: str, made: Places, read: Places, given: set[str]) -> str | None:
+    """The block that makes the container ``name``, if only this name can reach it.
+
+    ``given`` holds the functions from ``container_functions``.
     """
+    while len(made[name]) == 1:
+        label, inst = made[name][0]
+        if isinstance(inst, _WRAPS):
+            return label
+        if isinstance(inst, Call):
+            return label if inst.fn_name.lstrip("%") in given else None
+        if not isinstance(inst, Copy) or len(read[inst.src.name]) != 1:
+            return None
+        name = inst.src.name
+        if [where for where, _ in made[name]] != [label]:
+            return None
+    return None
+
+
+def moved_payloads(fn: MIRFunction, given: set[str]) -> set[str]:
+    """The match variables that take the contents out of their container."""
     made, read = _places(fn)
-    after = {
-        block.label: {label for inst in block.instructions for label in successors(inst)}
-        for block in fn.blocks
-    }
-
-    def maker(name: str) -> str | None:
-        """The block that makes the container ``name``, if it is a new one."""
-        while len(made[name]) == 1:
-            label, inst = made[name][0]
-            if isinstance(inst, _WRAPS):
-                return label
-            if fresh is None and not isinstance(inst, Copy):
-                return label
-            if isinstance(inst, Call) and fresh is not None:
-                return label if inst.fn_name.lstrip("%") in fresh else None
-            if not isinstance(inst, Copy) or len(read[inst.src.name]) != 1:
-                return None
-            name = inst.src.name
-            if [where for where, _ in made[name]] != [label]:
-                return None
-        return None
-
-    def repeats(label: str, start: str) -> bool:
-        """Whether block ``label`` can run twice without ``start`` in between."""
-        if label == start or label not in in_loop:
-            return False
-        seen: set[str] = set()
-        pending = [label]
-        while pending:
-            for target in after.get(pending.pop(), ()):
-                if target == label:
-                    return True
-                if target != start and target not in seen:
-                    seen.add(target)
-                    pending.append(target)
-        return False
-
-    def reaches(label: str, target: str) -> bool:
-        """Whether ``target`` can run after ``label``, or is the same block."""
-        seen = {label}
-        pending = [label]
-        while pending:
-            for following in after.get(pending.pop(), ()):
-                if following not in seen:
-                    seen.add(following)
-                    pending.append(following)
-        return target in seen
-
+    flow = _Flow(fn)
     moved: set[str] = set()
     for name, uses in list(read.items()):
         payloads = [
@@ -187,129 +154,138 @@ def moved_payloads(fn: MIRFunction, in_loop: set[str], fresh: set[str] | None) -
         returns = [label for label, inst in uses if isinstance(inst, Return)]
         if not payloads or len(payloads) + len(returns) != len(uses):
             continue
-        start = maker(name)
-        if start is None or len({_variant(inst) for _, inst in payloads}) != len(payloads):
+        maker = _source(name, made, read, given)
+        if maker is None or len({_variant(inst) for _, inst in payloads}) != len(payloads):
             continue
         for label, inst in payloads:
             assert isinstance(inst, (EnumPayload, Unwrap))
-            # Only another Result can take the box of an enum.
-            takers = [taker for _, taker in read[inst.dest.name]]
-            if inst.dest.ty.kind == TypeKind.ENUM and not (
-                len(takers) == 1 and isinstance(takers[0], (WrapErr, WrapOk))
+            # Only one other Result can take the box of an enum.
+            if inst.dest.ty.kind == TypeKind.ENUM:
+                takers = read[inst.dest.name]
+                if len(takers) != 1 or not isinstance(takers[0][1], (WrapErr, WrapOk)):
+                    continue
+                if flow.repeats(takers[0][0], label):
+                    continue
+            if not flow.repeats(label, maker) and not any(
+                label == end or flow.reaches(label, end) for end in returns
             ):
-                continue
-            if not repeats(label, start) and not any(reaches(label, end) for end in returns):
                 moved.add(inst.dest.name)
     return moved
 
 
-def sole_payloads(fn: MIRFunction, in_loop: set[str]) -> set[str]:
-    """The match variables whose container has no other reader and is read once."""
-    _, read = _places(fn)
-    sole = moved_payloads(fn, in_loop, None)
-    for uses in read.values():
-        payloads = [inst for _, inst in uses if isinstance(inst, EnumPayload)]
-        if len(payloads) == len(uses) == len({inst.variant for inst in payloads}):
-            places = {label for label, _ in uses}
-            sole |= {inst.dest.name for inst in payloads} if not places & in_loop else set()
-    return sole
+@dataclass
+class Containers:
+    """The containers that a function has to release."""
+
+    owner: dict[str, str]
+    """The variable that owns what each variable holds, which can be itself."""
+    changing: set[str]
+    """The owners that can get another container."""
+    taken: set[str]
+    """The variables whose only reader, a Copy, takes over what they own."""
 
 
-def owned_containers(
-    fn: MIRFunction, in_loop: set[str], fresh: set[str], borrowed: dict[str, set[int]]
-) -> dict[str, set[str]]:
-    """The containers that ``fn`` makes and has to release.
+def owned_containers(fn: MIRFunction, given: set[str], borrowed: dict[str, set[int]]) -> Containers:
+    """Find an owner for each container of ``fn``.
 
-    Maps every variable that can hold one to the instructions, named by their
-    result, that make it. All variables that copies connect qualify together,
-    or not at all. A variable that gets new ones in a loop is its own maker.
-    ``borrowed`` tells which arguments a function only reads.
+    A container without one is never released, because something that does not
+    release it holds it too. ``borrowed`` tells which arguments a function only
+    reads.
     """
     if fn.is_async:
-        return {}
+        return Containers({}, set(), set())
     made, read = _places(fn)
-    group: dict[str, str] = {}
+    params = {name for param in fn.params for name in (param.name, f"%{param.name}")}
+    changing = {
+        name
+        for name, places in made.items()
+        if len(places) > 1 or any(isinstance(inst, Phi) for _, inst in places)
+    }
+    makers = (*_WRAPS, ClosureCall, Const, EnumPayload, FieldGet, IndexGet, Phi, Unwrap, WrapNone)
+    owner: dict[str, str | None] = {}
 
-    def root(name: str) -> str:
-        while group.setdefault(name, name) != name:
-            name = group[name]
-        return name
+    def find(name: str) -> str | None:
+        if name in owner:
+            return owner[name]
+        owner[name] = None  # a cycle has no maker
+        if made[name] and all(
+            isinstance(inst, (*makers, Copy))
+            or isinstance(inst, Call)
+            and inst.fn_name.lstrip("%") in given
+            for _, inst in made[name]
+        ):
+            inst = made[name][0][1]
+            source = inst.src.name if isinstance(inst, Copy) and name not in changing else None
+            # A second name for a container that cannot change, or an owner.
+            alias = source is not None and source not in changing and source not in params
+            owner[name] = (find(source) if source and alias else None) or name
+        return owner[name]
 
-    bad = {param.name for param in fn.params} | {f"%{param.name}" for param in fn.params}
+    names = {
+        dest.name
+        for places in made.values()
+        for _, inst in places
+        if isinstance(dest := getattr(inst, "dest", None), Value) and dest.ty.kind in _CONTAINERS
+    }
+    for name in sorted(names):
+        find(name)
+    kept_elsewhere: set[str | None] = {None}
     for block in fn.blocks:
         for inst in block.instructions:
-            for position, value in enumerate(operands(inst)):
-                if value.ty.kind not in _CONTAINERS or value.name == "zeroinitializer":
+            for value in operands(inst):
+                if value.name not in names:
                     continue
-                root(value.name)
-                if isinstance(inst, (Copy, Phi)):
-                    group[root(value.name)] = root(inst.dest.name)
-                elif isinstance(inst, Call):
-                    reads = borrowed.get(inst.fn_name.lstrip("%"), set())
-                    if any(
-                        v.name == value.name and k not in reads for k, v in enumerate(inst.args)
-                    ):
-                        bad.add(value.name)
-                elif not isinstance(inst, (*_WRAPS, EnumPayload, EnumTag, Move, Return, Unwrap)):
-                    bad.add(value.name)
-    makers: dict[str, set[str]] = defaultdict(set)
-    looped: set[str] = set()
-    for name, places in made.items():
-        for label, inst in places:
-            dest = inst.dest if isinstance(inst, (*_WRAPS, Call)) else getattr(inst, "dest", None)
-            if not isinstance(dest, Value) or dest.ty.kind not in _CONTAINERS:
-                continue
-            if (
-                isinstance(inst, (*_WRAPS, Unwrap))
-                or (isinstance(inst, EnumPayload) and inst.enum_val.ty.kind in _CONTAINERS)
-                or (isinstance(inst, Call) and inst.fn_name.lstrip("%") in fresh)
-            ):
-                makers[root(name)].add(name)
-                if label in in_loop:
-                    looped.add(root(name))
-            elif not isinstance(inst, (Const, Copy, Phi, WrapNone)):
-                bad.add(name)
-    # A maker that runs again releases what it made before. A variable with
-    # one definition cannot still hold that. One that is assigned again can, so
-    # it takes over each container that it gets, if nothing else reads it.
-    several = {name for name, places in made.items() if len(places) > 1 and name in group}
-    skip = {root(name) for name in bad if name in group}
-    takers: dict[str, set[str]] = defaultdict(set)
-    for name in several:
-        top = root(name)
-        if top in looped and top not in skip:
-            sources = [inst.src.name for _, inst in made[name] if isinstance(inst, Copy)]
-            if (
-                len(sources) == len(made[name])
-                and all(len(read[src]) == len(made[src]) == 1 for src in sources)
-                and not any(isinstance(inst, (Copy, Phi)) for _, inst in read[name])
-            ):
-                takers[top].add(name)
-            else:
-                skip.add(top)
-    owned: dict[str, set[str]] = {}
-    for name in [*group, *(name for names in makers.values() for name in names)]:
-        top = root(name)
-        if top not in skip and makers[top]:
-            alone = top in takers
-            owned[name] = {name} & (makers[top] | takers[top]) if alone else makers[top]
-    return owned
+                if isinstance(inst, (Call, ClosureCall)):
+                    callee = inst.fn_name if isinstance(inst, Call) else "<closure>"
+                    reads = borrowed.get(callee.lstrip("%"), set())
+                    safe = all(k in reads for k, v in enumerate(inst.args) if v.name == value.name)
+                    safe = safe and not (
+                        isinstance(inst, ClosureCall) and inst.closure.name == value.name
+                    )
+                else:
+                    safe = isinstance(
+                        inst, (*_WRAPS, Copy, EnumPayload, EnumTag, Move, Phi, Return, Unwrap)
+                    )
+                if not safe:
+                    kept_elsewhere.add(owner[value.name])
+    owned = {name: top for name, top in owner.items() if top is not None}
+    owned = {name: top for name, top in owned.items() if top not in kept_elsewhere}
+    flow = _Flow(fn)
+    taken: set[str] = set()
+    for name in owned:
+        for label, inst in made[name] if owned[name] == name else ():
+            if isinstance(inst, Copy) and inst.src.name in owned and len(read[inst.src.name]) == 1:
+                maker = _source(inst.src.name, made, read, given)
+                if maker is not None and not flow.repeats(label, maker):
+                    taken.add(inst.src.name)
+    return Containers(owned, changing & set(owned), taken)
 
 
 def owned_enum_results(
     fn: MIRFunction,
-    owned: dict[str, set[str]],
+    plan: Containers,
     moved: set[str],
     fresh: set[str],
     borrowed: dict[str, set[int]],
 ) -> set[str]:
-    """The makers in ``owned`` whose Result also owns the box of its enum.
+    """The owners in ``plan`` whose Result also owns the box of its enum.
 
     A box has no reference count. So the Result has to be its only holder, and
     nothing may keep a part of the box without a copy. ``fresh`` holds the
     functions that return such a Result.
     """
     made, read = _places(fn)
+    flow = _Flow(fn)
+    names: dict[str, list[str]] = defaultdict(list)
+    for name, top in plan.owner.items():
+        names[top].append(name)
+
+    def only_reads(call: Call, name: str) -> bool:
+        callee = call.fn_name.lstrip("%")
+        reads = borrowed.get(callee, set())
+        return callee in ("print", "len", "str") or all(
+            k in reads for k, value in enumerate(call.args) if value.name == name
+        )
 
     def only_read(name: str) -> bool:
         """Whether no reader of an enum, or of a String in it, can keep it."""
@@ -325,11 +301,7 @@ def owned_enum_results(
                 elif kind not in (TypeKind.INT, TypeKind.FLOAT, TypeKind.BOOL, TypeKind.CHAR):
                     return False
             elif isinstance(inst, Call):
-                callee = inst.fn_name.lstrip("%")
-                reads = borrowed.get(callee, set())
-                if callee not in ("print", "len", "str") and any(
-                    value.name == name and k not in reads for k, value in enumerate(inst.args)
-                ):
+                if not only_reads(inst, name):
                     return False
             elif isinstance(inst, Return):
                 if inst.val is None or inst.val.ty.kind != TypeKind.STRING:
@@ -339,9 +311,13 @@ def owned_enum_results(
         return True
 
     def makes(inst: Instruction, seen: frozenset[str]) -> bool:
-        """Whether ``inst`` makes a Result that alone holds its enum."""
+        """Whether ``inst`` gives its variable a Result that alone holds its enum."""
+        if isinstance(inst, (Const, WrapNone)):
+            return True
         if isinstance(inst, Call):
             return inst.fn_name.lstrip("%") in fresh
+        if isinstance(inst, Copy):
+            return inst.src.name in plan.taken and holds(inst.src.name, seen)
         if not isinstance(inst, (WrapErr, WrapOk)):
             return False
         if inst.val.ty.kind != TypeKind.ENUM:
@@ -349,90 +325,66 @@ def owned_enum_results(
         name = inst.val.name
         if len(made[name]) != 1 or len(read[name]) != 1:
             return False
-        source = made[name][0][1]
+        maker, source = made[name][0]
+        if flow.repeats(read[name][0][0], maker):
+            return False
         if isinstance(source, EnumPayload) and name in moved:
             return holds(source.enum_val.name, seen)
         return isinstance(source, EnumInit)
 
+    def lends(inst: Instruction, name: str) -> bool:
+        """Whether ``inst`` leaves the enum in the Result ``name``, or takes both."""
+        if isinstance(inst, Copy):
+            return name in plan.taken or plan.owner.get(inst.dest.name) == plan.owner[name]
+        if isinstance(inst, Call):
+            return only_reads(inst, name)
+        if isinstance(inst, (EnumPayload, Unwrap)):
+            if inst.dest.ty.kind != TypeKind.ENUM or inst.dest.name in moved:
+                return True
+            # Another Result in the same variable would release what is read here.
+            return plan.owner[name] not in plan.changing and only_read(inst.dest.name)
+        return isinstance(inst, Return)
+
     def holds(name: str, seen: frozenset[str] = frozenset()) -> bool:
-        if name in seen:
-            return True
-        makers = owned.get(name, set())
-        if not makers or name in makers and any(isinstance(i, Copy) for _, i in made[name]):
-            return False
-        group = [other for other, others in owned.items() if others == makers]
-        return all(
-            makes(inst, seen | set(group)) for maker in makers for _, inst in made[maker]
-        ) and all(
-            isinstance(inst, (Copy, EnumTag, Phi, Return))
-            or isinstance(inst, EnumPayload)
-            and (
-                inst.dest.ty.kind != TypeKind.ENUM
-                or inst.dest.name in moved
-                or only_read(inst.dest.name)
-            )
-            or isinstance(inst, Unwrap)
-            and inst.dest.ty.kind != TypeKind.ENUM
-            for other in group
-            for _, inst in read[other]
+        top = plan.owner.get(name)
+        if top is None or top in seen:
+            return top is not None
+        return all(makes(inst, seen | {top}) for _, inst in made[top]) and all(
+            lends(inst, other) for other in names[top] for _, inst in read[other]
         )
 
-    return {maker for name, makers in owned.items() if holds(name) for maker in makers}
+    return {top for top in names if holds(top)}
 
 
 def fresh_enum_results(
-    functions: list[MIRFunction], fresh: set[str], borrowed: dict[str, set[int]]
+    functions: list[MIRFunction], given: set[str], borrowed: dict[str, set[int]]
 ) -> set[str]:
-    """The functions in ``fresh`` whose Result alone holds the box of its enum."""
+    """The functions in ``given`` whose Result alone holds the box of its enum."""
     checked = {
         fn.name.lstrip("%"): fn
         for fn in functions
-        if fn.name.lstrip("%") in fresh and fn.return_type.kind == TypeKind.RESULT
+        if fn.name.lstrip("%") in given and fn.return_type.kind == TypeKind.RESULT
     }
-    plans: dict[str, tuple[dict[str, set[str]], set[str]]] = {}
-    for name, fn in checked.items():
-        in_loop = blocks_in_loops(fn)
-        plans[name] = (
-            owned_containers(fn, in_loop, fresh, borrowed),
-            moved_payloads(fn, in_loop, fresh),
-        )
+    plans = {
+        name: (owned_containers(fn, given, borrowed), moved_payloads(fn, given))
+        for name, fn in checked.items()
+    }
     found = set(checked)
     while True:
         kept = set()
-        for name in found:
-            owned, moved = plans[name]
-            makers = owned_enum_results(checked[name], owned, moved, found, borrowed)
-            returned = {
-                inst.val.name
-                for block in checked[name].blocks
-                for inst in block.instructions
-                if isinstance(inst, Return) and inst.val is not None
-            }
+        for name, fn in checked.items():
+            plan, moved = plans[name]
+            if name not in found:
+                continue
+            makers = owned_enum_results(fn, plan, moved, found, borrowed)
             if all(
-                value == "zeroinitializer" or (owned.get(value) and owned[value] <= makers)
-                for value in returned
+                inst.val is not None
+                and (inst.val.name == _EMPTY or plan.owner.get(inst.val.name) in makers)
+                for block in fn.blocks
+                for inst in block.instructions
+                if isinstance(inst, Return)
             ):
                 kept.add(name)
         if kept == found:
             return found
         found = kept
-
-
-def blocks_in_loops(fn: MIRFunction) -> set[str]:
-    """The blocks that can run more than once in a call."""
-    after = {
-        block.label: {label for inst in block.instructions for label in successors(inst)}
-        for block in fn.blocks
-    }
-    looped = set()
-    for start in after:
-        seen: set[str] = set()
-        pending = list(after[start])
-        while pending and start not in seen:
-            label = pending.pop()
-            if label not in seen:
-                seen.add(label)
-                pending.extend(after.get(label, ()))
-        if start in seen:
-            looped.add(start)
-    return looped

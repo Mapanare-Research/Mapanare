@@ -54,7 +54,6 @@ from mapanare.mir import (
     Unwrap,
     Value,
     WrapErr,
-    WrapNone,
     WrapOk,
     WrapSome,
     operands,
@@ -301,6 +300,17 @@ def _escapes(fn: MIRFunction, param: str, borrowed: dict[str, set[int]], structs
             return False
         return kind in kinds
 
+    def wrapped(ty: MIRType) -> bool:
+        """Whether an Option or Result gives a value of this type a reference."""
+        kind, args = ty.kind, [MIRType(arg) for arg in ty.type_info.args]
+        if kind in (TypeKind.OPTION, TypeKind.RESULT):
+            return bool(args) and all(wrapped(arg) for arg in args)
+        if kind == TypeKind.LIST:
+            return bool(args) and list_shares_buffer(args[0].kind)
+        if kind == TypeKind.STRUCT:
+            return not _contains_itself(ty, structs)
+        return _scalar(ty) or kind in (TypeKind.STRING, TypeKind.MAP)
+
     def element(container: MIRType, value: Value) -> bool:
         args = container.type_info.args
         if not held(value) or _scalar(value.ty):
@@ -314,9 +324,10 @@ def _escapes(fn: MIRFunction, param: str, borrowed: dict[str, set[int]], structs
         if isinstance(inst, StructInit):
             owners = (TypeKind.STRING, TypeKind.LIST, TypeKind.MAP, TypeKind.STRUCT)
             return all(copied(value, *owners) for _, value in inst.fields)
-        if isinstance(inst, (WrapSome, EnumInit)):
-            values = [inst.val] if isinstance(inst, WrapSome) else inst.payload
-            return all(copied(value, TypeKind.STRING, TypeKind.STRUCT) for value in values)
+        if isinstance(inst, (WrapErr, WrapOk, WrapSome)):
+            return not held(inst.val) or wrapped(inst.val.ty)
+        if isinstance(inst, EnumInit):
+            return all(copied(value, TypeKind.STRING, TypeKind.STRUCT) for value in inst.payload)
         if isinstance(inst, ListInit):
             values = [value for value in inst.elements if held(value) and not _scalar(value.ty)]
             return all(
@@ -336,6 +347,8 @@ def _escapes(fn: MIRFunction, param: str, borrowed: dict[str, set[int]], structs
             kinds = (TypeKind.STRING, TypeKind.LIST, TypeKind.STRUCT)
             if inst.val is None or not held(inst.val) or _scalar(inst.val.ty):
                 return True
+            if fn.return_type.kind in (TypeKind.OPTION, TypeKind.RESULT):
+                return inst.val.ty.kind == fn.return_type.kind and wrapped(inst.val.ty)
             return inst.val.ty.kind == fn.return_type.kind and fn.return_type.kind in kinds
         if isinstance(inst, StreamOp):
             return inst.dest.ty.kind == TypeKind.STREAM or _scalar(inst.dest.ty)
@@ -376,7 +389,7 @@ def _escapes(fn: MIRFunction, param: str, borrowed: dict[str, set[int]], structs
 def stays_inside(
     fn: MIRFunction, name: str, borrowed: dict[str, set[int]], structs: Structs
 ) -> bool:
-    """Whether ``fn`` makes the container ``name`` and is done with it when it returns."""
+    """Whether ``fn`` makes the map ``name`` and is done with it when it returns."""
     names = {name}
     pending = [name]
     made = False
@@ -392,7 +405,7 @@ def stays_inside(
                     sources = {value.name for value in operands(inst)} - names
                     names |= sources
                     pending.extend(sources)
-                elif isinstance(inst, (MapInit, WrapErr, WrapNone, WrapOk, WrapSome)):
+                elif isinstance(inst, MapInit):
                     made = True
                 else:
                     return False
@@ -415,7 +428,6 @@ def borrowed_parameters(
     functions: list[MIRFunction],
     structs: Structs,
     proven: set[str] | None = None,
-    enums: bool = False,
 ) -> dict[str, set[int]]:
     """The parameters of each function that its callers keep owning.
 
@@ -423,11 +435,10 @@ def borrowed_parameters(
     as checked wrappers of the runtime's readers. Some are the readers themselves.
 
     The function takes a reference of its own to whatever it stores or returns,
-    so the caller can release the argument when it is done with it. With
-    ``enums`` the result also has the enum parameters that are only read.
+    so the caller can release the argument when it is done with it.
     """
     owned = (
-        *((TypeKind.ENUM,) if enums else ()),
+        TypeKind.ENUM,
         TypeKind.STRING,
         TypeKind.LIST,
         TypeKind.STRUCT,

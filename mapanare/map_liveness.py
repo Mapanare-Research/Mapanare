@@ -16,6 +16,9 @@ from mapanare.mir import (
     Return,
     Switch,
     Value,
+    WrapErr,
+    WrapOk,
+    WrapSome,
 )
 from mapanare.types import TypeKind
 
@@ -123,6 +126,8 @@ def _borrowed_uses_safe(
                 pass
             elif isinstance(inst, Call) and inst.fn_name == "len" and len(inst.args) == 1:
                 pass
+            elif isinstance(inst, (WrapErr, WrapOk, WrapSome)):
+                pass  # The container takes a reference of its own.
             else:
                 return False
         if uses & cursors:

@@ -28,11 +28,14 @@ longer needed to certify it.
   released only if the map never leaves the function that made it.
 - The Python LLVM backend releases what an `Option` or `Result` holds:
   strings, lists, maps, structs, another `Option` or `Result`, and an enum whose
-  payloads are numbers and strings. `mapanare/payload_ownership.py` decides
-  which function does it, and
+  payloads are numbers and strings. The variable it is made for owns it. A
+  function gives its caller what it returns and never releases a parameter, and
+  any other variable takes references of its own.
+  `mapanare/payload_ownership.py` finds the owner, and
   `tests/integration/test_option_result_ownership.py` covers it. These still
-  leak: an `Option` or `Result` inside a list, an enum that a list or a second
-  variable keeps, and a container passed to a function that returns it.
+  leak: an `Option` or `Result` inside a list, struct, enum or closure, and an
+  enum that a list or two Results hold, or that is in a variable which later
+  gets another Result. The box of an enum has no reference count.
 
 The release plan and the rest of the audit work are tracked in
 `docs/audits/2026-12-16/REMEDIATION.md`.

@@ -57,6 +57,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Before, matching the same `Option` twice freed its text twice, a map inside a
   `Result` was used after it was freed, and payloads that a loop or an early
   return ignored leaked.
+- A `match` or `if` whose branches give values of different types no longer
+  overwrites memory at `-O0` when nothing uses its value.
+- The C backend defines a struct before the `Result` that holds it.
 - `x?` passes the error on when the two `Result` types have different `Ok`
   types. Before, the Python compiler read the error from the wrong place.
 - `if` and `match` can choose between `Ok`, `Err`, `Some` and `None` in the

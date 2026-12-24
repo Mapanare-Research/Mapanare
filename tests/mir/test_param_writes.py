@@ -77,6 +77,9 @@ def test_the_optimizer_keeps_a_copy_apart_from_a_written_list() -> None:
         ("fn f(b: Box) -> Int:\n    return b.items[0]\n", {0}),
         ("fn f(b: Box) -> List<Int>:\n    return b.items\n", {0}),
         ("fn f(b: Box) -> Box:\n    b.n = 1\n    return b\n", {0}),
+        # An Option or Result takes a reference of its own.
+        ("fn f(xs: List<Int>) -> Option<List<Int>>:\n    return Some(xs)\n", {0}),
+        ("fn f(o: Option<List<Int>>) -> Option<List<Int>>:\n    return o\n", {0}),
         # A map keeps a list without a reference of its own.
         ("fn f(xs: List<Int>) -> Map<Int, List<Int>>:\n    return #{1: xs}\n", set()),
         (
@@ -95,10 +98,7 @@ def test_borrowed_parameters(source: str, expected: set[int]) -> None:
     "source,expected",
     [
         ("fn f(xs: List<Int>):\n    let m = #{1: xs}\n    print(str(len(m[1])))\n", True),
-        ("fn f(xs: List<Int>):\n    let o = Some(xs)\n    read(o)\n", True),
         ("fn f(xs: List<Int>) -> Map<Int, List<Int>>:\n    return #{1: xs}\n", False),
-        ("fn f(xs: List<Int>) -> Option<List<Int>>:\n    return Some(xs)\n", False),
-        ("fn f(xs: List<Int>):\n    let o = Some(xs)\n    give(o)\n", False),
         # The map may also be the caller's.
         (
             "fn f(xs: List<Int>, p: Map<Int, List<Int>>):\n"
@@ -110,15 +110,7 @@ def test_borrowed_parameters(source: str, expected: set[int]) -> None:
     ],
 )
 def test_stays_inside(source: str, expected: bool) -> None:
-    helpers = """
-fn read(o: Option<List<Int>>) -> Int:
-    match o:
-        Some(xs) => return xs[0]
-        None => return 0
-fn give(o: Option<List<Int>>) -> Option<List<Int>>:
-    return o
-"""
-    module = _settled(helpers + source)
+    module = _settled(source)
     borrowed = borrowed_parameters(module.functions, module.structs)
     fn = next(fn for fn in module.functions if fn.name == "f")
     made = {

@@ -91,12 +91,12 @@ from mapanare.mir import (
 )
 from mapanare.param_writes import BY_REF, settle_parameter_writes
 from mapanare.payload_ownership import (
+    container_functions,
     fresh_enum_results,
-    fresh_results,
     moved_payloads,
     owned_containers,
     owned_enum_results,
-    sole_payloads,
+    repeated_copies,
 )
 from mapanare.range_ownership import private_range_results
 from mapanare.types import TypeInfo, TypeKind
@@ -1256,9 +1256,8 @@ class LLVMTextEmitter:
             mir.functions, mir.structs, runtime_wrappers | sort_functions
         )
         self._mir_structs = mir.structs
-        self._fresh_results = fresh_results(mir.functions)
-        # Only a Result with an enum in it needs to know who reads enums.
-        self._enum_readers: dict[str, set[int]] = {}
+        self._container_fns = container_functions(mir.functions)
+        # Only a Result with an enum in it needs to know who else holds the enum.
         self._fresh_enum_results: set[str] = set()
         if any(
             isinstance(inst, (WrapErr, WrapOk)) and inst.val.ty.kind == TypeKind.ENUM
@@ -1266,11 +1265,8 @@ class LLVMTextEmitter:
             for block in f.blocks
             for inst in block.instructions
         ):
-            self._enum_readers = borrowed_parameters(
-                mir.functions, mir.structs, runtime_wrappers | sort_functions, enums=True
-            )
             self._fresh_enum_results = fresh_enum_results(
-                mir.functions, self._fresh_results, self._enum_readers
+                mir.functions, self._container_fns, self._borrowed_params
             )
         self._ref_params = {
             f.name: {k for k, p in enumerate(f.params) if BY_REF in p.attrs} for f in mir.functions
@@ -2287,15 +2283,13 @@ class LLVMTextEmitter:
         inside: dict[str, bool] = {}
         for block in fn.blocks:
             for inst in block.instructions:
-                if isinstance(inst, (WrapErr, WrapOk, WrapSome)):
-                    container, values = inst.dest, [inst.val]
-                elif isinstance(inst, MapInit):
+                if isinstance(inst, MapInit):
                     container, values = inst.dest, [value for _, value in inst.pairs]
                 elif isinstance(inst, IndexSet) and inst.obj.ty.kind == TypeKind.MAP:
                     container, values = inst.obj, [inst.val]
                 else:
                     continue
-                if container.name in inside or container.name in self._own_containers:
+                if container.name in inside:
                     continue
                 if any(v.ty.kind == TypeKind.LIST and _list_shared(v.ty) for v in values):
                     inside[container.name] = stays_inside(
@@ -2308,9 +2302,7 @@ class LLVMTextEmitter:
 
         Such a container never releases ``val``, so nothing else may release it
         while the container is alive. This function keeps the lists of the
-        containers that end with it. A String or struct that owns its parts
-        hands them over with the Move that follows the store. Anything else
-        takes a reference here.
+        containers that end with it. Anything else takes a reference here.
         """
         if ty == LIST and _list_shared(value.ty):
             if container.name in self._inner_containers:
@@ -2320,13 +2312,9 @@ class LLVMTextEmitter:
                 self._L(f"call void @__mn_list_push(ptr {self._kept_lists}, ptr {held})")
             else:
                 self._keep_list(val, "held")
-        elif ty == STR and value.name not in self._str_slots:
+        elif ty == STR:
             val = self._rt("__mn_str_copy", STR, [STR], [(val, STR)])
-        elif value.ty.kind == TypeKind.STRUCT and not (
-            value.name in self._struct_list_owners
-            or value.name in self._struct_string_owners
-            or value.name in self._struct_map_owners
-        ):
+        elif value.ty.kind == TypeKind.STRUCT:
             val = self._copy_struct_resource_fields(value.ty, val, ty)
         elif value.ty.kind == TypeKind.MAP and ty == PTR:
             self._rt("__mn_map_retain", PTR, [PTR], [(val, PTR)])
@@ -3554,33 +3542,29 @@ class LLVMTextEmitter:
             if isinstance(dest, Value) and not isinstance(inst, ListPush)
         )
         cycles, in_loop = _cycles(fn)
-        self._moved_payloads = moved_payloads(fn, in_loop, self._fresh_results)
-        self._sole_payloads = sole_payloads(fn, in_loop)
-        # Parameters whose contents still belong to the caller.
-        reads = self._borrowed_params.get(fn.name, set())
-        self._read_params = {
-            name for k in reads for name in (fn.params[k].name, f"%{fn.params[k].name}")
-        }
-        # Options and Results that this function made and has to release, and
-        # the storage that keeps each of them.
-        self._own_containers = owned_containers(
-            fn, in_loop, self._fresh_results, self._borrowed_params
-        )
-        self._container_makers = set().union(*self._own_containers.values())
+        self._repeated = repeated_copies(fn)
+        self._moved_payloads = moved_payloads(fn, self._container_fns)
+        # Options and Results that this function has to release, and the
+        # storage that keeps each of them.
+        self._containers = owned_containers(fn, self._container_fns, self._borrowed_params)
         # Those that also release the box of an enum, and what matches read
         # out of them.
         with_enums = owned_enum_results(
             fn,
-            self._own_containers,
+            self._containers,
             self._moved_payloads,
             self._fresh_enum_results,
-            self._enum_readers,
+            self._borrowed_params,
         )
         self._container_slots: dict[str, tuple[str, str, str]] = {}
         for bb in fn.blocks:
             for inst in bb.instructions:
                 dest = getattr(inst, "dest", None)
-                if not isinstance(dest, Value) or dest.name not in self._container_makers:
+                if (
+                    not isinstance(dest, Value)
+                    or self._containers.owner.get(dest.name) != dest.name
+                    or isinstance(inst, (Const, WrapNone))
+                ):
                     continue
                 helper = self._container_helper(
                     dest.ty, self._rty(dest.ty), keep=False, enums=dest.name in with_enums
@@ -3597,7 +3581,7 @@ class LLVMTextEmitter:
                     continue
                 payload = isinstance(inst, (EnumPayload, Unwrap))
                 if inst.dest.ty.kind == TypeKind.LIST and (
-                    not payload or any(v.name in self._own_containers for v in operands(inst))
+                    not payload or any(v.name in self._containers.owner for v in operands(inst))
                 ):
                     if inst.dest.name not in self._list_flags:
                         flag = self._alloca(I1, "list_owned")
@@ -3670,8 +3654,6 @@ class LLVMTextEmitter:
             self._ent.append(f"  store {LIST} zeroinitializer, ptr {self._kept_lists}")
             self._alloc["_kept_lists"] = (self._kept_lists, LIST)
             self._track_container("_kept_lists", "list")
-        self._owned_option_vars: set[str] = set()
-        self._borrowed_option_vars: set[str] = set()
 
         # Per-function arena — disabled: text emitter never routes allocations
         # through mn_arena_alloc, so create/destroy was pure overhead.
@@ -3885,6 +3867,7 @@ class LLVMTextEmitter:
             for inst in bb.instructions:
                 if isinstance(inst, Phi):
                     self._own_agent(inst)
+                    self._own_container(inst.dest, inst)
                     continue
                 self._current_span = getattr(inst, "span", None)
                 if isinstance(inst, Jump) and bb.label in prefixes:
@@ -3894,7 +3877,7 @@ class LLVMTextEmitter:
                     h(inst)
                     self._own_agent(inst)
                     dest = getattr(inst, "dest", None)
-                    if isinstance(dest, Value) and dest.name in self._container_makers:
+                    if isinstance(dest, Value):
                         self._own_container(dest, inst)
             if bumped:
                 self._loop_depth -= 1
@@ -4337,8 +4320,6 @@ class LLVMTextEmitter:
         # this alias escapes, clear the same owner slot as the constructor.
         if i.src.name in self._boxed_slots:
             self._boxed_slots[i.dest.name] = self._boxed_slots[i.src.name]
-        if i.dest.ty.kind == TypeKind.OPTION and i.src.name in self._borrowed_option_vars:
-            self._borrowed_option_vars.add(i.dest.name)
         if i.dest.name in getattr(self, "_map_view_owners", {}):
             self._store_map_view(i.dest.name, self._map_view_parent(i.src.name))
             self._put(i.dest, v, t)
@@ -4428,7 +4409,7 @@ class LLVMTextEmitter:
     def _copy_list(self, i: Copy, val: str) -> None:
         """Copy a list. The copy shares the elements until one of them changes."""
         src, dest = i.src.name, i.dest.name
-        used_again = self._uses[src] > 1
+        used_again = self._uses[src] > 1 or src in self._repeated
         if src in self._list_vars and src not in self._lroots and not (i.share or used_again):
             # A temporary hands its list over to the variable.
             self._untrack_list(src)
@@ -6295,44 +6276,14 @@ ok:
                     self._ensure("__mn_list_retain", VOID, [PTR])
                     self._L(f"call void @__mn_list_retain(ptr {held})")
                     owned_struct_return = True
-            owned_option_return = i.val.name in self._owned_option_vars
-            if (
-                self._fn.return_type.kind == TypeKind.OPTION
-                and i.val.name in self._borrowed_option_vars
-                and self._fn.return_type.type_info.args
-            ):
-                inner = self._fn.return_type.type_info.args[0]
-                inner_ty = self._rti(inner)
-                payload = self._f("ret.option.payload")
-                self._L(f"{payload} = extractvalue {t} {v}, 1")
-                copied = payload
-                if inner.kind == TypeKind.STRUCT:
-                    copied = self._copy_struct_resource_fields(MIRType(inner), payload, inner_ty)
-                elif inner.kind == TypeKind.STRING:
-                    copied = self._rt("__mn_str_copy", STR, [STR], [(payload, STR)])
-                elif inner.kind == TypeKind.LIST:
-                    held = self._alloca(LIST, "ret.option.keep")
-                    self._L(f"store {LIST} {payload}, ptr {held}")
-                    self._ensure("__mn_list_retain", VOID, [PTR])
-                    self._L(f"call void @__mn_list_retain(ptr {held})")
-                elif inner.kind == TypeKind.MAP:
-                    self._rt("__mn_map_retain", PTR, [PTR], [(payload, PTR)])
-                if inner.kind in (
-                    TypeKind.STRUCT,
-                    TypeKind.STRING,
-                    TypeKind.LIST,
-                    TypeKind.MAP,
-                ):
-                    wrapped = self._f("ret.option.copy")
-                    self._L(f"{wrapped} = insertvalue {t} {v}, {inner_ty} {copied}, 1")
-                    v = wrapped
-                    owned_option_return = True
-            if i.val.name in self._own_containers:
+            container_return = self._fn.return_type.kind in (TypeKind.OPTION, TypeKind.RESULT)
+            if i.val.name in self._containers.owner:
                 # The caller gets the container and everything in it.
-                self._clear_containers(i.val.name)
-                owned_option_return = True
+                self._clear_container(i.val.name)
+            elif container_return and i.val.name != "zeroinitializer":
+                v = self._keep_container(i.val.ty, v, t)
             independently_owned_return = (
-                string_return or list_return or owned_struct_return or owned_option_return
+                string_return or list_return or owned_struct_return or container_return
             )
             rt = self._rty(self._fn.return_type)
             if rt == VOID:
@@ -6537,8 +6488,6 @@ ok:
 
     # --- FieldGet ---
     def _do_field_get(self, i: FieldGet) -> None:
-        if i.dest.ty.kind == TypeKind.OPTION:
-            self._borrowed_option_vars.add(i.dest.name)
         sn = self._res_struct(i.obj.ty.type_info.name)
         pi = self._get_ptr(i.obj)
         if pi and sn in self._struct_idx and i.field_name in self._struct_idx[sn]:
@@ -7352,8 +7301,6 @@ runtime:
                 ft = self._rty(ptypes[idx])
                 val = self._unpack_from_i64(raw, ft)
                 self._put(i.dest, val, ft)
-                if i.dest.ty.kind == TypeKind.OPTION:
-                    self._borrowed_option_vars.add(i.dest.name)
                 return
             ev, et = self._get(i.enum_val)
             if self._is_ptr(et):
@@ -7381,12 +7328,8 @@ runtime:
                 r2 = self._f("puv")
                 self._L(f"{r2} = load {at}, ptr {utp}")
                 self._put(i.dest, r2, at)
-                if i.dest.ty.kind == TypeKind.OPTION:
-                    self._borrowed_option_vars.add(i.dest.name)
             else:
                 self._put(i.dest, r, ft)
-                if i.dest.ty.kind == TypeKind.OPTION:
-                    self._borrowed_option_vars.add(i.dest.name)
         else:
             # Result/Option
             ev, et = self._get(i.enum_val)
@@ -7408,34 +7351,28 @@ runtime:
             if dt == VOID:
                 dt = PTR
             if (
-                i.enum_val.name in self._own_containers
+                i.enum_val.name in self._containers.owner
                 or i.dest.name in self._payload_maps
                 or i.dest.ty.kind in (TypeKind.OPTION, TypeKind.RESULT)
             ):
                 self._put_payload(i.dest, i.enum_val, r, dt)
                 return
-            # Matching an Option projected from an enum only borrows
-            # its payload. A second match must still see the original.
-            borrowed = i.enum_val.name in self._borrowed_option_vars
+            # Something else releases the container.
             if i.dest.ty.kind == TypeKind.STRUCT:
-                shared = borrowed or i.dest.name not in self._moved_payloads
-                r = self._track_struct_strings(i.dest, r, borrow=shared)
-                self._track_struct_lists(i.dest, r, borrow=shared)
-                self._track_struct_maps(i.dest, r, borrow=shared)
+                r = self._track_struct_strings(i.dest, r, borrow=True)
+                self._track_struct_lists(i.dest, r, borrow=True)
+                self._track_struct_maps(i.dest, r, borrow=True)
             elif i.dest.ty.kind == TypeKind.STRING:
-                taken = i.dest.name in self._moved_payloads | self._sole_payloads
-                if borrowed or not taken or i.enum_val.name in self._read_params:
-                    r = self._rt("__mn_str_copy", STR, [STR], [(r, STR)])
+                r = self._rt("__mn_str_copy", STR, [STR], [(r, STR)])
                 self._track_copied_string(i.dest.name, r)
             self._put(i.dest, r, dt)
-            if i.dest.ty.kind == TypeKind.OPTION:
-                self._borrowed_option_vars.add(i.dest.name)
 
     # --- containers that this function releases ---
     def _put_payload(self, dest: Value, container: Value, val: str, ty: str) -> None:
         """Store what a match read out of ``container``, with its own references."""
         kind = dest.ty.kind
-        moved = container.name in self._own_containers and dest.name in self._moved_payloads
+        owned = container.name in self._containers.owner
+        moved = owned and dest.name in self._moved_payloads
         if dest.name in self._payload_maps:
             slot = self._payload_maps[dest.name]
             if not moved:
@@ -7445,15 +7382,14 @@ runtime:
             self._rt("__mn_map_free_deep", VOID, [PTR], [(before, PTR)])
             self._L(f"store ptr {val}, ptr {slot}")
         if kind in (TypeKind.OPTION, TypeKind.RESULT):
-            if container.name in self._own_containers or dest.name in self._own_containers:
-                val = val if moved else self._keep_container(dest.ty, val, ty)
-            elif kind == TypeKind.OPTION:
-                self._borrowed_option_vars.add(dest.name)
+            # Without an owner for ``dest`` nothing would release a reference.
+            if not moved and dest.name in self._containers.owner:
+                val = self._keep_container(dest.ty, val, ty)
             self._put(dest, val, ty)
             if moved:
-                self._clear_containers(container.name)
+                self._clear_container(container.name)
             return
-        if container.name not in self._own_containers:
+        if not owned:
             self._put(dest, val, ty)
             return
         if kind == TypeKind.STRUCT:
@@ -7471,26 +7407,37 @@ runtime:
         if ty != LIST or kind != TypeKind.LIST or not _list_shared(dest.ty):
             self._put(dest, val, ty)
         if moved:
-            self._clear_containers(container.name)
+            self._clear_container(container.name)
 
-    def _clear_containers(self, name: str) -> None:
-        """Something else owns the contents of container ``name`` now."""
-        for maker in sorted(self._own_containers.get(name, ())):
-            if maker in self._container_slots:
-                slot, ty, _ = self._container_slots[maker]
-                self._L(f"store {ty} zeroinitializer, ptr {slot}")
+    def _clear_container(self, name: str) -> None:
+        """Something else owns the contents of the container ``name`` now."""
+        held = self._container_slots.get(self._containers.owner.get(name, ""))
+        if held is not None:
+            slot, ty, _ = held
+            self._L(f"store {ty} zeroinitializer, ptr {slot}")
 
     def _own_container(self, dest: Value, inst: Instruction) -> None:
-        """Keep the container that was just stored in ``dest`` until it is released."""
+        """Make ``dest`` the owner of the container that it just got."""
         if dest.name not in self._container_slots:
             return
         slot, ty, helper = self._container_slots[dest.name]
         val, held = self._get(dest)
-        if self._loop_depth > 0 or isinstance(inst, Copy):
+        if held != ty:
+            val = self._coerce(val, held, ty)
+        payload = isinstance(inst, Unwrap) or (
+            isinstance(inst, EnumPayload)
+            and inst.enum_val.ty.kind in (TypeKind.OPTION, TypeKind.RESULT)
+        )
+        if isinstance(inst, Copy) and inst.src.name in self._containers.taken:
+            self._clear_container(inst.src.name)
+        elif isinstance(inst, (Copy, FieldGet, IndexGet, Phi)) or (
+            isinstance(inst, EnumPayload) and not payload
+        ):
+            val = self._keep_container(dest.ty, val, ty)
+            self._put(dest, val, ty)
+        if self._loop_depth > 0 or dest.name in self._containers.changing:
             self._L(f"call void {helper}(ptr {slot})")
-        if isinstance(inst, Copy):
-            self._clear_containers(inst.src.name)
-        self._L(f"store {ty} {self._coerce(val, held, ty) if held != ty else val}, ptr {slot}")
+        self._L(f"store {ty} {val}, ptr {slot}")
 
     def _container_helper(
         self, mir_type: MIRType, ty: str, *, keep: bool, enums: bool = False
@@ -7670,14 +7617,7 @@ runtime:
         # when the resulting Option itself is moved into a container.
         if i.val.name in self._boxed_slots:
             self._boxed_slots[i.dest.name] = self._boxed_slots[i.val.name]
-        if i.val.ty.kind == TypeKind.STRUCT:
-            v = self._copy_struct_resource_fields(i.val.ty, v, t)
-            self._owned_option_vars.add(i.dest.name)
-        elif i.val.ty.kind == TypeKind.STRING:
-            v = self._rt("__mn_str_copy", STR, [STR], [(v, STR)])
-            self._owned_option_vars.add(i.dest.name)
-        else:
-            v = self._hold(i.val, v, t, i.dest)
+        v = self._hold(i.val, v, t, i.dest)
         ot = f"{{i1, {t}}}"
         s0 = self._f("ws")
         self._L(f"{s0} = insertvalue {ot} undef, i1 1, 0")

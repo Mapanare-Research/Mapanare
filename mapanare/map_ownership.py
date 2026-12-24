@@ -5,6 +5,7 @@ Borrowed, mixed, recursive, indirect and externally produced results stay
 unproven. This does not establish ownership of nested container elements.
 """
 
+from mapanare.container_policy import map_copies_inputs
 from mapanare.mir import (
     BinOp,
     Branch,
@@ -13,6 +14,7 @@ from mapanare.mir import (
     Copy,
     EnumTag,
     IndexGet,
+    IndexSet,
     Jump,
     MapInit,
     MIRFunction,
@@ -61,6 +63,7 @@ def owned_map_factories(functions: list[MIRFunction]) -> set[str]:
                             Copy,
                             EnumTag,
                             IndexGet,
+                            IndexSet,
                             Jump,
                             MapInit,
                             Move,
@@ -69,6 +72,11 @@ def owned_map_factories(functions: list[MIRFunction]) -> set[str]:
                             Switch,
                             UnaryOp,
                         ),
+                    ):
+                        unsafe = True
+                    # A map keeps copies of its scalar and String entries.
+                    if isinstance(inst, IndexSet) and not map_copies_inputs(
+                        inst.index.ty.kind, inst.val.ty.kind
                     ):
                         unsafe = True
                     if isinstance(inst, MapInit) and any(

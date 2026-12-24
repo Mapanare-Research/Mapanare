@@ -409,6 +409,15 @@ class _VarInfo:
 
 
 # `len` in code that the lowerer writes itself. A program cannot spell this name.
+# Containers take a reference of their own to a value of these types.
+_COUNTED = (
+    TypeKind.STRING,
+    TypeKind.LIST,
+    TypeKind.MAP,
+    TypeKind.STRUCT,
+    TypeKind.OPTION,
+    TypeKind.RESULT,
+)
 _BUILTIN_LEN = "%len"
 
 
@@ -2507,8 +2516,8 @@ class MIRLowerer:
             )
             dest = self._make_value(ty=res_ty)
             self._emit(WrapOk(dest=dest, val=val))
+            self._give_box(val)
             self._guessed.add((id(self._fn), dest.name))
-            self._emit(Move(value=val))
             return dest
 
         if isinstance(expr, ErrExpr):
@@ -2523,8 +2532,8 @@ class MIRLowerer:
             )
             dest = self._make_value(ty=res_ty)
             self._emit(WrapErr(dest=dest, val=val))
+            self._give_box(val)
             self._guessed.add((id(self._fn), dest.name))
-            self._emit(Move(value=val))
             return dest
 
         if isinstance(expr, SignalExpr):
@@ -2977,8 +2986,7 @@ class MIRLowerer:
                 opt_ty = MIRType(TypeInfo(kind=TypeKind.OPTION, args=[inner_ti]))
                 dest = self._make_value(ty=opt_ty)
                 self._emit(WrapSome(dest=dest, val=args[0]))
-                if args[0].ty.kind not in (TypeKind.STRING, TypeKind.STRUCT):
-                    self._emit(Move(value=args[0]))
+                self._give_box(args[0])
                 return dest
             if fn_name == "Ok" and len(args) == 1:
                 ok_ti = (
@@ -3005,7 +3013,7 @@ class MIRLowerer:
                 dest = self._make_value(ty=res_ty)
                 self._emit(WrapOk(dest=dest, val=args[0]))
                 self._guessed.add((id(self._fn), dest.name))
-                self._emit(Move(value=args[0]))
+                self._give_box(args[0])
                 return dest
             if fn_name == "Err" and len(args) == 1:
                 err_ti = (
@@ -3029,7 +3037,7 @@ class MIRLowerer:
                 dest = self._make_value(ty=res_ty)
                 self._emit(WrapErr(dest=dest, val=args[0]))
                 self._guessed.add((id(self._fn), dest.name))
-                self._emit(Move(value=args[0]))
+                self._give_box(args[0])
                 return dest
 
             # Handle stream() builtin: create stream from list
@@ -3967,7 +3975,6 @@ class MIRLowerer:
         decoded = self._emit_decode_struct_inline(value, target.type_info.name)
         ok_result = self._make_value(ty=result_of(target.type_info))
         self._emit(WrapOk(dest=ok_result, val=decoded))
-        self._emit(Move(value=decoded))
         self._emit(Jump(target=merge_bb.label))
         assert self._block is not None
         ok_exit = self._block.label
@@ -3977,7 +3984,7 @@ class MIRLowerer:
         self._emit(EnumPayload(dest=error, enum_val=checked, variant="Err", payload_idx=0))
         err_result = self._make_value(ty=result_of(target.type_info))
         self._emit(WrapErr(dest=err_result, val=error))
-        self._emit(Move(value=error))
+        self._give_box(error)
         self._emit(Jump(target=merge_bb.label))
 
         self._set_block(merge_bb)
@@ -5274,8 +5281,16 @@ class MIRLowerer:
         error = self._make_value(ty=MIRType(val.ty.type_info.args[1]))
         self._emit(EnumPayload(dest=error, enum_val=val, variant="Err", payload_idx=0))
         self._emit(WrapErr(dest=dest, val=error))
-        self._emit(Move(value=error))
+        self._give_box(error)
         return dest
+
+    def _give_box(self, val: Value) -> None:
+        """A container takes over the box of an enum that it gets.
+
+        It takes a reference of its own to what is counted.
+        """
+        if val.ty.kind not in _COUNTED:
+            self._emit(Move(value=val))
 
     def _lower_list(self, expr: ListLiteral, expected_elem_type: MIRType | None = None) -> Value:
         """Lower a list literal."""
@@ -5458,8 +5473,8 @@ class MIRLowerer:
         # String/scalar maps copy their inputs; raw aggregate maps still transfer.
         if not map_copies_inputs(key_type.kind, val_type.kind):
             for _k, _v in pairs:
-                self._emit(Move(value=_k))
-                self._emit(Move(value=_v))
+                self._give_box(_k)
+                self._give_box(_v)
         return dest
 
     def _emit_struct_field_moves(self, values: list[Value]) -> None:
@@ -5812,8 +5827,11 @@ class MIRLowerer:
             obj.ty.kind == TypeKind.LIST and len(types) >= 1 and list_copies_inputs(types[0].kind)
         )
         if not copying:
-            self._emit(Move(value=step))
-            self._emit(Move(value=val))
+            for given in (step, val):
+                if obj.ty.kind == TypeKind.MAP:
+                    self._give_box(given)
+                else:
+                    self._emit(Move(value=given))
 
     def _write_back(self, levels: list[Value], steps: list[str | Value]) -> None:
         """Store changed inner levels into the levels they were read from."""
@@ -5872,7 +5890,9 @@ class MIRLowerer:
 
         # Merge block with phi
         self._set_block(merge_bb)
-        if then_val is not None or else_val is not None:
+        given = [val for val in (then_val, else_val) if val is not None]
+        # Nothing uses the value of an if whose branches give different types.
+        if given and self._one_type(given):
             tv = then_val if then_val is not None else Value(name="%void", ty=mir_void())
             ev = else_val if else_val is not None else Value(name="%void", ty=mir_void())
             assert then_exit_bb is not None
@@ -6006,6 +6026,12 @@ class MIRLowerer:
 
         has_real_value = any(val.name != "zeroinitializer" for _, val in arm_results)
 
+        if not self._one_type([val for _, val in arm_results]):
+            # Nothing uses the value of a match whose arms give different types.
+            result = self._make_value(ty=mir_void(), prefix="match_result")
+            self._emit(Const(dest=result, ty=mir_void(), value=None))
+            return result
+
         if arm_results and has_real_value:
             # An arm like None or Ok(1) says only part of the type.
             types = [val.ty for _, val in arm_results if val.name != "zeroinitializer"]
@@ -6030,6 +6056,23 @@ class MIRLowerer:
         result = self._make_value(ty=ret_ty, prefix="match_result")
         self._emit(Const(dest=result, ty=ret_ty, value=None))
         return result
+
+    def _one_type(self, values: list[Value]) -> bool:
+        """Whether one variable can hold each of these values."""
+
+        def same(a: TypeInfo, b: TypeInfo) -> bool:
+            if TypeKind.UNKNOWN in (a.kind, b.kind):
+                return True
+            if a.kind != b.kind or (a.name and b.name and a.name != b.name):
+                return False
+            return all(same(x, y) for x, y in zip(a.args, b.args))
+
+        types = []
+        for val in values:
+            if val.name != "zeroinitializer" and val.ty.kind != TypeKind.VOID:
+                guessed = (id(self._fn), val.name) in self._guessed
+                types.append(TypeInfo(kind=val.ty.kind) if guessed else val.ty.type_info)
+        return all(same(types[0], ty) for ty in types[1:])
 
     def _as_declared(self, val: Value, declared: MIRType) -> Value:
         """Give a value like None, Ok(1) or [] the full type of where it goes."""

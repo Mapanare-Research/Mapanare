@@ -316,10 +316,179 @@ r11
 empty
 """,
     ),
+    "contents-wrapped-again": (
+        """struct Row:
+    name: String
+    items: List<String>
+enum Bad:
+    Missing(String)
+    Empty
+fn text(e: Bad) -> String:
+    match e:
+        Missing(s) => return "missing " + s
+        Empty => return "empty"
+fn in_a_loop(n: Int) -> Int:
+    let first: Result<Row, String> = Ok(new Row { name: "r" + str(n), items: ["x"] })
+    let mut total: Int = 0
+    match first:
+        Ok(row) =>:
+            for k in 0..3:
+                let again: Result<Row, String> = Ok(row)
+                match again:
+                    Ok(r) => { total = total + len(r.name) + len(r.items) }
+                    Err(_) => print("none")
+        Err(e) => print(e)
+    return total
+fn on_two_paths(s: String) -> String:
+    let first: Result<List<String>, String> = Err(s + "!")
+    match first:
+        Ok(_) => return "list"
+        Err(e) =>:
+            let one: Result<String, Bad> = Ok(e)
+            match one:
+                Ok(a) => print(a)
+                Err(b) => print(text(b))
+            let two: Result<String, Bad> = Ok(e)
+            match two:
+                Ok(a) => return a
+                Err(b) => return text(b)
+fn main():
+    for i in 0..2:
+        print(in_a_loop(i))
+        print(on_two_paths("s" + str(i)))
+""",
+        """9
+s0!
+s0!
+9
+s1!
+s1!
+""",
+    ),
+    "enum-in-two-results": (
+        """enum Bad:
+    Missing(String)
+    Empty
+fn text(e: Bad) -> String:
+    match e:
+        Missing(s) => return "missing " + s
+        Empty => return "empty"
+fn an_enum(s: String):
+    let first: Result<String, Bad> = Err(Missing(s + "?"))
+    match first:
+        Ok(a) => print(a)
+        Err(e) =>:
+            for k in 0..2:
+                let again: Result<Int, Bad> = Err(e)
+                match again:
+                    Ok(v) => print(v)
+                    Err(b) => print(text(b))
+fn main():
+    for i in 0..2: an_enum("e" + str(i))
+""",
+        """missing e0?
+missing e0?
+missing e1?
+missing e1?
+""",
+    ),
+    "read-after-the-container-changed": (
+        """enum Bad:
+    Missing(String)
+    Empty
+fn text(e: Bad) -> String:
+    match e:
+        Missing(s) => return "missing " + s
+        Empty => return "empty"
+fn main():
+    for i in 0..3:
+        let mut r: Result<List<String>, Bad> = Err(Missing("k" + str(i)))
+        match r:
+            Ok(_) => print("list")
+            Err(e) =>:
+                r = Ok(["new"])
+                print(text(e))
+        match r:
+            Ok(xs) => print(xs[0])
+            Err(e) => print(text(e))
+""",
+        """missing k0
+new
+missing k1
+new
+missing k2
+new
+""",
+    ),
+    "copied-in-a-loop": (
+        """fn work(n: Int) -> Int:
+    let r: Result<List<String>, String> = Ok(["v" + str(n)])
+    let mut total: Int = 0
+    match r:
+        Ok(xs) =>:
+            for k in 0..3:
+                let mut ys: List<String> = xs
+                ys.push("more")
+                total = total + len(ys)
+            total = total + len(xs)
+        Err(e) => print(e)
+    return total
+fn main():
+    for i in 0..3: print(work(i))
+""",
+        """7
+7
+7
+""",
+    ),
+    "arms-of-different-types": (
+        """fn work(n: Int) -> Int:
+    let mut xs: List<String> = ["a"]
+    let r: Result<Option<Int>, String> = Err("e" + str(n))
+    match r:
+        Ok(v) =>:
+            match v:
+                Some(k) => print(k)
+                None => print("none")
+        Err(e) =>:
+            xs.push(e)
+    return len(xs)
+fn main():
+    for i in 0..3: print(work(i))
+""",
+        """2
+2
+2
+""",
+    ),
+    "maps-in-options": (
+        """fn make(s: String, n: Int) -> Map<String, Int>:
+    let mut m: Map<String, Int> = #{}
+    m[s] = n
+    m["z" + s] = n + 1
+    return m
+fn find(n: Int) -> Option<Map<String, Int>>:
+    for k in 0..3:
+        let unused: Option<Map<String, Int>> = Some(make("u", k))
+    if n == 0: return None
+    return Some(make("k" + str(n), n))
+fn main():
+    for i in 0..3:
+        match find(i):
+            Some(m) => print(len(m))
+            None => print("none")
+""",
+        """none
+2
+2
+""",
+    ),
 }
 
-# A list does not release the enums in it yet, on either compiler.
-LEAKS = {"enums-as-errors"}
+# The box of an enum has no reference count. A list does not release the enums
+# in it, on either compiler. The Python compiler does not release an enum that
+# two Results hold, or one from a variable that later gets another Result.
+LEAKS = {"enums-as-errors", "enum-in-two-results", "read-after-the-container-changed"}
 
 
 @pytest.fixture(scope="module")

@@ -1,14 +1,12 @@
-"""Which matches take the struct out of an `Option` or `Result`."""
+"""Who owns an `Option` or `Result`, and which matches take the contents out."""
 
 import pytest
 
-from mapanare.emit_llvm_text import _cycles
 from mapanare.lower import lower
-from mapanare.mir import BasicBlock, EnumPayload, MIRFunction, MIRType, Phi, Return, Value
+from mapanare.mir import EnumPayload, MIRFunction
 from mapanare.mir_opt import MIROptLevel, optimize_module
 from mapanare.parser import parse
-from mapanare.payload_ownership import fresh_results, moved_payloads
-from mapanare.types import TypeInfo, TypeKind
+from mapanare.payload_ownership import container_functions, moved_payloads, owned_containers
 
 HELPERS = """
 struct P:
@@ -63,11 +61,41 @@ def _match(container: str, indent: int = 4) -> str:
     return "".join(" " * indent + line + "\n" for line in [f"match {container}:", *arms])
 
 
-@pytest.mark.parametrize("level", LEVELS)
-def test_fresh_results(level: MIROptLevel) -> None:
-    source = HELPERS + "fn f(h: H):\n" + _match("h.last") + MAIN
+def _lowered(body: str, level: MIROptLevel) -> tuple[MIRFunction, set[str]]:
+    source = HELPERS + "fn f(h: H):\n" + body + MAIN
     module, _ = optimize_module(lower(parse(source)), level)
-    assert fresh_results(module.functions) == {"some", "ok", "through"}
+    fn = next(fn for fn in module.functions if fn.name == "f")
+    return fn, container_functions(module.functions)
+
+
+@pytest.mark.parametrize("level", LEVELS)
+def test_every_returned_container_belongs_to_the_caller(level: MIROptLevel) -> None:
+    _, given = _lowered(_match("h.last"), level)
+    assert {"some", "ok", "through", "stored", "given", "kept"} <= given
+
+
+@pytest.mark.parametrize("level", LEVELS)
+@pytest.mark.parametrize(
+    "body,owned",
+    [
+        (_match("some(1)"), True),
+        ("    let o = some(1)\n" + _match("o") * 2, True),
+        # A struct holds this one as well, and does not release it.
+        (
+            "    let o = some(1)\n    let g = new H { last: o }\n    print(str(count(g.last)))\n",
+            False,
+        ),
+    ],
+)
+def test_owned_containers(body: str, owned: bool, level: MIROptLevel) -> None:
+    fn, given = _lowered(body, level)
+    made = next(
+        inst.dest.name
+        for block in fn.blocks
+        for inst in block.instructions
+        if getattr(inst, "fn_name", "") == "some"
+    )
+    assert (made in owned_containers(fn, given, {}).owner) == owned
 
 
 @pytest.mark.parametrize("level", LEVELS)
@@ -76,8 +104,8 @@ def test_fresh_results(level: MIROptLevel) -> None:
     [
         (_match("some(1)"), [True]),
         ("    let o = some(1)\n" + _match("o"), [True]),
+        (_match("stored(h)"), [True]),
         # The struct belongs to something else, or to more than one match.
-        (_match("stored(h)"), [False]),
         (_match("h.last"), [False]),
         ("    let o = some(1)\n" + _match("o") * 2, [False, False]),
         # In a loop, every pass needs a container of its own.
@@ -86,10 +114,8 @@ def test_fresh_results(level: MIROptLevel) -> None:
     ],
 )
 def test_moved_payloads(body: str, expected: list[bool], level: MIROptLevel) -> None:
-    source = HELPERS + "fn f(h: H):\n" + body + MAIN
-    module, _ = optimize_module(lower(parse(source)), level)
-    fn = next(fn for fn in module.functions if fn.name == "f")
-    moved = moved_payloads(fn, _cycles(fn)[1], fresh_results(module.functions))
+    fn, given = _lowered(body, level)
+    moved = moved_payloads(fn, given)
     payloads = [
         inst.dest.name
         for block in fn.blocks
@@ -97,13 +123,3 @@ def test_moved_payloads(body: str, expected: list[bool], level: MIROptLevel) -> 
         if isinstance(inst, EnumPayload)
     ]
     assert [name in moved for name in payloads] == expected
-
-
-def test_a_path_without_a_value_keeps_the_result_new() -> None:
-    """Lowering returns zeros where a match can fall through."""
-    option = MIRType(TypeInfo(TypeKind.OPTION, args=[TypeInfo(TypeKind.INT)]))
-    merged = Value("%merged", option)
-    phi = Phi(dest=merged, incoming=[("entry", Value("zeroinitializer", option))])
-    block = BasicBlock(label="entry", instructions=[phi, Return(val=merged)])
-    fn = MIRFunction(name="f", params=[], return_type=option, blocks=[block])
-    assert fresh_results([fn]) == {"f"}

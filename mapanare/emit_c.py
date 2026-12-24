@@ -703,6 +703,15 @@ class CEmitter:
                     if ct != name and ct in all_types:
                         deps[name].add(ct)
 
+        # A Result holds both of its types by value.
+        for key in self._result_types:
+            parts = key.split("___", 1)
+            err_t = parts[1] if len(parts) > 1 else "MnString"
+            result = f"MnResult_{_safe_name(parts[0])}_{_safe_name(err_t)}"
+            for held in (parts[0], err_t):
+                if held in all_types and result not in deps[held]:
+                    deps[result].add(held)
+
         # Kahn's algorithm — proper topological sort
         in_degree: dict[str, int] = {t: 0 for t in all_types}
         # Build reverse adjacency: for each dep, track who depends on it
