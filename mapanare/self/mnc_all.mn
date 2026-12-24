@@ -255,6 +255,7 @@ struct FnDefData:
 
 // Two modules may each have a function or constant of the same name. The
 // compiler renames one of them, and the module it belongs to keeps an alias.
+// Imported modules and what they offer are aliases too: "module::name".
 struct Alias:
     name: String
     target: String
@@ -4376,6 +4377,14 @@ fn scope_lookup(scope: Scope, name: String) -> Option<Symbol>:
         i = i - 1
     return none
 
+// Whether the program defines `name`, even if this module did not import it.
+fn is_defined(scope: Scope, name: String) -> Bool:
+    for i in 0..len(scope.symbols):
+        if scope.symbols[i].name == name && scope.symbols[i].kind != "hidden": return true
+    match scope.parent:
+        Some(parent) => return is_defined(parent, name)
+        _ => return false
+
 fn scope_lookup_local(scope: Scope, name: String) -> Option<Symbol>:
     // Only search the current scope (no parent walk).
     let mut i: Int = len(scope.symbols) - 1
@@ -4748,7 +4757,7 @@ fn infer_expr(st: SemState, expr: Expr) -> InferResult:
     if ek == "namespace_access":
         let owner: String = expr_ns_name(expr)
         if member_index(members_of(st, owner), expr_ns_member(expr)) >= 0: return new_infer_result(make_type(owner), st)
-        return new_infer_result(unknown_type(), st)
+        return new_infer_result(unknown_type(), check_module(st, owner, expr_ns_member(expr)))
 
     if ek == "index":
         let obj_r_idx: InferResult = infer_expr(st, expr_index_obj(expr))
@@ -4762,6 +4771,7 @@ fn infer_expr(st: SemState, expr: Expr) -> InferResult:
             if len(obj_r_idx.type_info.args) > 0:
                 let elem_ti: TypeInfo = obj_r_idx.type_info.args[0]
                 return new_infer_result(elem_ti, idx_r.st)
+        if obj_r_idx.type_info.name == "String": return new_infer_result(make_type("String"), idx_r.st)
         return new_infer_result(unknown_type(), idx_r.st)
 
     // v5.6.1 Sh.6 Phase 2 — multi-dim tensor indexing `a[i, j]`. Walk the
@@ -4991,6 +5001,8 @@ fn infer_expr(st: SemState, expr: Expr) -> InferResult:
 // Binary operators
 // ---------------------------------------------------------------------------
 
+fn is_scalar_name(name: String) -> Bool = name == "Int" || name == "Float" || name == "Bool" || name == "String"
+
 fn check_binary_expr(st: SemState, left: Expr, op: String, right: Expr) -> InferResult:
     let lr: InferResult = infer_expr(st, left)
     let rr: InferResult = infer_expr(lr.st, right)
@@ -5000,6 +5012,8 @@ fn check_binary_expr(st: SemState, left: Expr, op: String, right: Expr) -> Infer
     // v4.53.0: cascade suppression — ERROR on either side propagates
     if lt == "<error>": return new_infer_result(error_type(), st2)
     if rt == "<error>": return new_infer_result(error_type(), st2)
+    if op != "&&" && op != "||" && lt != rt && is_scalar_name(lt) && is_scalar_name(rt):
+        return new_infer_result(error_type(), add_error_here(st2, "Operator '" + op + "' not supported for types " + lt + " and " + rt + "; convert one with int(), float() or str()"))
 
     // Arithmetic operators
     if op == "+": return check_arithmetic_binary(st2, lt, rt, op, lr.type_info, rr.type_info)
@@ -5167,14 +5181,26 @@ fn substitute_sem_type(t: TypeInfo, params: List<TypeInfo>, concrete: List<TypeI
         _ => {}
     return result
 
+// `owner::member`, where `owner` is not a type, needs an import of `owner`.
+fn check_module(st: SemState, owner: String, member: String) -> SemState:
+    if is_defined(st.scope, owner + "::"):
+        if is_defined(st.scope, owner + "::" + member): return st
+        return add_error_here(st, "module '" + owner + "' has no public '" + member + "'")
+    let first: Int = owner.byte_at(0)
+    if first < 97 || first > 122 || is_defined(st.scope, owner): return st
+    return add_error_here(st, "Unknown module '" + owner + "'")
+
 fn check_type_applied_call(st: SemState, applied: Expr, args: List<Expr>) -> InferResult:
     let callee: Expr = expr_type_apply_callee(applied)
     let mut name: String = expr_ident_name(callee)
     if expr_kind(callee) == "namespace_access":
         name = expr_ns_member(callee)
+        let builtin: Bool = name == "from_json" || name == "decode_to"
         match scope_lookup(st.scope, expr_ns_name(callee) + "::" + name):
             Some(_) => name = expr_ns_name(callee) + "::" + name
-            _ => {}
+            _ =>:
+                let checked: SemState = check_module(st, expr_ns_name(callee), name)
+                if !builtin && len(checked.errors) > len(st.errors): return new_infer_result(error_type(), checked)
     let annotations: List<TypeExpr> = expr_type_apply_args(applied)
     if name == "__struct_meta":
         if len(annotations) != 1 || len(args) != 0:
@@ -5285,7 +5311,7 @@ fn check_method(st: SemState, owner: TypeInfo, method: String, args: List<Expr>,
     let mut known: List<String> = []
     if name == "String": known = string_methods()
     if name == "List": known = ["len", "push", "is_empty", "pop", "reverse", "sort", "concat"]
-    if name == "Map": known = ["len", "contains_key", "contains", "is_empty", "keys", "values", "get", "set", "remove"]
+    if name == "Map": known = ["len", "contains_key", "contains", "is_empty", "keys", "values", "get", "set", "remove", "delete"]
     if len(known) > 0:
         if list_contains(known, method): return new_infer_result(unknown_type(), st)
         return new_infer_result(error_type(), add_error_here(st, "a " + name + " has no method '" + method + "'"))
@@ -5399,11 +5425,7 @@ fn check_call_resolved(st: SemState, callee: Expr, args: List<Expr>, arg_types: 
             _ => {}
         match scope_lookup(st.scope, owner):
             Some(sym) =>:
-                let mut bare: Bool = false
-                match scope_lookup(st.scope, expr_ns_member(callee)):
-                    Some(_) => bare = true
-                    _ => {}
-                if (sym.kind == "struct" || sym.kind == "enum") && !bare:
+                if (sym.kind == "struct" || sym.kind == "enum") && !is_defined(st.scope, expr_ns_member(callee)):
                     return new_infer_result(error_type(), add_error_here(st, owner + " has no function '" + expr_ns_member(callee) + "'"))
             _ => {}
     let cr: InferResult = infer_expr(st, callee)
@@ -6226,8 +6248,10 @@ fn check_fn_body(st: SemState, data: FnDefData) -> SemState:
     let mut inner: SemState = push_scope(st)
     if data.span.line > 0: inner = set_span(inner, data.span)
     for i in 0..len(data.aliases):
-        // An unlisted name of an imported module has no target here.
-        if data.aliases[i].target == "": inner = define_in_scope(inner, data.aliases[i].name, new_symbol(data.aliases[i].name, "hidden", unknown_type(), false))
+        // An imported module has no target, nor does a name that its import does not list.
+        if data.aliases[i].target == "":
+            let kind: String = if data.aliases[i].name.ends_with("::") { "module" } else { "hidden" }
+            inner = define_in_scope(inner, data.aliases[i].name, new_symbol(data.aliases[i].name, kind, unknown_type(), false))
         match scope_lookup(inner.scope, data.aliases[i].target):
             Some(sym) => inner = define_in_scope(inner, data.aliases[i].name, new_symbol(data.aliases[i].name, sym.kind, sym.type_info, sym.mutable))
             _ => {}
@@ -7577,6 +7601,9 @@ struct LowerState:
     // ExitReason::TransportLost). Empty string = no hint. Cleared
     // after lowering the let value.
     expected_enum_name: String
+    // The type that the value of the `if`, `match` or block that is lowered
+    // next has to have. Whatever reads it also clears it.
+    expected: MIRType
     fn_names: NameIndex
     // Aliases of the module that the current function was written in.
     aliases: List<Alias>
@@ -7600,7 +7627,7 @@ fn new_lower_state(module_name: String) -> LowerState:
     let generic_enums: List<EnumDefData> = []
     let no_names: List<String> = []
     let fn_sigs: List<FnSig> = []
-    return new LowerState { module: module, current_fn: none, current_block_idx: 0, tmp_counter: 0, block_counter: 0, vars: vars, scope_stack: scope_stack, impl_methods: impl_methods, struct_fields: struct_fields, enum_variants: enum_variants, lambda_vars: lambda_vars, fn_blocks: fn_blocks, generic_fns: generic_fns, generic_structs: generic_structs, generic_enums: generic_enums, loop_header_label: "", loop_exit_label: "", comp_type_hint: none, struct_update_counter: 0, chain_compare_counter: 0, expected_enum_name: "", fn_names: build_name_index(no_names), aliases: [], fn_sigs: fn_sigs, current_fn_ret: mir_void() }
+    return new LowerState { module: module, current_fn: none, current_block_idx: 0, tmp_counter: 0, block_counter: 0, vars: vars, scope_stack: scope_stack, impl_methods: impl_methods, struct_fields: struct_fields, enum_variants: enum_variants, lambda_vars: lambda_vars, fn_blocks: fn_blocks, generic_fns: generic_fns, generic_structs: generic_structs, generic_enums: generic_enums, loop_header_label: "", loop_exit_label: "", comp_type_hint: none, struct_update_counter: 0, chain_compare_counter: 0, expected_enum_name: "", expected: mir_unknown(), fn_names: build_name_index(no_names), aliases: [], fn_sigs: fn_sigs, current_fn_ret: mir_void() }
 
 // Lower result: value + updated state
 struct LowerResult:
@@ -8750,6 +8777,8 @@ fn lower_block(st: LowerState, block: Block) -> LowerResult:
 // Helper: iterate block statements. Uses return-based exit.
 fn lower_block_stmts(st: LowerState, stmts: List<Stmt>) -> LowerResult:
     let mut s: LowerState = st
+    let want: MIRType = st.expected
+    s.expected = mir_unknown()
     let mut last_val: Value = void_value()
     let mut i: Int = 0
     while true:
@@ -8757,7 +8786,8 @@ fn lower_block_stmts(st: LowerState, stmts: List<Stmt>) -> LowerResult:
         if current_block_terminated(s): return new_lower_result(last_val, s)
         let stmt: Stmt = stmts[i]
         if i > 0 && stmt_kind(stmt) == "while": s = vector_nested_prefix(s, stmts[i - 1], stmt)
-        let r: LowerResult = lower_stmt(s, stmt)
+        let is_result: Bool = i == len(stmts) - 1 && want.kind != TK_UNKNOWN() && stmt_kind(stmt) == "expr_stmt"
+        let r: LowerResult = if is_result { lower_expr_as(s, stmt_expr(stmt), want) } else { lower_stmt(s, stmt) }
         s = r.state
         last_val = r.value
         i = i + 1
@@ -8936,6 +8966,7 @@ fn lower_for_map(st: LowerState, var_name: String, map_val: Value, body: Block) 
     s = var_addr.state
     s = emit_instr(s, Instruction::Alloca(var_addr.value, key_ty))
     s = emit_instr(s, Instruction::Store(var_addr.value, key_r.value))
+    s = lower_push_scope(s)
     s = define_var(s, var_name, var_addr.value, false)
 
     // Advance the hidden counter after binding the current key, before any
@@ -8952,7 +8983,6 @@ fn lower_for_map(st: LowerState, var_name: String, map_val: Value, body: Block) 
     let old_exit: String = s.loop_exit_label
     s.loop_header_label = header_label
     s.loop_exit_label = exit_label
-    s = lower_push_scope(s)
     let body_result: LowerResult = lower_block(s, body)
     s = body_result.state
     s = lower_pop_scope(s)
@@ -9184,6 +9214,7 @@ fn lower_for(st: LowerState, var_name: String, iterable: Expr, body: Block) -> L
     s = cur_i.state
     s = emit_instr(s, Instruction::Load(cur_i.value, counter_addr))
     s = emit_instr(s, Instruction::Store(loop_addr_r.value, cur_i.value))
+    s = lower_push_scope(s)
     s = define_var(s, var_name, loop_addr_r.value, false)
 
     // The visible loop variable keeps the current value. Advance only the
@@ -9201,7 +9232,6 @@ fn lower_for(st: LowerState, var_name: String, iterable: Expr, body: Block) -> L
     let old_exit2: String = s.loop_exit_label
     s.loop_header_label = header_label
     s.loop_exit_label = exit_label
-    s = lower_push_scope(s)
     let body_result: LowerResult = lower_block(s, body)
     s = body_result.state
     s = lower_pop_scope(s)
@@ -11117,13 +11147,13 @@ fn list_method_return_type(method: String, receiver: MIRType) -> MIRType:
 
 fn map_method_return_type(method: String, receiver: MIRType) -> MIRType:
     if method == "len": return mir_int()
-    if method == "contains_key": return mir_bool()
+    if method == "contains_key" || method == "contains": return mir_bool()
     if method == "is_empty": return mir_bool()
     if method == "keys" && len(receiver.args) > 0: return mir_list_of(receiver.args[0])
     if method == "values" && len(receiver.args) > 1: return mir_list_of(receiver.args[1])
     if method == "get": return mir_unknown()
     if method == "set": return mir_void()
-    if method == "remove": return mir_void()
+    if method == "remove" || method == "delete": return mir_void()
     return mir_unknown()
 
 fn lower_method_call(st: LowerState, obj: Expr, method: String, arg_exprs: List<Expr>) -> LowerResult:
@@ -11197,7 +11227,7 @@ fn lower_method_call(st: LowerState, obj: Expr, method: String, arg_exprs: List<
 
     // Map deletion routes to the runtime with the key passed by pointer.
     // Mirrors mapanare/lower.py::_lower_method_call (__mn_map_del).
-    if method == "remove":
+    if method == "remove" || method == "delete":
         if obj_r.value.ty.kind == TK_MAP():
             if len(arg_exprs) == 1:
                 let key_r: LowerResult = lower_expr(s, arg_exprs[0])
@@ -11352,6 +11382,38 @@ fn place_address(p: Place, count: Int) -> LowerResult:
         r = place_step_address(r.state, r.value, p.steps[i])
     return r
 
+// The first element settles the type of a list or map that was created empty,
+// as in `let mut xs = []`.
+fn settle_elements(p: Place, target: Expr, ty: MIRType) -> Place:
+    let old: Value = p.root
+    if len(p.steps) > 1 || expr_kind(target) != "ident" || old.ty.kind != ty.kind || is_signal_type(old.ty): return p
+    let last: Int = len(old.ty.args) - 1
+    if last >= 0 && old.ty.args[last].kind != TK_UNKNOWN(): return p
+    for i in 0..len(ty.args):
+        if ty.args[i].kind == TK_UNKNOWN(): return p
+    let mut settled: Place = p
+    settled.root = new_value(old.name, ty)
+    settled.state = update_var(p.state, expr_ident_name(target), settled.root)
+    if ty.kind != TK_MAP(): return settled
+    // An empty map already has the sizes of its keys and values.
+    let mut made: String = ""
+    let blocks: List<BasicBlock> = p.state.fn_blocks
+    for b in 0..len(blocks):
+        for i in 0..len(blocks[b].instructions):
+            let inst: Instruction = blocks[b].instructions[i]
+            if instr_kind(inst) == "store" && made == "":
+                if instr_store_ptr(inst).name == old.name:
+                    made = instr_store_val(inst).name
+                    settled.state.fn_blocks[b].instructions[i] = Instruction::Store(settled.root, new_value(made, ty))
+            if instr_kind(inst) == "alloca":
+                if instr_dest(inst).name == old.name: settled.state.fn_blocks[b].instructions[i] = Instruction::Alloca(settled.root, ty)
+    for b in 0..len(blocks):
+        for i in 0..len(blocks[b].instructions):
+            let inst: Instruction = blocks[b].instructions[i]
+            if instr_kind(inst) == "map_init":
+                if instr_dest(inst).name == made: settled.state.fn_blocks[b].instructions[i] = Instruction::MapInit(new_value(made, ty), ty.args[0], ty.args[1], instr_map_pairs(inst))
+    return settled
+
 fn lower_push_method(st: LowerState, target: Expr, arg: Expr) -> LowerResult:
     let mut p: Place = lower_place(st, target)
     let list_ty: MIRType = location_type(p.state, target)
@@ -11359,14 +11421,16 @@ fn lower_push_method(st: LowerState, target: Expr, arg: Expr) -> LowerResult:
     if len(list_ty.args) > 0: elem = list_ty.args[0]
     let arg_r: LowerResult = lower_expr_as(p.state, arg, elem)
     p.state = arg_r.state
+    if elem.kind == TK_UNKNOWN(): p = settle_elements(p, target, mir_list_of(arg_r.value.ty))
     let at: LowerResult = place_address(p, len(p.steps))
     let dest_r: LowerResult = make_value(at.state, mir_void(), "t")
     return new_lower_result(dest_r.value, emit_instr(dest_r.state, Instruction::Call(dest_r.value, "push", [at.value, arg_r.value])))
 
 // `place = value` and `place op= value` for a field or an element.
 fn lower_place_assign(st: LowerState, target: Expr, op: String, value: Value) -> LowerResult:
-    let p: Place = lower_place(st, target)
+    let mut p: Place = lower_place(st, target)
     let n: Int = len(p.steps)
+    if n == 1 && op == "=" && expr_kind(target) == "index": p = settle_elements(p, expr_index_obj(target), mir_map_of(p.steps[0].index.ty, value.ty))
     if n == 0:
         let mut addr: Value = p.root
         if len(captures_of(p.state, addr.ty)) > 0: reject_capturing_lambda(expr_ident_name(target))
@@ -11784,20 +11848,26 @@ fn lower_pipe_with_call(arg_r: LowerResult, callee: Expr, extra_arg_exprs: List<
             s = r.state
             args.push(r.value)
         return lower_type_applied_call(s, callee, args)
-    if expr_kind(callee) == "ident":
-        return lower_pipe_call(arg_r, expr_ident_name(callee), extra_arg_exprs)
-    return new_lower_result(arg_r.value, arg_r.state)
+    let name: String = piped_name(arg_r.state, callee)
+    if name == "": emit_failure("'|>' needs a function on its right side")
+    return lower_pipe_call(arg_r, name, extra_arg_exprs)
+
+// The function that `callee` names, or "" if it is some other expression.
+fn piped_name(st: LowerState, callee: Expr) -> String:
+    if expr_kind(callee) == "ident": return own_fn_name(st, expr_ident_name(callee))
+    if expr_kind(callee) == "namespace_access": return own_member(st, expr_ns_name(callee), expr_ns_member(callee))
+    return ""
 
 fn lower_pipe(st: LowerState, left: Expr, right: Expr) -> LowerResult:
     let arg_r: LowerResult = lower_expr(st, left)
 
     let rk: String = expr_kind(right)
-    if rk == "ident":
+    if rk == "ident" || rk == "namespace_access":
         // v5.6.10 — bind via typed let so the empty extras list flows
         // through `lower_let_list_hint` and gets a known elem_ty
         // (Expr is an enum → GEP-trick path in emit_list_init).
         let empty_extras: List<Expr> = []
-        return lower_pipe_call(arg_r, expr_ident_name(right), empty_extras)
+        return lower_pipe_call(arg_r, piped_name(arg_r.state, right), empty_extras)
     if rk == "call":
         return lower_pipe_with_call(arg_r, expr_call_callee(right), expr_call_args(right))
 
@@ -11849,7 +11919,9 @@ fn module_push_function(m: MIRModule, f: MIRFunction) -> MIRModule:
 
 fn lower_arm_body(st: LowerState, body: MatchArmBody) -> LowerResult:
     if match_arm_body_kind(body) == "block": return lower_block(st, match_arm_body_block(body))
-    return lower_expr(st, match_arm_body_expr(body))
+    let mut s: LowerState = st
+    s.expected = mir_unknown()
+    return lower_expr_as(s, match_arm_body_expr(body), st.expected)
 
 fn extract_ident_name(expr: Expr) -> String:
     if expr_kind(expr) == "ident": return expr_ident_name(expr)
@@ -12159,6 +12231,10 @@ fn lower_expr_as(st: LowerState, expr: Expr, want: MIRType) -> LowerResult:
     let ek: String = expr_kind(expr)
     if ek == "lambda": return lower_lambda_value(st, expr, want)
     if ek == "signal_val": return lower_signal(st, expr, want)
+    if ek == "if" || ek == "match":
+        let mut wanting: LowerState = st
+        wanting.expected = want
+        return lower_expr(wanting, expr)
     if ek == "list_lit" && want.kind == TK_LIST() && len(want.args) > 0: return lower_list_typed(st, expr_list_elements(expr), want.args[0])
     if ek == "map_lit" && want.kind == TK_MAP() && len(want.args) > 1: return lower_map(st, expr_map_entries(expr), want.args[0], want.args[1])
     if want.kind == TK_OPTION() && is_none_expr(expr):
@@ -12695,12 +12771,67 @@ fn read_signal(st: LowerState, source: Value) -> LowerResult:
     let dest: LowerResult = make_value(key.state, source.ty.args[1], "t")
     return new_lower_result(dest.value, emit_instr(dest.state, Instruction::IndexGet(dest.value, source, key.value)))
 
-// `signal { ... }` is a function of the signals it mentions, called at each
+// `signal { ... }` is a function of the signals it mentions, called when it is
 // read. It holds handles to those signals, so it always sees their last value.
 fn bind_computed_signal(st: LowerState, name: String, expr: Expr) -> LowerState:
     let code: Expr = expr_signal_inner(expr)
     let r: LowerResult = lower_lambda(st, expr_lambda_params(code), expr_lambda_body(code), mir_unknown())
     let mut s: LowerState = r.state
+    s.lambda_vars.push(new_lambda_entry("__computed__" + r.value.ty.name, name))
+    if !keeps_result(s, r.value.ty): return bind_lambda(s, name, false, r.value)
+    return bind_kept_result(bind_lambda(s, name + ".new", false, r.value), name, r.value.ty)
+
+fn is_simple(ty: MIRType) -> Bool = ty.kind == TK_INT() || ty.kind == TK_FLOAT() || ty.kind == TK_BOOL() || ty.kind == TK_STRING()
+
+// Whether to keep the result of the computed signal that was just lowered until
+// a signal it reads changes. That takes values that can be compared, and pays
+// off if the function is more than arithmetic. It also bounds the work when
+// computed signals read each other.
+fn keeps_result(st: LowerState, ty: MIRType) -> Bool:
+    if !is_simple(fn_type_result(ty)): return false
+    let f: MIRFunction = st.module.functions[len(st.module.functions) - 1]
+    for i in 0..len(f.params):
+        let read: MIRType = f.params[i].ty
+        if !is_simple(read) && !(is_signal_type(read) && is_simple(read.args[1])): return false
+    if len(f.blocks) > 1: return true
+    for i in 0..len(f.blocks[0].instructions):
+        if instr_kind(f.blocks[0].instructions[i]) == "call": return true
+    return false
+
+fn first_value(ty: MIRType) -> Expr:
+    if ty.kind == TK_INT(): return Expr::IntLit(0)
+    if ty.kind == TK_FLOAT(): return Expr::FloatLit("0.0")
+    if ty.kind == TK_BOOL(): return Expr::BoolLit(false)
+    return Expr::StringLit("")
+
+// The variables "name.known", "name.last" and "name.seenN" hold whether there is
+// a result, that result, and the value each signal had then. `name` becomes
+//     if !known || signalN != seenN { seenN = signalN; last = new; known = true }
+//     last
+fn bind_kept_result(st: LowerState, name: String, ty: MIRType) -> LowerState:
+    let no_params: List<Param> = []
+    let known: Expr = Expr::FieldAccess(Expr::Ident(name + ".known"), "value")
+    let last: Expr = Expr::FieldAccess(Expr::Ident(name + ".last"), "value")
+    let mut s: LowerState = lower_let(st, name + ".known", false, none, Expr::SignalVal(Expr::BoolLit(false), false))
+    s = lower_let(s, name + ".last", false, none, Expr::SignalVal(first_value(fn_type_result(ty)), false))
+    let mut stale: Expr = Expr::Unary("!", known)
+    let mut renew: List<Stmt> = []
+    let captures: List<String> = captures_of(st, ty)
+    for i in 0..len(captures):
+        let source: Expr = Expr::Ident(ty.name + "." + captures[i])
+        let read: MIRType = location_type(s, source)
+        if is_signal_type(read):
+            let seen: String = name + ".seen" + toString(i)
+            s = lower_let(s, seen, false, none, Expr::SignalVal(first_value(read.args[1]), false))
+            let now: Expr = Expr::FieldAccess(source, "value")
+            let before: Expr = Expr::FieldAccess(Expr::Ident(seen), "value")
+            stale = Expr::Binary(stale, "||", Expr::Binary(now, "!=", before))
+            renew.push(Stmt::ExprStmt(Expr::Assign(before, "=", now)))
+    renew.push(Stmt::ExprStmt(Expr::Assign(last, "=", Expr::FieldAccess(Expr::Ident(name + ".new"), "value"))))
+    renew.push(Stmt::ExprStmt(Expr::Assign(known, "=", Expr::BoolLit(true))))
+    let body: Block = plain_block([Stmt::ExprStmt(Expr::If(stale, plain_block(renew), none)), Stmt::Return(Some(last))])
+    let r: LowerResult = lower_lambda(s, no_params, LambdaBody::BlockBody(body), mir_unknown())
+    s = r.state
     s.lambda_vars.push(new_lambda_entry("__computed__" + r.value.ty.name, name))
     return bind_lambda(s, name, false, r.value)
 
@@ -12902,8 +13033,73 @@ fn lower_stream_end(st: LowerState, source: Expr, op: String, args: List<Expr>) 
 // Assignment lowering
 // ---------------------------------------------------------------------------
 
+// True when both name the same variable or field.
+fn same_place(a: Expr, b: Expr) -> Bool:
+    let kind: String = expr_kind(a)
+    if kind != expr_kind(b): return false
+    if kind == "ident": return expr_ident_name(a) == expr_ident_name(b)
+    if kind != "field_access": return false
+    return expr_field_name(a) == expr_field_name(b) && same_place(expr_field_obj(a), expr_field_obj(b))
+
+// The pieces, last one first, that an assignment adds to the end of a string:
+// `s = s + a + b` and `s += a`. Empty for any other assignment.
+fn appended_pieces(st: LowerState, target: Expr, op: String, value: Expr) -> List<Expr>:
+    let mut pieces: List<Expr> = []
+    if location_type(st, target).kind != TK_STRING(): return pieces
+    if op == "+=": pieces.push(value)
+    if op != "=": return pieces
+    let mut rest: Expr = value
+    while expr_kind(rest) == "binary":
+        if expr_binary_op(rest) != "+": return []
+        pieces.push(expr_binary_right(rest))
+        rest = expr_binary_left(rest)
+    if same_place(target, rest): return pieces
+    return []
+
+// Appending in place makes a loop that builds a string linear. The runtime
+// copies when the string has another owner.
+fn lower_append(st: LowerState, target: Expr, pieces: List<Expr>) -> LowerResult:
+    let old: LowerResult = lower_expr(st, target)
+    let mut s: LowerState = old.state
+    let start: Int = len(s.fn_blocks[s.current_block_idx].instructions)
+    let mut values: List<Value> = []
+    let mut simple: Bool = true
+    for i in 0..len(pieces):
+        let piece: LowerResult = lower_expr_as(s, pieces[len(pieces) - 1 - i], mir_string())
+        s = piece.state
+        values.push(piece.value)
+        if piece.value.ty.kind != TK_STRING(): simple = false
+    let p: Place = lower_place(s, target)
+    s = p.state
+    for i in 0..len(p.steps):
+        // A signal has to tell its readers.
+        if p.steps[i].field == "": simple = false
+    // A piece that holds statements could assign to the string itself.
+    if s.current_block_idx != st.current_block_idx || len(s.fn_blocks) != len(st.fn_blocks): simple = false
+    if simple:
+        let code: List<Instruction> = s.fn_blocks[s.current_block_idx].instructions
+        for i in start..len(code):
+            if instr_kind(code[i]) == "store":
+                if instr_store_ptr(code[i]).name == p.root.name: simple = false
+    if !simple:
+        let mut whole: Value = old.value
+        for i in 0..len(values):
+            let sum: LowerResult = lower_assign_op(s, "+=", whole, values[i])
+            s = sum.state
+            whole = sum.value
+        return lower_place_assign(s, target, "=", whole)
+    let mut done: Value = void_value()
+    for i in 0..len(values):
+        let at: LowerResult = place_address(new Place { state: s, root: p.root, steps: p.steps }, len(p.steps))
+        let dest: LowerResult = make_value(at.state, mir_void(), "t")
+        s = emit_instr(dest.state, Instruction::Call(dest.value, "push", [at.value, values[i]]))
+        done = dest.value
+    return new_lower_result(done, s)
+
 fn lower_assign(st: LowerState, target: Expr, op: String, value: Expr) -> LowerResult:
     let tk: String = expr_kind(target)
+    let pieces: List<Expr> = appended_pieces(st, target, op, value)
+    if len(pieces) > 0: return lower_append(st, target, pieces)
     let mut want: MIRType = mir_unknown()
     if op == "=" && tk != "tensor_index":
         want = location_type(st, target)
@@ -13022,7 +13218,9 @@ fn lower_else_clause_inner(st: LowerState, clause: ElseClause) -> LowerResult:
     return lower_if(st, else_clause_cond(clause), else_clause_then(clause), else_clause_else(clause))
 
 fn lower_if(st: LowerState, cond: Expr, then_block: Block, else_clause: Option<ElseClause>) -> LowerResult:
-    let cond_r: LowerResult = lower_expr(st, cond)
+    let mut entry: LowerState = st
+    entry.expected = mir_unknown()
+    let cond_r: LowerResult = lower_expr(entry, cond)
     let mut s: LowerState = cond_r.state
 
     // Save the current (entry) block index for the branch
@@ -13052,6 +13250,7 @@ fn lower_if(st: LowerState, cond: Expr, then_block: Block, else_clause: Option<E
 
     // Then block
     s = set_block(s, then_idx)
+    s.expected = st.expected
     let then_r: LowerResult = lower_block(s, then_block)
     s = then_r.state
     let then_val: Value = then_r.value
@@ -13065,6 +13264,7 @@ fn lower_if(st: LowerState, cond: Expr, then_block: Block, else_clause: Option<E
     let mut else_val: Value = void_value()
     let has_else: Bool = is_some_else_clause(else_clause)
     if has_else:
+        s.expected = st.expected
         let else_r: LowerResult = lower_else_clause(s, else_clause)
         s = else_r.state
         else_val = else_r.value
@@ -13191,22 +13391,104 @@ fn get_block_label(st: LowerState, idx: Int) -> String:
 // Match lowering
 // ---------------------------------------------------------------------------
 
-// Eu.4 (v5.26.1): does this or-pattern's alt set need an entry-time
-// disambiguation (because at least one alt is a constructor with a
-// literal sub-arg, e.g., `Some(0)`)?
-fn or_pattern_has_literal_alt(alts: List<Pattern>) -> Bool:
-    let mut i: Int = 0
-    let n: Int = len(alts)
-    while i < n:
-        let alt: Pattern = alts[i]
-        if pattern_kind(alt) == "constructor":
-            let aargs: List<Pattern> = pattern_ctor_args(alt)
-            let mut j: Int = 0
-            while j < len(aargs):
-                if pattern_kind(aargs[j]) == "literal": return true
-                j = j + 1
-        i = i + 1
+fn is_variant_name(st: LowerState, name: String) -> Bool = is_enum_variant(st, name) || is_builtin_variant_name(name)
+
+fn takes_any_value(st: LowerState, pat: Pattern) -> Bool:
+    if pattern_kind(pat) == "wildcard": return true
+    return pattern_kind(pat) == "ident" && !is_variant_name(st, pattern_ident_name(pat))
+
+// Whether the variant alone decides if a value matches `pat`.
+fn is_told_by_tag(st: LowerState, pat: Pattern) -> Bool:
+    let kind: String = pattern_kind(pat)
+    if kind == "literal": return false
+    let mut parts: List<Pattern> = []
+    if kind == "constructor": parts = pattern_ctor_args(pat)
+    if kind == "or": parts = pattern_or_alts(pat)
+    for i in 0..len(parts):
+        if kind == "or" && !is_told_by_tag(st, parts[i]): return false
+        if kind == "constructor" && !takes_any_value(st, parts[i]): return false
+    return true
+
+fn binds_names(st: LowerState, pat: Pattern) -> Bool:
+    let kind: String = pattern_kind(pat)
+    if kind == "ident": return takes_any_value(st, pat)
+    let mut parts: List<Pattern> = []
+    if kind == "constructor": parts = pattern_ctor_args(pat)
+    if kind == "or": parts = pattern_or_alts(pat)
+    for i in 0..len(parts):
+        if binds_names(st, parts[i]): return true
     return false
+
+// `A(x) | B(x)` finds x in different places, so each one gets its own arm.
+fn separate_arms(st: LowerState, arms: List<MatchArm>) -> List<MatchArm>:
+    let mut result: List<MatchArm> = []
+    for i in 0..len(arms):
+        if pattern_kind(arms[i].pattern) == "or" && binds_names(st, arms[i].pattern):
+            let alts: List<Pattern> = pattern_or_alts(arms[i].pattern)
+            for j in 0..len(alts): result.push(new_match_arm(alts[j], arms[i].body, arms[i].guard))
+        else:
+            result.push(arms[i])
+    return result
+
+// Whether one switch on the variant finds the arm. Otherwise the arms are tried
+// in order.
+fn is_switch(st: LowerState, subject: MIRType, arms: List<MatchArm>) -> Bool:
+    if is_simple(subject): return false
+    for i in 0..len(arms):
+        match arms[i].guard:
+            Some(_) => return false
+            _ => {}
+        if !is_told_by_tag(st, arms[i].pattern): return false
+        if i + 1 < len(arms) && takes_any_value(st, arms[i].pattern): return false
+    return true
+
+// Go on in a new block if `ok`, or else at `miss`.
+fn branch_or_miss(st: LowerState, ok: Value, miss: String) -> LowerState:
+    let hit: LowerResult = fresh_block_label(st, "matched")
+    let s: LowerState = emit_instr(hit.state, Instruction::Branch(ok, hit.value.name, miss))
+    return add_block(s, hit.value.name)
+
+// Compare `value` with `pat`: go on in the current block if it matches, or else
+// at `miss`.
+fn test_pattern(st: LowerState, value: Value, pat: Pattern, miss: String) -> LowerState:
+    let kind: String = pattern_kind(pat)
+    if takes_any_value(st, pat): return st
+    if kind == "literal":
+        let wanted: LowerResult = lower_expr(st, pattern_literal_expr(pat))
+        let equal: LowerResult = make_value(wanted.state, mir_bool(), "litcmp")
+        return branch_or_miss(emit_instr(equal.state, Instruction::BinOp(equal.value, BinOpKind::Eq, value, wanted.value)), equal.value, miss)
+    let mut s: LowerState = st
+    if kind == "or":
+        let hit: LowerResult = fresh_block_label(s, "or_body")
+        s = hit.state
+        let alts: List<Pattern> = pattern_or_alts(pat)
+        for i in 0..len(alts):
+            let next: LowerResult = fresh_block_label(s, "or_next")
+            let mut other: String = next.value.name
+            if i + 1 == len(alts): other = miss
+            s = emit_instr(test_pattern(next.state, value, alts[i], other), Instruction::Jump(hit.value.name))
+            if i + 1 < len(alts): s = add_block(s, other)
+        return add_block(s, hit.value.name)
+    let mut variant: String = pattern_ident_name(pat)
+    let mut args: List<Pattern> = []
+    if kind == "constructor":
+        variant = pattern_ctor_name(pat)
+        args = pattern_ctor_args(pat)
+    let tag: LowerResult = make_value(s, value.ty, "tag")
+    s = emit_instr(tag.state, Instruction::EnumTag(tag.value, value))
+    let hit: LowerResult = fresh_block_label(s, "matched")
+    s = hit.state
+    let cases: String = format_switch_cases(s, [new_switch_case(variant, hit.value.name)], value.ty.name)
+    s = add_block(emit_instr(s, Instruction::Switch(tag.value, cases, miss)), hit.value.name)
+    for i in 0..len(args):
+        if !takes_any_value(s, args[i]):
+            let part: LowerResult = read_payload(s, value, variant, i, "part")
+            s = test_pattern(part.state, part.value, args[i], miss)
+    return s
+
+fn read_payload(st: LowerState, subject: Value, variant: String, index: Int, name: String) -> LowerResult:
+    let part: LowerResult = make_value(st, infer_variant_payload_type(st, subject, variant, index), name)
+    return new_lower_result(part.value, emit_instr(part.state, Instruction::EnumPayload(part.value, subject, variant + ":" + toString(index))))
 
 struct MatchBuildResult:
     state: LowerState
@@ -13353,8 +13635,11 @@ fn build_match_arms(st: LowerState, enum_name: String, arms: List<MatchArm>, mer
     let cases_text: String = format_switch_cases(s, cases, enum_name)
     return new MatchBuildResult { state: s, arm_labels: labels, arm_indices: indices, cases_text: cases_text, default_label: default_lbl }
 
-fn lower_match(st: LowerState, subject: Expr, arms: List<MatchArm>) -> LowerResult:
-    let subject_r: LowerResult = lower_expr(st, subject)
+fn lower_match(st: LowerState, subject: Expr, written: List<MatchArm>) -> LowerResult:
+    let arms: List<MatchArm> = separate_arms(st, written)
+    let mut entry: LowerState = st
+    entry.expected = mir_unknown()
+    let subject_r: LowerResult = lower_expr(entry, subject)
     let mut s: LowerState = subject_r.state
 
     // Save entry block for switch/branch emission
@@ -13378,20 +13663,13 @@ fn lower_match(st: LowerState, subject: Expr, arms: List<MatchArm>) -> LowerResu
 
     // Emit switch or branch (in the entry block)
     s = set_block(s, match_entry_idx)
-    // Eu.3 (v5.26.1): primitive subjects (Int/Bool/String) cannot pass
-    // through `EnumTag` — `extractvalue i64 %v, 0` is rejected by LLVM
-    // (i64 is not an aggregate). Bypass the switch entirely and emit a
-    // sequential cascade — jump to arm[0]; each arm's entry re-tests its
-    // pattern (literal / guard / wildcard) and falls through to the next
-    // arm on miss. The arm-body loop below recognises primitive-subject
-    // mode and inserts the implicit equality test for literal patterns.
-    let subj_kind: Int = subject_r.value.ty.kind
-    let is_primitive_subject: Bool = subj_kind == TK_INT() || subj_kind == TK_BOOL() || subj_kind == TK_STRING()
-    if is_primitive_subject:
-        if len(arm_labels) > 0:
-            s = emit_instr(s, Instruction::Jump(arm_labels[0]))
-        else:
-            s = emit_instr(s, Instruction::Jump(merge_label))
+    let by_switch: Bool = is_switch(s, subject_r.value.ty, arms)
+    let mut miss_label: String = merge_label
+    if !by_switch:
+        let miss_r: LowerResult = fresh_block_label(s, "match_none")
+        s = miss_r.state
+        miss_label = miss_r.value.name
+        s = emit_instr(s, Instruction::Jump(if len(arm_labels) > 0 { arm_labels[0] } else { miss_label }))
     else if len(cases_text) > 0:
         let tag_r: LowerResult = make_value(s, subject_r.value.ty, "tag")
         s = tag_r.state
@@ -13412,155 +13690,24 @@ fn lower_match(st: LowerState, subject: Expr, arms: List<MatchArm>) -> LowerResu
         s = set_block(s, arm_idx)
         s = lower_push_scope(s)
 
-        // Eu.4 (v5.26.1): or-pattern with literal-bearing alts (e.g.,
-        // `Some(0) | None`) needs an entry-time disambiguating switch.
-        // The outer match switch dedups (Some, label0)/(None, label0),
-        // so both Some and None tags reach this arm. We must verify
-        // which alt actually fires:
-        //   * None alt → matches unconditionally (no payload to check)
-        //   * Some(0) alt → matches only if payload == 0
-        // On no match → fall through to next arm. Mirrors the v4.79.0
-        // P3 jump-to-next discipline but for or-patterns.
-        let or_next_label: String = if ai + 1 < na_match { arm_labels[ai + 1] } else { merge_label }
-        let mut arm_block_idx: Int = arm_idx
-        if pattern_kind(arm.pattern) == "or":
-            let or_alts: List<Pattern> = pattern_or_alts(arm.pattern)
-            if or_pattern_has_literal_alt(or_alts):
-                let body_run_r: LowerResult = fresh_block_label(s, "or_body")
-                s = body_run_r.state
-                let body_run_label: String = body_run_r.value.name
-                // Pass 1: build switch cases, allocating chk blocks for
-                // alts that need payload checks.
-                let mut alt_cases: List<SwitchCase> = []
-                let mut chk_labels: List<String> = []
-                let mut chk_ctors: List<String> = []
-                let mut chk_lit_exprs: List<Expr> = []
-                let mut oi2: Int = 0
-                while oi2 < len(or_alts):
-                    let oalt: Pattern = or_alts[oi2]
-                    let oalt_pk: String = pattern_kind(oalt)
-                    if oalt_pk == "constructor":
-                        let oc: String = pattern_ctor_name(oalt)
-                        let oargs: List<Pattern> = pattern_ctor_args(oalt)
-                        let mut o_lit_idx: Int = -1
-                        let mut oa: Int = 0
-                        while oa < len(oargs):
-                            if o_lit_idx < 0 && pattern_kind(oargs[oa]) == "literal":
-                                o_lit_idx = oa
-                            oa = oa + 1
-                        if o_lit_idx >= 0:
-                            let cr: LowerResult = fresh_block_label(s, "alt_chk")
-                            s = cr.state
-                            alt_cases.push(new_switch_case(oc, cr.value.name))
-                            chk_labels.push(cr.value.name)
-                            chk_ctors.push(oc)
-                            chk_lit_exprs.push(pattern_literal_expr(oargs[o_lit_idx]))
-                        else:
-                            alt_cases.push(new_switch_case(oc, body_run_label))
-                    // Eu.4 (v5.26.1): IdentPat("None") / "Some" / "Ok"
-                    // / "Err" are parsed as ident, not constructor.
-                    // They behave as no-payload constructors —
-                    // direct alt match on tag.
-                    if oalt_pk == "ident":
-                        let oan: String = pattern_ident_name(oalt)
-                        if is_enum_variant(s, oan) || is_builtin_variant_name(oan):
-                            alt_cases.push(new_switch_case(oan, body_run_label))
-                    oi2 = oi2 + 1
-                // Emit dispatching switch in the arm-entry block.
-                // Tag dest type = subject type (TK_OPTION/TK_RESULT/TK_ENUM)
-                // so emit_enum_tag zexts to i64 — Switch dispatches on i64.
-                let or_tag_r: LowerResult = make_value(s, subject_r.value.ty, "ortag")
-                s = or_tag_r.state
-                s = emit_instr(s, Instruction::EnumTag(or_tag_r.value, subject_r.value))
-                let alt_cases_text: String = format_switch_cases(s, alt_cases, enum_name)
-                s = emit_instr(s, Instruction::Switch(or_tag_r.value, alt_cases_text, or_next_label))
-                // Pass 2: emit each payload-check block.
-                let mut ck: Int = 0
-                while ck < len(chk_labels):
-                    s = add_block(s, chk_labels[ck])
-                    let pty: MIRType = infer_variant_payload_type(s, subject_r.value, chk_ctors[ck], 0)
-                    let pr: LowerResult = make_value(s, pty, "altpay")
-                    s = pr.state
-                    s = emit_instr(s, Instruction::EnumPayload(pr.value, subject_r.value, chk_ctors[ck] + ":0"))
-                    let lr: LowerResult = lower_expr(s, chk_lit_exprs[ck])
-                    s = lr.state
-                    let xr: LowerResult = make_value(s, mir_bool(), "altpaycmp")
-                    s = xr.state
-                    s = emit_instr(s, Instruction::BinOp(xr.value, BinOpKind::Eq, pr.value, lr.value))
-                    s = emit_instr(s, Instruction::Branch(xr.value, body_run_label, or_next_label))
-                    ck = ck + 1
-                // Continue arm body in the body_run block.
-                s = add_block(s, body_run_label)
-                arm_block_idx = s.current_block_idx
+        let next_label: String = if ai + 1 < na_match { arm_labels[ai + 1] } else { miss_label }
+        if !by_switch: s = test_pattern(s, subject_r.value, arm.pattern, next_label)
 
         // Bind pattern variables — uses helper + explicit typed temp
         // to preserve LowerState type (avoids emitter type tracking loss)
         let s_bound: LowerState = bind_arm_pattern(s, subject_r.value, arm.pattern)
         s = s_bound
 
-        // Eu.3 (v5.26.1): under the primitive-subject sequential
-        // cascade, literal patterns must re-test `subject == LIT` at
-        // arm entry — without this, falling through from a previous
-        // arm's failed guard would execute the wrong body (e.g., n=42
-        // entering the `0 => "zero"` arm).
-        if is_primitive_subject:
-            let pk_lit: String = pattern_kind(arm.pattern)
-            if pk_lit == "literal":
-                let lit_expr: Expr = pattern_literal_expr(arm.pattern)
-                let lit_r: LowerResult = lower_expr(s, lit_expr)
-                s = lit_r.state
-                let cmp_r: LowerResult = make_value(s, mir_bool(), "litcmp")
-                s = cmp_r.state
-                s = emit_instr(s, Instruction::BinOp(cmp_r.value, BinOpKind::Eq, subject_r.value, lit_r.value))
-                let lpass_r: LowerResult = fresh_block_label(s, "lit_pass")
-                s = lpass_r.state
-                let lpass_label: String = lpass_r.value.name
-                let lfail_r: LowerResult = fresh_block_label(s, "lit_fail")
-                s = lfail_r.state
-                let lfail_label: String = lfail_r.value.name
-                s = emit_instr(s, Instruction::Branch(cmp_r.value, lpass_label, lfail_label))
-                s = add_block(s, lfail_label)
-                if ai + 1 < na_match:
-                    s = emit_instr(s, Instruction::Jump(arm_labels[ai + 1]))
-                else:
-                    s = emit_instr(s, Instruction::Jump(merge_label))
-                s = add_block(s, lpass_label)
-
-        // v4.79.0 (CARRY_FORWARD P3): guard fall-through — evaluate
-        // guard, branch on result. On guard failure, jump to the next
-        // arm's block (which re-binds pattern variables and re-checks
-        // its own guard). This is the jump-to-next approach, which is
-        // correct for the common case where successive arms match the
-        // same scrutinee type (e.g., integer guards). The Python
-        // pipeline uses a full decision-tree rebuild on guard failure
-        // (lower.py:3281-3290) — that approach handles complex cases
-        // where the next arm's constructor pattern differs. Porting
-        // the full decision-tree approach requires build_decision_tree
-        // in the self-hosted lowerer (future work).
+        // A guard that fails goes on to the next arm.
         match arm.guard:
             Some(guard_expr) =>:
                 let guard_r: LowerResult = lower_expr(s, guard_expr)
                 s = guard_r.state
-                let pass_r: LowerResult = fresh_block_label(s, "guard_pass")
-                s = pass_r.state
-                let pass_label: String = pass_r.value.name
-                let fail_r: LowerResult = fresh_block_label(s, "guard_fail")
-                s = fail_r.state
-                let fail_label: String = fail_r.value.name
-                s = emit_instr(s, Instruction::Branch(guard_r.value, pass_label, fail_label))
-                // Guard fail: jump to next arm (re-bind + re-check)
-                // or to merge if this is the last arm.
-                s = add_block(s, fail_label)
-                if ai + 1 < na_match:
-                    let next_label: String = arm_labels[ai + 1]
-                    s = emit_instr(s, Instruction::Jump(next_label))
-                else:
-                    s = emit_instr(s, Instruction::Jump(merge_label))
-                // Guard pass: continue to body
-                s = add_block(s, pass_label)
+                s = branch_or_miss(s, guard_r.value, next_label)
             None => {}
 
         // Lower arm body
+        s.expected = st.expected
         let arm_val_r: LowerResult = lower_arm_body(s, arm.body)
         s = arm_val_r.state
 
@@ -13594,13 +13741,23 @@ fn lower_match(st: LowerState, subject: Expr, arms: List<MatchArm>) -> LowerResu
         s = lower_pop_scope(s)
         ai = ai + 1
 
+    if !by_switch:
+        // The checker does not see every gap that nested patterns can leave.
+        let text: Value = new_value("%no_arm" + toString(s.tmp_counter), mir_string())
+        s.tmp_counter = s.tmp_counter + 1
+        s = add_block(s, miss_label)
+        s = emit_instr(s, Instruction::Const(text, mir_string(), "no arm of this match handles the value"))
+        s = emit_instr(s, Instruction::Call(void_value(), "__mn_panic", [text]))
+        s = emit_instr(s, Instruction::Jump(merge_label))
+        if len(arm_results) > 0: arm_results.push(new_phi_entry(miss_label, new_value("undef", arm_results[0].val.ty)))
+
     // NOW add the merge block — after all arms, so arm-internal blocks
     // (from nested if/match) are emitted first, avoiding forward references.
     s = add_block(s, merge_label)
     let merge_idx: Int = s.current_block_idx
 
     // Add undef entry for switch default→merge path (Ge.1r: not zeroinitializer)
-    if default_label == merge_label && len(arm_results) > 0:
+    if by_switch && default_label == merge_label && len(arm_results) > 0:
         let entry_label: String = get_block_label(s, match_entry_idx)
         let first_pe: PhiEntry = arm_results[0]
         let first_val: Value = first_pe.val
@@ -13687,7 +13844,7 @@ fn bind_arm_pattern(st: LowerState, subject_val: Value, pat: Pattern) -> LowerSt
     return st
 
 fn bind_ident_pattern(st: LowerState, subject_val: Value, name: String) -> LowerState:
-    if is_enum_variant(st, name): return st
+    if is_variant_name(st, name): return st
     // Eu.3 (v5.26.1): uniquify the alloca SSA name. Pre-Eu.3, every
     // ident-pattern arm got `%<name>.addr` verbatim — under switch
     // dispatch this was harmless because most arms were unreachable, but
@@ -13703,7 +13860,10 @@ fn bind_ident_pattern(st: LowerState, subject_val: Value, name: String) -> Lower
     return s
 
 fn bind_one_pattern_field(st: LowerState, sub_pat: Pattern, subject: Value, variant_name: String, pi: Int) -> LowerState:
-    if pattern_kind(sub_pat) != "ident": return st
+    if !binds_names(st, sub_pat): return st
+    if pattern_kind(sub_pat) != "ident":
+        let part: LowerResult = read_payload(st, subject, variant_name, pi, "part")
+        return bind_arm_pattern(part.state, part.value, sub_pat)
     let var_name: String = pattern_ident_name(sub_pat)
     let pay_ty: MIRType = infer_variant_payload_type(st, subject, variant_name, pi)
     let payload_r: LowerResult = make_value(st, pay_ty, var_name)
@@ -15762,13 +15922,13 @@ fn sb_reads_name(inst: Instruction, name: String) -> Bool:
         return false
     return true
 
-fn sb_add(inst: Instruction) -> Bool:
-    if instr_kind(inst) != "binop": return false
-    if instr_binop_lhs(inst).ty.kind != TK_STRING(): return false
-    if instr_binop_rhs(inst).ty.kind != TK_STRING(): return false
-    match instr_binop_op(inst):
-        Add => return true
-        _ => return false
+// `s = s + piece` on a local string, as the lowerer writes it.
+fn sb_append_to(inst: Instruction, acc: Value) -> Bool:
+    if instr_kind(inst) != "call" || instr_call_fn(inst) != "push": return false
+    let args: List<Value> = instr_call_args(inst)
+    return len(args) == 2 && args[0].name == acc.name && args[1].name != acc.name
+
+fn sb_load_of(inst: Instruction, acc: Value) -> Bool = instr_kind(inst) == "load" && instr_load_ptr(inst).name == acc.name
 
 // Return newly allocated lists directly or as direct struct fields. Bootstrap
 // drop glue recognizes these transfers; it does not yet follow lists nested
@@ -15781,7 +15941,7 @@ fn sb_args_two(a: Value, b: Value) -> List<Value>:
     let args: List<Value> = [a, b]
     return args
 
-fn sb_rewrite_block(bb: BasicBlock, bi: Int, add_idx: Int, load_idx: Int, acc: Value) -> BasicBlock:
+fn sb_rewrite_block(bb: BasicBlock, bi: Int, acc: Value) -> BasicBlock:
     let sb: Value = new_value("%__mn_sbc.builder", new_mir_type("Ptr", TK_PTR()))
     let seed: Value = new_value("%__mn_sbc.seed", mir_string())
     let done: Value = new_value("%__mn_sbc.done", mir_string())
@@ -15791,30 +15951,34 @@ fn sb_rewrite_block(bb: BasicBlock, bi: Int, add_idx: Int, load_idx: Int, acc: V
         instrs.push(Instruction::Call(done, "__mn_sb_finish", sb_args_one(sb)))
         instrs.push(Instruction::Store(acc, done))
     for ii in 0..len(bb.instructions):
+        let inst: Instruction = bb.instructions[ii]
         if bi == 0 && ii == len(bb.instructions) - 1:
             instrs.push(Instruction::Call(sb, "__mn_sb_new", sb_args_one(cap)))
             instrs.push(Instruction::Load(seed, acc))
             instrs.push(Instruction::Call(void_value(), "__mn_sb_append", sb_args_two(sb, seed)))
-        if bi == 2 && ii == add_idx:
-            let chunk: Value = instr_binop_rhs(bb.instructions[ii])
-            instrs.push(Instruction::Call(void_value(), "__mn_sb_append", sb_args_two(sb, chunk)))
-        else if bi == 2 && (ii == load_idx || ii == add_idx + 1):
+        if bi == 2 && sb_append_to(inst, acc):
+            let args: List<Value> = instr_call_args(inst)
+            instrs.push(Instruction::Call(void_value(), "__mn_sb_append", sb_args_two(sb, args[1])))
+        else if bi == 2 && sb_load_of(inst, acc):
             // The accumulator is materialized only at loop exit.
             let skipped: Int = 0
         else:
-            instrs.push(bb.instructions[ii])
+            instrs.push(inst)
     return new BasicBlock { label: bb.label, instructions: instrs }
 
-fn sb_rewrite_loop(f: MIRFunction, add_idx: Int, load_idx: Int, acc: Value) -> MIRFunction:
+fn sb_rewrite_loop(f: MIRFunction, acc: Value) -> MIRFunction:
     let mut blocks: List<BasicBlock> = []
     for bi in 0..4:
-        blocks.push(sb_rewrite_block(f.blocks[bi], bi, add_idx, load_idx, acc))
+        blocks.push(sb_rewrite_block(f.blocks[bi], bi, acc))
     return new MIRFunction { name: f.name, params: f.params, return_type: f.return_type, blocks: blocks, decorators: f.decorators, is_public: f.is_public }
 
-fn sb_safe_loop(f: MIRFunction, ai: Int, load_idx: Int, acc: Value) -> Bool:
-    let add: Instruction = f.blocks[2].instructions[ai]
-    let loaded: String = instr_binop_lhs(add).name
-    let result: String = instr_dest(add).name
+fn sb_name_is_read(f: MIRFunction, name: String) -> Bool:
+    for bi in 0..len(f.blocks):
+        for ii in 0..len(f.blocks[bi].instructions):
+            if sb_reads_name(f.blocks[bi].instructions[ii], name): return true
+    return false
+
+fn sb_safe_loop(f: MIRFunction, acc: Value) -> Bool:
     let mut local: Bool = false
     let mut seeded: Bool = false
     for bi in 0..4:
@@ -15829,27 +15993,18 @@ fn sb_safe_loop(f: MIRFunction, ai: Int, load_idx: Int, acc: Value) -> Bool:
                 if instr_alloca_type(inst).kind != TK_STRING(): return false
                 local = true
             // The slot cannot escape to a call that could observe its
-            // deliberately deferred write. Only direct loads/stores qualify.
-            if k == "load" && instr_load_ptr(inst).name == acc.name:
+            // deliberately deferred write. Only loads, stores and the
+            // appends that are being replaced qualify.
+            if sb_load_of(inst, acc):
                 if bi == 1: return false
-                if bi == 2 && ii != load_idx: return false
+                // The loop may not look at the string that it builds.
+                if bi == 2 && sb_name_is_read(f, instr_dest(inst).name): return false
             else if k == "store" && instr_store_ptr(inst).name == acc.name:
                 if instr_store_val(inst).name == acc.name: return false
                 if bi == 0 && local: seeded = true
-                if bi == 1: return false
-                if bi == 2 && ii != ai + 1: return false
+                if bi == 1 || bi == 2: return false
             else if sb_reads_name(inst, acc.name):
-                return false
-            // Removing these definitions requires their sole uses to be
-            // the concat and write-back being replaced.
-            if bi == 2 && ii == ai:
-                if instr_binop_rhs(inst).name == loaded || instr_binop_rhs(inst).name == result: return false
-            else if sb_reads_name(inst, loaded):
-                return false
-            if bi == 2 && ii == ai + 1:
-                if instr_store_ptr(inst).name == result: return false
-            else if sb_reads_name(inst, result):
-                return false
+                if bi != 2 || !sb_append_to(inst, acc): return false
     return local && seeded
 
 fn string_builder_function(f: MIRFunction) -> MIRFunction:
@@ -15858,7 +16013,7 @@ fn string_builder_function(f: MIRFunction) -> MIRFunction:
     let header: BasicBlock = f.blocks[1]
     let body: BasicBlock = f.blocks[2]
     let exit_bb: BasicBlock = f.blocks[3]
-    if len(entry.instructions) == 0 || len(header.instructions) == 0 || len(body.instructions) < 3 || len(exit_bb.instructions) == 0: return f
+    if len(entry.instructions) == 0 || len(header.instructions) == 0 || len(body.instructions) < 2 || len(exit_bb.instructions) == 0: return f
     let et: Instruction = entry.instructions[len(entry.instructions) - 1]
     let ht: Instruction = header.instructions[len(header.instructions) - 1]
     let bt: Instruction = body.instructions[len(body.instructions) - 1]
@@ -15867,24 +16022,12 @@ fn string_builder_function(f: MIRFunction) -> MIRFunction:
     if instr_branch_true(ht) != body.label || instr_branch_false(ht) != exit_bb.label: return f
     if instr_kind(exit_bb.instructions[len(exit_bb.instructions) - 1]) != "return": return f
 
-    for ai in 0..len(body.instructions) - 1:
-        let add: Instruction = body.instructions[ai]
-        let write: Instruction = body.instructions[ai + 1]
-        if sb_add(add) && instr_kind(write) == "store":
-            if instr_store_val(write).name != instr_dest(add).name: return f
-            let acc: Value = instr_store_ptr(write)
-            let loaded: String = instr_binop_lhs(add).name
-            if instr_binop_rhs(add).name == loaded: return f
-            let mut load_idx: Int = -1
-            for li in 0..ai:
-                let candidate: Instruction = body.instructions[li]
-                if instr_kind(candidate) == "load":
-                    if instr_load_ptr(candidate).name == acc.name && instr_dest(candidate).name == loaded:
-                        load_idx = li
-            if load_idx < 0: return f
-
-            if sb_safe_loop(f, ai, load_idx, acc): return sb_rewrite_loop(f, ai, load_idx, acc)
-            return f
+    for ai in 0..len(body.instructions):
+        let inst: Instruction = body.instructions[ai]
+        if instr_kind(inst) == "call" && instr_call_fn(inst) == "push":
+            let args: List<Value> = instr_call_args(inst)
+            if len(args) == 2 && args[1].ty.kind == TK_STRING():
+                if sb_append_to(inst, args[0]) && sb_safe_loop(f, args[0]): return sb_rewrite_loop(f, args[0])
     return f
 
 // ---------------------------------------------------------------------------
@@ -15993,10 +16136,22 @@ struct OwnTypes:
     enums: NameIndex
     enum_slots: List<Int>
     fns: NameIndex
+    fn_symbols: List<String>
     fn_rets: List<MIRType>
     // Function i has parameters fn_params[i] up to fn_params[i + 1].
     fn_params: List<Int>
     param_writes: List<Int>
+
+// C library functions that the runtime or generated code uses. A program
+// function with one of these names would replace the C one for the whole
+// executable, so it gets another symbol. types.py has the same list.
+fn c_library_names() -> String:
+    return " abort abs accept access acos asin atan atan2 atexit atof atoi atol backtrace backtrace_symbols_fd bcmp bind calloc cbrt ceil clock clock_gettime close " + "closedir connect copysign cos cosh ctime difftime div dlclose dlopen dlsym dprintf dup dup2 environ epoll_create1 epoll_ctl epoll_wait erf erfc execvp " + "exit exp exp2 expm1 fabs fclose fdim feof ferror fflush ffs fgetc fgets fileno floor fma fmax fmin fmod fopen fork fprintf fputc fputs fread free " + "freeaddrinfo freopen frexp fscanf fseek fstat ftell fwrite gamma getaddrinfo getc getchar getenv getline getpid getppid gets gettimeofday gmtime " + "gmtime_r hypot index isatty j0 j1 jn kill labs ldexp ldiv lgamma link listen llabs llrint llround localtime localtime_r log log10 log1p log2 logb " + "lrint lround lseek lstat malloc memchr memcmp memcpy memmove memrchr memset mkdir mkstemps mktime modf nan nanosleep nearbyint nextafter open opendir " + "perror pipe poll pow printf putc putchar puts qsort raise rand random read readdir readlink realloc realpath recv remainder remove rename rewind " + "rindex rint rmdir round scalbn scanf select sem_destroy sem_init sem_post sem_wait send setbuf setenv setsockopt sigaction sigemptyset signal sin sinh " + "sleep snprintf socket sprintf sqrt srand sscanf stat stderr stdin stdout stpcpy strcat strchr strcmp strcoll strcpy strcspn strdup strerror strlen " + "strncat strncmp strncpy strnlen strpbrk strrchr strspn strstr strtod strtof strtok strtol strtoll strtoul sysconf system tan tanh tgamma time timegm " + "tmpfile trunc ungetc unlink usleep vfprintf vprintf vsnprintf waitpid write y0 y1 yn "
+
+// The symbol of a function that the program defines.
+fn program_symbol(c_names: String, name: String) -> String:
+    if len(name) < 25 && c_names.contains(" " + name + " "): return name + "__own"
+    return name
 
 // How a type is managed. MN_NONE needs no retain or release.
 fn MN_NONE() -> Int: return 0
@@ -16071,6 +16226,8 @@ fn build_own_types(module: MIRModule, enum_slots: List<Int>) -> OwnTypes:
     for i in 0..len(module.enums):
         enum_names.push(module.enums[i].name)
     let mut fn_names: List<String> = []
+    let mut fn_symbols: List<String> = []
+    let c_names: String = c_library_names()
     let mut fn_rets: List<MIRType> = []
     let mut fn_params: List<Int> = [0]
     let no_writes: List<Int> = []
@@ -16078,6 +16235,7 @@ fn build_own_types(module: MIRModule, enum_slots: List<Int>) -> OwnTypes:
     let enums: NameIndex = build_name_index(enum_names)
     for i in 0..len(module.functions):
         fn_names.push(module.functions[i].name)
+        fn_symbols.push(program_symbol(c_names, module.functions[i].name))
         fn_params.push(fn_params[i] + len(module.functions[i].params))
         if fn_is_async(module.functions[i]):
             // Calling an async function yields its future handle.
@@ -16090,7 +16248,7 @@ fn build_own_types(module: MIRModule, enum_slots: List<Int>) -> OwnTypes:
     let mut changed: Bool = true
     while changed:
         changed = false
-        let view: OwnTypes = new OwnTypes { structs: structs, struct_infos: module.structs, struct_managed: struct_managed, enums: enums, enum_slots: enum_slots, fns: fns, fn_rets: fn_rets, fn_params: fn_params, param_writes: no_writes }
+        let view: OwnTypes = new OwnTypes { structs: structs, struct_infos: module.structs, struct_managed: struct_managed, enums: enums, enum_slots: enum_slots, fns: fns, fn_symbols: fn_symbols, fn_rets: fn_rets, fn_params: fn_params, param_writes: no_writes }
         let mut next: List<Int> = []
         for i in 0..len(module.structs):
             let mut managed: Int = view.struct_managed[i]
@@ -16101,7 +16259,7 @@ fn build_own_types(module: MIRModule, enum_slots: List<Int>) -> OwnTypes:
                 if managed != 0: changed = true
             next.push(managed)
         struct_managed = next
-    let mut types: OwnTypes = new OwnTypes { structs: structs, struct_infos: module.structs, struct_managed: struct_managed, enums: enums, enum_slots: enum_slots, fns: fns, fn_rets: fn_rets, fn_params: fn_params, param_writes: no_writes }
+    let mut types: OwnTypes = new OwnTypes { structs: structs, struct_infos: module.structs, struct_managed: struct_managed, enums: enums, enum_slots: enum_slots, fns: fns, fn_symbols: fn_symbols, fn_rets: fn_rets, fn_params: fn_params, param_writes: no_writes }
     types.param_writes = find_param_writes(types, module.functions)
     return types
 
@@ -17672,7 +17830,7 @@ fn get_fn_attrs(name: String) -> String:
     if name == "mn_arena_create": return " nounwind willreturn"
     if name == "mn_arena_alloc": return " nounwind willreturn"
     if name == "free": return " nounwind willreturn"
-    if name == "__mn_list_free" || name == "__mn_list_drop": return " nounwind willreturn"
+    if name == "__mn_list_free" || name == "__mn_drop_many_lists" || name == "__mn_list_drop": return " nounwind willreturn"
     if name == "__mn_map_free_deep": return " nounwind willreturn"
     if name == "__mn_range_free": return " nounwind willreturn"
     if name == "mn_arena_destroy": return " nounwind willreturn"
@@ -17797,6 +17955,7 @@ fn declare_all_runtime(st: EmitState) -> EmitState:
     s = declare_runtime_fn(s, "__mn_sb_append", "void", "ptr, " + llvm_string())
     s = declare_runtime_fn(s, "__mn_sb_finish", llvm_string(), "ptr")
     s = declare_runtime_fn(s, "__mn_str_concat", llvm_string(), llvm_string() + ", " + llvm_string())
+    s = declare_runtime_fn(s, "__mn_str_append", "void", "ptr, " + llvm_string())
     s = declare_runtime_fn(s, "__mn_str_eq", llvm_int(), llvm_string() + ", " + llvm_string())
     s = declare_runtime_fn(s, "__mn_str_cmp", llvm_int(), llvm_string() + ", " + llvm_string())
     s = declare_runtime_fn(s, "__mn_str_len", llvm_int(), llvm_string())
@@ -17822,6 +17981,7 @@ fn declare_all_runtime(st: EmitState) -> EmitState:
     s = declare_runtime_fn(s, "__mn_str_join", llvm_string(), llvm_string() + ", ptr")
 
     s = declare_runtime_fn(s, "__mn_list_free", "void", "ptr")
+    s = declare_runtime_fn(s, "__mn_drop_many_lists", "void", "ptr, i64")
     s = declare_runtime_fn(s, "__mn_list_drop", "void", "ptr")
     s = declare_runtime_fn(s, "free", "void", "ptr")
 
@@ -18068,6 +18228,11 @@ fn register_mir_struct(st: EmitState, info: StructInfo) -> EmitState:
     if len(fields) == 0: fields.push("i8")
     return emit_line(st, "%struct." + info.name + " = type { " + join(", ", fields) + " }")
 
+fn function_symbol(st: EmitState, name: String) -> String:
+    let fi: Int = find_name(st.mods[0].types.fns, name)
+    if fi >= 0: return st.mods[0].types.fn_symbols[fi]
+    return name
+
 fn is_already_declared(st: EmitState, name: String) -> Bool:
     let needle: String = "@" + name + "("
     for i in 0..len(st.lines):
@@ -18117,7 +18282,7 @@ fn emit_const(st: EmitState, dest: Value, ty: MIRType, val: String) -> EmitState
         return emit_line(st, "  " + dn + " = add i1 0, 0")
     if ty.kind == TK_INT(): return emit_line(st, "  " + dn + " = add i64 0, " + val)
     if ty.kind == TK_FLOAT(): return emit_line(st, "  " + dn + " = fadd double -0.0, " + float_literal(val))
-    if ty.kind == TK_FN(): return emit_line(st, "  " + dn + " = getelementptr i8, ptr @" + val + ", i64 0")
+    if ty.kind == TK_FN(): return emit_line(st, "  " + dn + " = getelementptr i8, ptr @" + function_symbol(st, val) + ", i64 0")
     return emit_empty(st, dest)
 
 // The zero value: empty string, list or map handle, None, zeroed struct.
@@ -19058,8 +19223,10 @@ fn emit_mir_call(st: EmitState, dest: Value, fn_name: String, args: List<Value>)
         if len(params) != len(args):
             fail_in(st, "function " + fn_name + " expects " + toString(len(params)) + " arguments, got " + toString(len(args)))
             return st
-        return emit_user_call(st, dest, fn_name, args, params, st.mods[0].types.fn_rets[fi])
+        return emit_user_call(st, dest, st.mods[0].types.fn_symbols[fi], args, params, st.mods[0].types.fn_rets[fi])
     if fn_name == "push":
+        if value_type(st, args[0]).kind == TK_STRING():
+            return emit_rt_call_void(st, "__mn_str_append", ["ptr", value_addr(st, args[0]), llvm_string(), scalar_text(args[1])])
         if value_type(st, args[0]).kind != TK_LIST():
             fail_in(st, "push needs a list, got " + tk_name(value_type(st, args[0]).kind))
             return st
@@ -19579,7 +19746,7 @@ fn emit_mir_function(st: EmitState, f: MIRFunction) -> EmitState:
 
     if is_async:
         s = emit_coro_end(s, f)
-        return close_function(s, "define ptr @" + f.name + "(" + join(", ", params) + ") nounwind presplitcoroutine {", "coro.entry", before)
+        return close_function(s, "define ptr @" + function_symbol(s, f.name) + "(" + join(", ", params) + ") nounwind presplitcoroutine {", "coro.entry", before)
     if has_exit_block(s):
         s = emit_line(s, "fn.exit:")
         s = emit_owner_releases(s)
@@ -19587,7 +19754,7 @@ fn emit_mir_function(st: EmitState, f: MIRFunction) -> EmitState:
             s = emit_slot(s, "%ret.slot", et)
             s = emit_line(s, llvm_load("%ret.val", et, "%ret.slot"))
         s = emit_exit(s, et, "%ret.val")
-    return close_function(s, "define " + et + " @" + f.name + "(" + join(", ", params) + ") nounwind {", "fn.entry", before)
+    return close_function(s, "define " + et + " @" + function_symbol(s, f.name) + "(" + join(", ", params) + ") nounwind {", "fn.entry", before)
 
 // ---------------------------------------------------------------------------
 // Generated helper functions
@@ -19747,11 +19914,20 @@ fn emit_share_parts(st: EmitState, ty: MIRType, keep: Bool) -> EmitState:
     else:
         return emit_share_at(st, ty, "%at", keep)
     let mut s: EmitState = st
-    for i in 0..len(parts):
+    let mut i: Int = 0
+    while i < len(parts):
+        let mut lists: Int = 0
+        while i + lists < len(parts) && parts[i + lists].kind == TK_LIST(): lists = lists + 1
+        let part: String = "%part" + toString(i)
         if is_managed(s, parts[i]):
-            let part: String = "%part" + toString(i)
             s = emit_line(s, "  " + part + " = getelementptr inbounds " + lt + ", ptr %at, " + prefix + toString(i))
-            s = emit_share_at(s, parts[i], part, keep)
+        if lists >= 4 && !keep:
+            // Fields of one type have no gap between them.
+            s = emit_line(s, "  call void @__mn_drop_many_lists(ptr " + part + ", i64 " + toString(lists) + ")")
+            i = i + lists
+        else:
+            if is_managed(s, parts[i]): s = emit_share_at(s, parts[i], part, keep)
+            i = i + 1
     return s
 
 fn emit_helper(st: EmitState, op: String, key: String, ty: MIRType) -> EmitState:
@@ -19879,6 +20055,7 @@ pub fn emit_mir_module(module: MIRModule, module_name: String, target: String) -
 
 extern "C" fn __mn_build_cache_lookup(key: String, output: String) -> Int
 extern "C" fn __mn_build_cache_store(key: String, object_path: String) -> Int
+extern "C" fn __mn_tool_identity(program: String) -> String
 
 // ---------------------------------------------------------------------------
 // Compilation result
@@ -19934,6 +20111,11 @@ fn print_help_text():
 fn quoted(text: String) -> String:
     if __mn_host_is_windows() != 0: return "\"" + text.replace("\"", "\\\"") + "\""
     return "'" + text.replace("'", "'\\''") + "'"
+
+// A path from quoted(). One that needed escapes comes back as it was.
+fn unquoted(text: String) -> String:
+    if text.starts_with("'") && text.ends_with("'") && len(text) > 1: return text.substr(1, len(text) - 2)
+    return text
 
 // The command-line arguments from `first` on, for a shell command.
 fn arguments_from(first: Int) -> String:
@@ -20023,6 +20205,11 @@ fn find_clang() -> String:
 fn check_clang_available() -> Bool:
     let clang_bin: String = find_clang()
     let tool_id_path: String = __mn_temp_path("mnc_toolchain.txt")
+    // Starting clang only to learn its version costs as much as a small compile.
+    let known: String = __mn_tool_identity(unquoted(clang_bin))
+    if len(known) > 0:
+        __mn_file_write(tool_id_path, known)
+        return true
     if __mn_host_is_windows() != 0:
         let rw: Int = __mn_system(clang_bin + " --version > " + quoted(tool_id_path) + " 2>NUL")
         return rw == 0
@@ -20224,18 +20411,27 @@ fn resolve_import_file(segments: List<String>, source_dir: String) -> String:
 
 struct Modules:
     files: List<String>
+    // The files being loaded, each one imported by the one before it.
+    chain: List<String>
     defs: List<Definition>
     origins: List<SourcePos>
     errors: List<SemanticError>
     types: List<Token>
     imports: List<Import>
+    // The words that each file contains.
+    words: List<NameIndex>
+    // `aliases[i]` holds in the file `owners[i]`.
+    owners: List<String>
+    aliases: List<Alias>
 
 // The file `user` imports the file `used`: the names listed, or all if none are.
+// With `import self::...` both are parts of one module, without private names.
 struct Import:
     user: String
     used: String
     module: String
     names: List<String>
+    inside: Bool
 
 fn exposes(link: Import, name: String) -> Bool = len(link.names) == 0 || list_contains(link.names, name)
 
@@ -20258,10 +20454,33 @@ fn module_error(mods: Modules, origin: SourcePos, message: String) -> Modules:
     m.errors.push(new_semantic_error(message, origin.span.line, origin.span.column, origin.file))
     return m
 
+// Every identifier in `source`, also those in comments and strings.
+fn words_of(source: String) -> NameIndex:
+    let no_names: List<String> = []
+    let mut words: NameIndex = build_name_index(no_names)
+    let mut start: Int = 0
+    for i in 0..len(source) + 1:
+        let mut inside: Bool = false
+        if i < len(source): inside = is_alnum(source.substr(i, 1))
+        if !inside:
+            if i > start:
+                let word: String = source.substr(start, i - start)
+                if find_name(words, word) < 0: words = add_name(words, word)
+            start = i + 1
+    return words
+
+fn add_alias(mods: Modules, owner: String, name: String, target: String) -> Modules:
+    let mut m: Modules = mods
+    m.owners.push(owner)
+    m.aliases.push(new Alias { name: name, target: target })
+    return m
+
 fn load_module(mods: Modules, source: String, filename: String) -> Modules:
     let mut m: Modules = mods
+    m.words.push(words_of(source))
     let mut program: Program = parse(source, filename)
     m.files.push(plain_path(filename))
+    m.chain.push(plain_path(filename))
     for i in 0..len(program.definitions):
         let def: Definition = program.definitions[i]
         if def_kind(def) == "import_def":
@@ -20269,9 +20488,12 @@ fn load_module(mods: Modules, source: String, filename: String) -> Modules:
             let file: String = resolve_import_file(path, dir_of_path(filename))
             if file == "":
                 m = module_error(m, program.origins[i], "cannot find module '" + join("::", path) + "'")
+            else if len(def_import_items(def)) > 0 && list_contains(m.chain, plain_path(file)):
+                // Its names are not known yet.
+                m = module_error(m, program.origins[i], "circular import detected: " + import_cycle(m.chain, plain_path(file)))
             else:
                 if !list_contains(m.files, plain_path(file)): m = load_module(m, __mn_file_read_or_empty(file), file)
-                m.imports.push(new Import { user: plain_path(filename), used: plain_path(file), module: path[len(path) - 1], names: def_import_items(def) })
+                m.imports.push(new Import { user: plain_path(filename), used: plain_path(file), module: path[len(path) - 1], names: def_import_items(def), inside: path[0] == "self" })
                 m = check_imported_names(m, def_import_items(def), plain_path(file), program.origins[i], join("::", path))
     if len(m.types) > 0: program = parse_with(source, filename, m.types)
     let own: List<Token> = type_names(tokenize(source, filename), filename)
@@ -20280,7 +20502,15 @@ fn load_module(mods: Modules, source: String, filename: String) -> Modules:
         if def_kind(program.definitions[i]) != "import_def":
             m.defs.push(program.definitions[i])
             m.origins.push(program.origins[i])
+    m.chain = mods.chain
     return m
+
+// The part of `chain` that leads from `file` back to itself, as file names.
+fn import_cycle(chain: List<String>, file: String) -> String:
+    let mut names: List<String> = []
+    for i in 0..len(chain):
+        if len(names) > 0 || chain[i] == file: names.push(chain[i].split("/")[len(chain[i].split("/")) - 1])
+    return join(" -> ", names + [names[0]])
 
 // The names that `import a::b { x, y }` lists must be public in that module.
 fn check_imported_names(mods: Modules, names: List<String>, file: String, origin: SourcePos, module: String) -> Modules:
@@ -20361,45 +20591,61 @@ fn imported_with(mods: Modules, name: String, file: String) -> String:
             if both && defines(mods, two.used, name, true): return two.used
     return ""
 
-// Settle what the shared name `name` means in each file that imports a module
-// with a public function of that name.
-fn alias_imports(mods: Modules, name: String, owners: List<String>, aliases: List<Alias>) -> AliasTable:
-    let mut table: AliasTable = new AliasTable { owners: owners, aliases: aliases }
-    for i in 0..len(mods.imports):
-        let link: Import = mods.imports[i]
-        let mut target: String = ""
-        for j in 0..len(mods.defs):
-            let known: String = def_name(mods.defs[j])
-            if (known == name || known.starts_with(name + ".")) && is_public_fn(mods.defs[j]) && plain_path(mods.origins[j].file) == link.used: target = known
-        if target != "":
-            table.owners.push(link.user)
-            table.aliases.push(new Alias { name: link.module + "::" + name, target: target })
-            let mut seen: Bool = defines(mods, link.user, name, false)
-            for j in 0..len(mods.imports):
-                let other: Import = mods.imports[j]
-                if other.user == link.user && exposes(other, name) && defines(mods, other.used, name, true): seen = true
-            if !seen:
-                // Only listed names are imported, and this one is not.
-                table.owners.push(link.user)
-                table.aliases.push(new Alias { name: name, target: "" })
-    return table
+// Whether other files may use `def` by its name.
+fn is_offered(def: Definition) -> Bool = def_name(def) != "" && (def_kind(def) != "fn_def" || is_public_fn(def))
 
-struct AliasTable:
-    owners: List<String>
-    aliases: List<Alias>
+// What the names in each file mean if other files define them. The alias
+// "module::name" stands for a definition that an imported module offers, and
+// "module::" for the module itself. A function that the file does not import
+// gets an alias without a target.
+fn alias_imports(mods: Modules, builtins: Scope) -> Modules:
+    let mut m: Modules = mods
+    for u in 0..len(m.files):
+        let user: String = m.files[u]
+        let mut links: List<Import> = []
+        let mut inside: Bool = false
+        for i in 0..len(m.imports):
+            if m.imports[i].user == user:
+                links.push(m.imports[i])
+                inside = inside || m.imports[i].inside
+                m = add_alias(m, user, m.imports[i].module + "::", "")
+        for j in 0..len(m.defs):
+            let target: String = def_name(m.defs[j])
+            let mut name: String = target
+            if target.contains("."): name = target.split(".")[0]
+            if name != "" && find_name(m.words[u], name) >= 0:
+                let file: String = plain_path(m.origins[j].file)
+                let mut known: Bool = inside || file == user || def_kind(m.defs[j]) != "fn_def" || is_defined(builtins, name) || defines(m, user, name, false)
+                for i in 0..len(links):
+                    if links[i].used == file && is_offered(m.defs[j]): m = add_alias(m, user, links[i].module + "::" + name, target)
+                    if !known && exposes(links[i], name): known = defines(m, links[i].used, name, true)
+                if !known: m = add_alias(m, user, name, "")
+    return m
+
+// Rename definition `at`. Its file, and those that import it, keep the old name.
+fn give_own_name(mods: Modules, at: Int) -> Modules:
+    let mut m: Modules = mods
+    let name: String = def_name(m.defs[at])
+    let target: String = name + "." + str(at)
+    let file: String = plain_path(m.origins[at].file)
+    m = add_alias(m, file, name, target)
+    if is_public_fn(m.defs[at]):
+        for j in 0..len(m.imports):
+            let user: String = m.imports[j].user
+            if m.imports[j].used == file && exposes(m.imports[j], name) && !defines(m, user, name, false): m = add_alias(m, user, name, target)
+    m.defs[at] = rename_def(m.defs[at], target)
+    return m
 
 // Give every definition a name of its own. A module always means its own
 // function or constant first. The main file keeps its names, then public
-// functions do; the others are renamed and reached through an alias. The files
-// that import a renamed public function get the alias too.
+// functions do; the others are renamed and reached through an alias. So is a
+// function named like a builtin, which other files may still mean.
 fn settle_names(mods: Modules) -> Modules:
     let mut m: Modules = mods
     let no_names: List<String> = []
     let mut names: NameIndex = build_name_index(no_names)
     let mut holders: List<Int> = []
     let mut dropped: List<Int> = []
-    let mut owners: List<String> = []
-    let mut aliases: List<Alias> = []
     let root: String = m.files[0]
     for i in 0..len(m.defs):
         let name: String = def_name(m.defs[i])
@@ -20429,31 +20675,20 @@ fn settle_names(mods: Modules) -> Modules:
                 if takes:
                     loser = other
                     holders[at] = i
-                let target: String = name + "." + str(loser)
-                let file: String = plain_path(m.origins[loser].file)
-                owners.push(file)
-                aliases.push(new Alias { name: name, target: target })
-                if is_public_fn(m.defs[loser]):
-                    for j in 0..len(m.imports):
-                        let user: String = m.imports[j].user
-                        if m.imports[j].used == file && exposes(m.imports[j], name) && !defines(m, user, name, false):
-                            owners.push(user)
-                            aliases.push(new Alias { name: name, target: target })
-                m.defs[loser] = rename_def(m.defs[loser], target)
-    let mut shared: List<String> = []
-    for i in 0..len(aliases):
-        if !list_contains(shared, aliases[i].name): shared.push(aliases[i].name)
-    for i in 0..len(shared):
-        let table: AliasTable = alias_imports(m, shared[i], owners, aliases)
-        owners = table.owners
-        aliases = table.aliases
-    if len(aliases) == 0 && len(dropped) == 0: return m
+                m = give_own_name(m, loser)
+    let builtins: Scope = register_builtins(new_sem_state("")).scope
+    if len(m.files) > 1:
+        for i in 0..len(m.defs):
+            if def_kind(m.defs[i]) == "fn_def" && is_defined(builtins, def_name(m.defs[i])): m = give_own_name(m, i)
+    m = alias_imports(m, builtins)
+    if len(m.aliases) == 0 && len(dropped) == 0: return m
     let mut defs: List<Definition> = []
     let mut origins: List<SourcePos> = []
     for i in 0..len(m.defs):
         let mut own: List<Alias> = []
-        for j in 0..len(aliases):
-            if owners[j] == plain_path(m.origins[i].file): own.push(aliases[j])
+        let file: String = plain_path(m.origins[i].file)
+        for j in 0..len(m.aliases):
+            if m.owners[j] == file: own.push(m.aliases[j])
         let mut drop: Bool = false
         for j in 0..len(dropped):
             if dropped[j] == i: drop = true
@@ -20477,7 +20712,7 @@ fn compile(source: String, filename: String) -> CompileResult = compile_for(sour
 // `level` is how much work the MIR optimizer does, from 0 to 3.
 fn compile_for(source: String, filename: String, target: String, level: Int) -> CompileResult:
     // Stages 1 and 2: parse the file and everything it imports
-    let mods: Modules = settle_names(load_module(new Modules { files: [], defs: [], origins: [], errors: [], types: [], imports: [] }, source, filename))
+    let mods: Modules = settle_names(load_module(new Modules { files: [], chain: [], defs: [], origins: [], errors: [], types: [], imports: [], words: [], owners: [], aliases: [] }, source, filename))
     if len(mods.errors) > 0: return new_compile_result(false, "", mods.errors)
     let mut resolved: Program = start(mods.defs)
     resolved.origins = mods.origins
@@ -20611,20 +20846,26 @@ fn find_runtime_archive() -> String:
 // Windows (clang+lld errors out), and locate the archive via
 // find_runtime_archive() so SDK installs work.
 fn link_with_runtime(obj_path: String, flags: String, out_path: String) -> Int:
-    let null_r: String = __mn_dev_null_redirect()
-    let clang_bin: String = find_clang()
     let archive: String = find_runtime_archive()
     let mut linux_only_flags: String = " -no-pie -rdynamic"
     if __mn_host_is_windows() != 0:
         linux_only_flags = ""
-    let link_pre: String = clang_bin + " " + quoted(obj_path) + " " + flags + " " + archive + " -o " + quoted(out_path) + linux_only_flags + " -lm -lpthread" + null_r
+    // clang loads all of LLVM before it starts the linker, gcc does not. LTO
+    // objects hold LLVM's own format, which only clang can read.
+    if !flags.contains("-flto") && len(__mn_tool_identity("gcc")) > 0:
+        if link_using("gcc", obj_path, flags, archive, linux_only_flags, out_path) == 0: return 0
+    return link_using(find_clang(), obj_path, flags, archive, linux_only_flags, out_path)
+
+fn link_using(linker: String, obj_path: String, flags: String, archive: String, linux_only_flags: String, out_path: String) -> Int:
+    let null_r: String = __mn_dev_null_redirect()
+    let link_pre: String = linker + " " + quoted(obj_path) + " " + flags + " " + archive + " -o " + quoted(out_path) + linux_only_flags + " -lm -lpthread" + null_r
     let r: Int = __mn_system(link_pre)
     if r == 0: return 0
     // Source fallback only works in a dev workspace (the runtime/
     // sources aren't shipped in install bundles). Match the v5.51.x
     // clang+platform-flags shape so dev workspaces on Windows still
     // link via clang instead of unavailable gcc.
-    let link_src: String = clang_bin + " " + quoted(obj_path) + " " + flags + " runtime/native/mapanare_core.c runtime/native/mn_user_main.c -I runtime/native -o " + quoted(out_path) + linux_only_flags + " -lm -lpthread" + null_r
+    let link_src: String = linker + " " + quoted(obj_path) + " " + flags + " runtime/native/mapanare_core.c runtime/native/mn_user_main.c -I runtime/native -o " + quoted(out_path) + linux_only_flags + " -lm -lpthread" + null_r
     return __mn_system(link_src)
 
 // v5.13.1 At.2: source-text scan for `@test fn NAME(...)`. The native
@@ -20955,7 +21196,7 @@ fn run_program(filename: String):
     let run_exe: String = __mn_temp_path("mnc_run")
     __mn_file_write(run_ll, rename_main(cr.ir_text))
 
-    // Single-step compile+link via clang (faster than separate clang + gcc).
+    // Compile and link in one step, unless gcc can link: that is faster still.
     // v5.10.0 Win.1b.D: clang resolved via find_clang() — bundled if present,
     // PATH otherwise. Both the fast path and the two-step fallback share it.
     // v5.51.x: archive resolved via find_runtime_archive() so SDK installs
@@ -20963,7 +21204,8 @@ fn run_program(filename: String):
     let clang_bin: String = find_clang()
     let archive: String = find_runtime_archive()
     let compile_cmd: String = clang_bin + " -O0 " + quoted(run_ll) + " " + archive + " -o " + quoted(run_exe) + " -lm -lpthread" + clang_stderr_redirect()
-    let r1: Int = __mn_system(compile_cmd)
+    let mut r1: Int = 1
+    if len(__mn_tool_identity("gcc")) == 0: r1 = __mn_system(compile_cmd)
     if r1 != 0:
         // Fall back to two-step compile+link
         let r1b: Int = __mn_system(clang_bin + " -c -O0 " + quoted(run_ll) + " -o " + quoted(run_o) + clang_stderr_redirect())

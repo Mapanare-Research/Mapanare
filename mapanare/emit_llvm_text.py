@@ -9,6 +9,7 @@ import os
 import re
 import struct as pystruct
 from collections import Counter
+from functools import lru_cache
 from heapq import heapify, heappop, heappush
 from typing import Any
 
@@ -89,7 +90,14 @@ from mapanare.mir import (
     successors,
 )
 from mapanare.param_writes import BY_REF, settle_parameter_writes
-from mapanare.payload_ownership import fresh_results, moved_payloads
+from mapanare.payload_ownership import (
+    fresh_enum_results,
+    fresh_results,
+    moved_payloads,
+    owned_containers,
+    owned_enum_results,
+    sole_payloads,
+)
 from mapanare.range_ownership import private_range_results
 from mapanare.types import TypeInfo, TypeKind
 from mapanare.vectorize import Reduction, reduction_prefixes, search_plan
@@ -121,26 +129,25 @@ def _esc(raw: bytes) -> str:
     return "".join(out)
 
 
-def _split_fields(s: str) -> list[str]:
-    """Split comma-separated types respecting nested braces."""
+@lru_cache(maxsize=None)
+def _split_fields(s: str) -> tuple[str, ...]:
+    """Split comma-separated types, leaving nested ones whole."""
     fields: list[str] = []
-    depth = 0
-    cur = ""
-    for ch in s:
-        if ch == "{":
+    depth = start = 0
+    for pos, ch in enumerate(s):
+        if ch in "{[<(":
             depth += 1
-        elif ch == "}":
+        elif ch in "}]>)":
             depth -= 1
-        if ch == "," and depth == 0:
-            fields.append(cur.strip())
-            cur = ""
-        else:
-            cur += ch
-    if cur.strip():
-        fields.append(cur.strip())
-    return fields
+        elif ch == "," and depth == 0:
+            fields.append(s[start:pos].strip())
+            start = pos + 1
+    if last := s[start:].strip():
+        fields.append(last)
+    return tuple(fields)
 
 
+@lru_cache(maxsize=None)
 def _talign(ty: str) -> int:
     """Natural alignment of an LLVM type in bytes."""
     t = ty.strip()
@@ -370,6 +377,7 @@ def _local_option_payloads(fn: MIRFunction, readers: set[str]) -> tuple[set[str]
     return owned, observed
 
 
+@lru_cache(maxsize=None)
 def _tsz(ty: str) -> int:
     """ABI byte size of an LLVM type, including alignment padding."""
     t = ty.strip()
@@ -1210,6 +1218,7 @@ class LLVMTextEmitter:
         self._list_helpers: dict[
             tuple[str, tuple[tuple[tuple[int, ...], bool], ...], bool], str
         ] = {}
+        self._container_helpers: dict[tuple[str, tuple[Any, ...], bool], str] = {}
         self._owned_struct_returns = {
             f.name.lstrip("%")
             for f in mir.functions
@@ -1248,6 +1257,21 @@ class LLVMTextEmitter:
         )
         self._mir_structs = mir.structs
         self._fresh_results = fresh_results(mir.functions)
+        # Only a Result with an enum in it needs to know who reads enums.
+        self._enum_readers: dict[str, set[int]] = {}
+        self._fresh_enum_results: set[str] = set()
+        if any(
+            isinstance(inst, (WrapErr, WrapOk)) and inst.val.ty.kind == TypeKind.ENUM
+            for f in mir.functions
+            for block in f.blocks
+            for inst in block.instructions
+        ):
+            self._enum_readers = borrowed_parameters(
+                mir.functions, mir.structs, runtime_wrappers | sort_functions, enums=True
+            )
+            self._fresh_enum_results = fresh_enum_results(
+                mir.functions, self._fresh_results, self._enum_readers
+            )
         self._ref_params = {
             f.name: {k for k, p in enumerate(f.params) if BY_REF in p.attrs} for f in mir.functions
         }
@@ -2271,7 +2295,7 @@ class LLVMTextEmitter:
                     container, values = inst.obj, [inst.val]
                 else:
                     continue
-                if container.name in inside:
+                if container.name in inside or container.name in self._own_containers:
                     continue
                 if any(v.ty.kind == TypeKind.LIST and _list_shared(v.ty) for v in values):
                     inside[container.name] = stays_inside(
@@ -2304,6 +2328,10 @@ class LLVMTextEmitter:
             or value.name in self._struct_map_owners
         ):
             val = self._copy_struct_resource_fields(value.ty, val, ty)
+        elif value.ty.kind == TypeKind.MAP and ty == PTR:
+            self._rt("__mn_map_retain", PTR, [PTR], [(val, PTR)])
+        elif value.ty.kind in (TypeKind.OPTION, TypeKind.RESULT):
+            val = self._keep_container(value.ty, val, ty)
         return val
 
     def _reload_struct_owners(self, name: str) -> None:
@@ -2401,18 +2429,7 @@ class LLVMTextEmitter:
                 current = self._struct_ty.get(current.removeprefix("%struct."), "")
             if not (current.startswith("{") and current.endswith("}")):
                 return None
-            fields: list[str] = []
-            depth = 0
-            start = 1
-            for pos, char in enumerate(current[1:-1], 1):
-                if char in "{[<()":
-                    depth += 1
-                elif char in "}]>)":
-                    depth -= 1
-                elif char == "," and depth == 0:
-                    fields.append(current[start:pos].strip())
-                    start = pos + 1
-            fields.append(current[start:-1].strip())
+            fields = _split_fields(current[1:-1])
             if index >= len(fields):
                 return None
             current = fields[index]
@@ -2676,6 +2693,8 @@ class LLVMTextEmitter:
         self._emit_drop_glue_map_iterators()
         self._emit_drop_glue_ranges()
         self._emit_drop_glue_agents()
+        for slot, _, helper in self._container_slots.values():
+            self._L(f"call void {helper}(ptr {slot})")
         has_any = (
             (self._local_strings)
             or (self._local_closures)
@@ -3418,6 +3437,25 @@ class LLVMTextEmitter:
             self._alloc[owner_name] = (slot, PTR)
             self._map_vars.append(owner_name)
             self._shared_map_owners[name] = slot
+        # A match takes its own reference to a map that a container holds.
+        self._payload_maps: dict[str, str] = {}
+        for block in fn.blocks:
+            for inst in block.instructions:
+                if not isinstance(inst, (EnumPayload, Unwrap)) or fn.is_async:
+                    continue
+                held = inst.enum_val if isinstance(inst, EnumPayload) else inst.val
+                name = inst.dest.name
+                if (
+                    held.ty.kind in (TypeKind.OPTION, TypeKind.RESULT)
+                    and inst.dest.ty.kind == TypeKind.MAP
+                    and name not in self._payload_maps
+                    and name not in self._shared_map_owners
+                ):
+                    slot = self._alloca(PTR, "map_payload")
+                    self._ent.append(f"  store ptr null, ptr {slot}")
+                    self._alloc[f"_map_payload_{name}"] = (slot, PTR)
+                    self._map_vars.append(f"_map_payload_{name}")
+                    self._payload_maps[name] = slot
         self._map_view_owners: dict[str, str] = {}
         view_plan = retained_map_views(fn, set(self._shared_map_owners))
         if view_plan is not None:
@@ -3459,11 +3497,7 @@ class LLVMTextEmitter:
                     callee = inst.fn_name.lstrip("%")
                     if callee == "__map_iter_next" or callee in self._owned_string_returns:
                         dest_name = inst.dest.name
-                elif (
-                    isinstance(inst, EnumPayload)
-                    and inst.variant == "Some"
-                    and inst.dest.ty.kind == TypeKind.STRING
-                ):
+                elif isinstance(inst, EnumPayload) and inst.dest.ty.kind == TypeKind.STRING:
                     dest_name = inst.dest.name
                 elif (
                     isinstance(inst, FieldGet)
@@ -3521,10 +3555,50 @@ class LLVMTextEmitter:
         )
         cycles, in_loop = _cycles(fn)
         self._moved_payloads = moved_payloads(fn, in_loop, self._fresh_results)
+        self._sole_payloads = sole_payloads(fn, in_loop)
+        # Parameters whose contents still belong to the caller.
+        reads = self._borrowed_params.get(fn.name, set())
+        self._read_params = {
+            name for k in reads for name in (fn.params[k].name, f"%{fn.params[k].name}")
+        }
+        # Options and Results that this function made and has to release, and
+        # the storage that keeps each of them.
+        self._own_containers = owned_containers(
+            fn, in_loop, self._fresh_results, self._borrowed_params
+        )
+        self._container_makers = set().union(*self._own_containers.values())
+        # Those that also release the box of an enum, and what matches read
+        # out of them.
+        with_enums = owned_enum_results(
+            fn,
+            self._own_containers,
+            self._moved_payloads,
+            self._fresh_enum_results,
+            self._enum_readers,
+        )
+        self._container_slots: dict[str, tuple[str, str, str]] = {}
+        for bb in fn.blocks:
+            for inst in bb.instructions:
+                dest = getattr(inst, "dest", None)
+                if not isinstance(dest, Value) or dest.name not in self._container_makers:
+                    continue
+                helper = self._container_helper(
+                    dest.ty, self._rty(dest.ty), keep=False, enums=dest.name in with_enums
+                )
+                if helper is not None and dest.name not in self._container_slots:
+                    ty = self._rty(dest.ty)
+                    slot = self._alloca(ty, "container")
+                    self._ent.append(f"  store {ty} zeroinitializer, ptr {slot}")
+                    self._container_slots[dest.name] = (slot, ty, helper)
         blocks = _emission_order(fn, cycles)
         for bb in fn.blocks:
             for inst in bb.instructions if bb.label in in_loop else ():
-                if isinstance(inst, _LIST_MAKERS) and inst.dest.ty.kind == TypeKind.LIST:
+                if not isinstance(inst, (*_LIST_MAKERS, EnumPayload, Unwrap)):
+                    continue
+                payload = isinstance(inst, (EnumPayload, Unwrap))
+                if inst.dest.ty.kind == TypeKind.LIST and (
+                    not payload or any(v.name in self._own_containers for v in operands(inst))
+                ):
                     if inst.dest.name not in self._list_flags:
                         flag = self._alloca(I1, "list_owned")
                         self._ent.append(f"  store i1 false, ptr {flag}")
@@ -3819,6 +3893,9 @@ class LLVMTextEmitter:
                 if h:
                     h(inst)
                     self._own_agent(inst)
+                    dest = getattr(inst, "dest", None)
+                    if isinstance(dest, Value) and dest.name in self._container_makers:
+                        self._own_container(dest, inst)
             if bumped:
                 self._loop_depth -= 1
             block_tails[bb.label] = self._cb
@@ -4876,12 +4953,17 @@ ok:
             self._put(i.dest, "0", I1)
             return
 
-        if fn == "__mn_map_del" and len(args) == 2:
+        if fn in ("__mn_map_del", "__mn_map_contains") and len(args) == 2:
             key, key_ty = args[1]
-            key_slot = self._alloca(key_ty, "map.delete.key")
+            key_slot = self._alloca(key_ty, "map.key")
             self._L(f"store {key_ty} {key}, ptr {key_slot}")
             result = self._rt(fn, I64, [PTR, PTR], [args[0], (key_slot, PTR)])
-            self._put(i.dest, result, I64)
+            if fn == "__mn_map_del":
+                self._put(i.dest, result, I64)
+                return
+            found = self._f("map.found")
+            self._L(f"{found} = icmp ne i64 {result}, 0")
+            self._put(i.dest, found, I1)
             return
 
         # v5.49.0 Wn.1 — direct ``__mn_*`` runtime call from .mn source.
@@ -6245,6 +6327,10 @@ ok:
                     self._L(f"{wrapped} = insertvalue {t} {v}, {inner_ty} {copied}, 1")
                     v = wrapped
                     owned_option_return = True
+            if i.val.name in self._own_containers:
+                # The caller gets the container and everything in it.
+                self._clear_containers(i.val.name)
+                owned_option_return = True
             independently_owned_return = (
                 string_return or list_return or owned_struct_return or owned_option_return
             )
@@ -6897,6 +6983,11 @@ ok:
                         return
                     self._put(i.dest, r, ety)
         elif ok == TypeKind.STRING:
+            if self._rty(i.dest.ty) == STR:
+                r = self._rt("__mn_str_char_at", STR, [STR, I64], [(ov, ot), (iv, it)])
+                self._track_string(r)
+                self._put(i.dest, r, STR)
+                return
             r = self._checked_string_byte((ov, ot), (iv, it))
             self._put(i.dest, r, I64)
         elif ok == TypeKind.MAP:
@@ -6904,6 +6995,7 @@ ok:
             self._L(f"store {it} {iv}, ptr {ka}")
             kp = ka  # opaque ptr, no bitcast
             raw = self._rt("__mn_map_get", PTR, [PTR, PTR], [(ov, ot), (kp, PTR)])
+            raw = self._rt("__mn_map_found", PTR, [PTR], [(raw, PTR)])
             ety = self._rty(i.dest.ty)
             tp = raw  # opaque ptr, no bitcast
             r = self._f("mv")
@@ -7299,40 +7391,277 @@ runtime:
             # Result/Option
             ev, et = self._get(i.enum_val)
             v = i.variant
-            try:
-                if v == "Ok":
-                    r = self._f("ok")
-                    self._L(f"{r} = extractvalue {et} {ev}, 1, 0")
-                elif v == "Err":
-                    r = self._f("er")
-                    self._L(f"{r} = extractvalue {et} {ev}, 1, 1")
-                elif v == "Some":
-                    r = self._f("sm")
-                    self._L(f"{r} = extractvalue {et} {ev}, 1")
+            if v == "Ok":
+                r = self._f("ok")
+                self._L(f"{r} = extractvalue {et} {ev}, 1, 0")
+            elif v == "Err":
+                r = self._f("er")
+                self._L(f"{r} = extractvalue {et} {ev}, 1, 1")
+            elif v == "Some":
+                r = self._f("sm")
+                self._L(f"{r} = extractvalue {et} {ev}, 1")
+            else:
+                r = self._f("pl")
+                self._L(f"{r} = extractvalue {et} {ev}, 1")
+            # Determine result type from the extracted value
+            dt = self._rty(i.dest.ty)
+            if dt == VOID:
+                dt = PTR
+            if (
+                i.enum_val.name in self._own_containers
+                or i.dest.name in self._payload_maps
+                or i.dest.ty.kind in (TypeKind.OPTION, TypeKind.RESULT)
+            ):
+                self._put_payload(i.dest, i.enum_val, r, dt)
+                return
+            # Matching an Option projected from an enum only borrows
+            # its payload. A second match must still see the original.
+            borrowed = i.enum_val.name in self._borrowed_option_vars
+            if i.dest.ty.kind == TypeKind.STRUCT:
+                shared = borrowed or i.dest.name not in self._moved_payloads
+                r = self._track_struct_strings(i.dest, r, borrow=shared)
+                self._track_struct_lists(i.dest, r, borrow=shared)
+                self._track_struct_maps(i.dest, r, borrow=shared)
+            elif i.dest.ty.kind == TypeKind.STRING:
+                taken = i.dest.name in self._moved_payloads | self._sole_payloads
+                if borrowed or not taken or i.enum_val.name in self._read_params:
+                    r = self._rt("__mn_str_copy", STR, [STR], [(r, STR)])
+                self._track_copied_string(i.dest.name, r)
+            self._put(i.dest, r, dt)
+            if i.dest.ty.kind == TypeKind.OPTION:
+                self._borrowed_option_vars.add(i.dest.name)
+
+    # --- containers that this function releases ---
+    def _put_payload(self, dest: Value, container: Value, val: str, ty: str) -> None:
+        """Store what a match read out of ``container``, with its own references."""
+        kind = dest.ty.kind
+        moved = container.name in self._own_containers and dest.name in self._moved_payloads
+        if dest.name in self._payload_maps:
+            slot = self._payload_maps[dest.name]
+            if not moved:
+                self._rt("__mn_map_retain", PTR, [PTR], [(val, PTR)])
+            before = self._f("map.before")
+            self._L(f"{before} = load ptr, ptr {slot}")
+            self._rt("__mn_map_free_deep", VOID, [PTR], [(before, PTR)])
+            self._L(f"store ptr {val}, ptr {slot}")
+        if kind in (TypeKind.OPTION, TypeKind.RESULT):
+            if container.name in self._own_containers or dest.name in self._own_containers:
+                val = val if moved else self._keep_container(dest.ty, val, ty)
+            elif kind == TypeKind.OPTION:
+                self._borrowed_option_vars.add(dest.name)
+            self._put(dest, val, ty)
+            if moved:
+                self._clear_containers(container.name)
+            return
+        if container.name not in self._own_containers:
+            self._put(dest, val, ty)
+            return
+        if kind == TypeKind.STRUCT:
+            val = self._track_struct_strings(dest, val, borrow=not moved)
+            self._track_struct_lists(dest, val, borrow=not moved)
+            self._track_struct_maps(dest, val, borrow=not moved)
+        elif kind == TypeKind.STRING and ty == STR:
+            if not moved:
+                val = self._rt("__mn_str_copy", STR, [STR], [(val, STR)])
+            self._track_copied_string(dest.name, val)
+        elif kind == TypeKind.LIST and ty == LIST and _list_shared(dest.ty):
+            if not moved:
+                self._keep_list(val, "payload")
+            self._put_list(dest, val, owned=True)
+        if ty != LIST or kind != TypeKind.LIST or not _list_shared(dest.ty):
+            self._put(dest, val, ty)
+        if moved:
+            self._clear_containers(container.name)
+
+    def _clear_containers(self, name: str) -> None:
+        """Something else owns the contents of container ``name`` now."""
+        for maker in sorted(self._own_containers.get(name, ())):
+            if maker in self._container_slots:
+                slot, ty, _ = self._container_slots[maker]
+                self._L(f"store {ty} zeroinitializer, ptr {slot}")
+
+    def _own_container(self, dest: Value, inst: Instruction) -> None:
+        """Keep the container that was just stored in ``dest`` until it is released."""
+        if dest.name not in self._container_slots:
+            return
+        slot, ty, helper = self._container_slots[dest.name]
+        val, held = self._get(dest)
+        if self._loop_depth > 0 or isinstance(inst, Copy):
+            self._L(f"call void {helper}(ptr {slot})")
+        if isinstance(inst, Copy):
+            self._clear_containers(inst.src.name)
+        self._L(f"store {ty} {self._coerce(val, held, ty) if held != ty else val}, ptr {slot}")
+
+    def _container_helper(
+        self, mir_type: MIRType, ty: str, *, keep: bool, enums: bool = False
+    ) -> str | None:
+        """A function for the contents of an Option or Result, if it owns any.
+
+        It releases them, or with ``keep`` gives them another reference. With
+        ``enums`` it also releases an enum's box.
+        """
+        args = mir_type.type_info.args
+        fields = _split_fields(ty[1:-1]) if ty.startswith("{") else []
+        if len(fields) != 2:
+            return None
+        variants: list[tuple[str, tuple[int, ...], TypeInfo, str]] = []
+        if mir_type.kind == TypeKind.OPTION and args:
+            variants = [("1", (1,), args[0], fields[1])]
+        elif mir_type.kind == TypeKind.RESULT and len(args) >= 2 and fields[1].startswith("{"):
+            sides = _split_fields(fields[1][1:-1])
+            variants = [("1", (1, 0), args[0], sides[0]), ("0", (1, 1), args[1], sides[1])]
+        parts = [
+            (tag, (*start, *path), part)
+            for tag, start, info, llvm in variants
+            for path, part in (
+                self._owned_parts(MIRType(info), llvm, keep)
+                or (self._enum_part(MIRType(info), llvm) if enums else [])
+            )
+        ]
+        if not parts:
+            return None
+        key = (ty, tuple(parts), keep)
+        if key in self._container_helpers:
+            return self._container_helpers[key]
+        verb = "keep" if keep else "drop"
+        helper = f"@__mn.container.{verb}.{len(self._container_helpers)}"
+        self._container_helpers[key] = helper
+        saved = self._start_helper()
+        tag_at = self._f("tag.at")
+        self._L(f"{tag_at} = getelementptr inbounds {ty}, ptr %at, i32 0, i32 0")
+        tag_value = self._f("tag")
+        self._L(f"{tag_value} = load i1, ptr {tag_at}")
+        self._L(f"br i1 {tag_value}, label %has1, label %has0")
+        for tag in "10":
+            self._cb = f"has{tag}"
+            self._blk[self._cb] = []
+            for _, path, part in (entry for entry in parts if entry[0] == tag):
+                at = self._f("part")
+                indices = ", ".join(f"i32 {index}" for index in path)
+                self._L(f"{at} = getelementptr inbounds {ty}, ptr %at, i32 0, {indices}")
+                self._change_part(at, part, keep)
+            self._L("ret void")
+        self._finish_helper(helper, saved)
+        return helper
+
+    def _start_helper(self) -> tuple[Any, ...]:
+        """Write a helper's body with the usual emitters. Returns what to put back."""
+        saved = self._blk, self._cb, self._ent, self._current_span
+        self._blk, self._cb, self._ent = {"start": []}, "start", []
+        self._current_span = None
+        return saved
+
+    def _finish_helper(self, helper: str, saved: tuple[Any, ...]) -> None:
+        body = [f"define private void {helper}(ptr %at) noinline {{", "entry:", *self._ent]
+        body.append("  br label %start")
+        for label, lines in self._blk.items():
+            body += [f"{label}:", *lines]
+        self._globals.append("\n".join([*body, "}"]))
+        self._blk, self._cb, self._ent, self._current_span = saved
+
+    def _enum_part(self, mir_type: MIRType, ty: str) -> list[tuple[tuple[int, ...], str]]:
+        """The function that releases an enum, if its variants hold no other box."""
+        name = self._res_enum(mir_type.type_info.name)
+        if mir_type.kind != TypeKind.ENUM or ty != ENUM or name not in self._enums:
+            return []
+        tags, payloads, _ = self._enums[name]
+        if self._enum_inline.get(name, 0) > 0 or self._boxed_enum.get(name):
+            return []
+        fields = [field for variant in payloads.values() for field in variant]
+        simple = (TypeKind.INT, TypeKind.FLOAT, TypeKind.BOOL, TypeKind.CHAR, TypeKind.STRING)
+        if not fields or any(field.kind not in simple for field in fields):
+            return []
+        key = (f"enum {name}", (), False)
+        if key in self._container_helpers:
+            return [((), self._container_helpers[key])]
+        helper = f"@__mn.enum.drop.{len(self._container_helpers)}"
+        self._container_helpers[key] = helper
+        saved = self._start_helper()
+        tag, box = self._f("tag"), self._f("box")
+        self._L(f"{tag} = load i64, ptr %at")
+        box_at = self._f("box.at")
+        self._L(f"{box_at} = getelementptr inbounds {ENUM}, ptr %at, i32 0, i32 1")
+        self._L(f"{box} = load ptr, ptr {box_at}")
+        none = self._f("box.none")
+        self._L(f"{none} = icmp eq ptr {box}, null")
+        self._L(f"br i1 {none}, label %done, label %held")
+        held = {variant: kinds for variant, kinds in payloads.items() if kinds}
+        cases = " ".join(f"i64 {tags[variant]}, label %v{tags[variant]}" for variant in held)
+        self._blk["held"] = [f"  switch i64 {tag}, label %free [ {cases} ]"]
+        for variant, kinds in held.items():
+            self._cb = f"v{tags[variant]}"
+            self._blk[self._cb] = []
+            layout = "{" + ", ".join(self._rty(kind) for kind in kinds) + "}"
+            for index, kind in enumerate(kinds):
+                if kind.kind == TypeKind.STRING:
+                    at = self._f("part")
+                    self._L(
+                        f"{at} = getelementptr inbounds {layout}, ptr {box}, i32 0, i32 {index}"
+                    )
+                    self._change_part(at, STR, False)
+            self._L("br label %free")
+        self._ensure("free", VOID, [PTR])
+        self._blk["free"] = [f"  call void @free(ptr {box})", "  br label %done"]
+        self._blk["done"] = ["  ret void"]
+        self._finish_helper(helper, saved)
+        return [((), helper)]
+
+    def _change_part(self, at: str, part: str, keep: bool) -> None:
+        """Release what is stored at ``at``, or give it another reference."""
+        if part.startswith("@"):
+            self._L(f"call void {part}(ptr {at})")
+        elif part == LIST:
+            runtime = "__mn_list_retain" if keep else "__mn_list_free"
+            self._ensure(runtime, VOID, [PTR])
+            self._L(f"call void @{runtime}(ptr {at})")
+        else:
+            held = self._f("part.held")
+            self._L(f"{held} = load {part}, ptr {at}")
+            if part == PTR:
+                if keep:
+                    self._rt("__mn_map_retain", PTR, [PTR], [(held, PTR)])
                 else:
-                    r = self._f("pl")
-                    self._L(f"{r} = extractvalue {et} {ev}, 1")
-                # Determine result type from the extracted value
-                dt = self._rty(i.dest.ty)
-                if dt == VOID:
-                    dt = PTR
-                # Matching an Option projected from an enum only borrows
-                # its payload. A second match must still see the original.
-                borrowed = i.enum_val.name in self._borrowed_option_vars
-                if i.dest.ty.kind == TypeKind.STRUCT:
-                    shared = borrowed or i.dest.name not in self._moved_payloads
-                    r = self._track_struct_strings(i.dest, r, borrow=shared)
-                    self._track_struct_lists(i.dest, r, borrow=shared)
-                    self._track_struct_maps(i.dest, r, borrow=shared)
-                elif i.dest.ty.kind == TypeKind.STRING:
-                    if borrowed:
-                        r = self._rt("__mn_str_copy", STR, [STR], [(r, STR)])
-                    self._track_copied_string(i.dest.name, r)
-                self._put(i.dest, r, dt)
-                if i.dest.ty.kind == TypeKind.OPTION:
-                    self._borrowed_option_vars.add(i.dest.name)
-            except Exception:
-                self._put(i.dest, "null", PTR)
+                    self._rt("__mn_map_free_deep", VOID, [PTR], [(held, PTR)])
+            elif keep:
+                copied = self._rt("__mn_str_copy", STR, [STR], [(held, STR)])
+                self._L(f"store {STR} {copied}, ptr {at}")
+            else:
+                self._rt("__mn_str_free", VOID, [STR], [(held, STR)])
+
+    def _owned_parts(
+        self, mir_type: MIRType, ty: str, keep: bool
+    ) -> list[tuple[tuple[int, ...], str]]:
+        """What a value of this type owns: where it is, and its type or helper."""
+        kind = mir_type.kind
+        if kind in (TypeKind.OPTION, TypeKind.RESULT):
+            helper = self._container_helper(mir_type, ty, keep=keep)
+            return [((), helper)] if helper is not None else []
+        if (
+            (kind == TypeKind.STRING and ty == STR)
+            or (kind == TypeKind.LIST and ty == LIST and _list_shared(mir_type))
+            or (kind == TypeKind.MAP and ty == PTR)
+        ):
+            return [((), ty)]
+        if kind != TypeKind.STRUCT:
+            return []
+        name = self._res_struct(mir_type.type_info.name)
+        return [
+            (path, held)
+            for part, held in ((TypeKind.STRING, STR), (TypeKind.LIST, LIST), (TypeKind.MAP, PTR))
+            for path in self._owned_struct_paths(name, part, actual_type=ty)
+        ]
+
+    def _keep_container(self, mir_type: MIRType, val: str, ty: str) -> str:
+        """The Option or Result ``val`` with references of its own."""
+        helper = self._container_helper(mir_type, ty, keep=True)
+        if helper is None:
+            return val
+        slot = self._alloca(ty, "container.kept")
+        self._L(f"store {ty} {val}, ptr {slot}")
+        self._L(f"call void {helper}(ptr {slot})")
+        kept = self._f("kept")
+        self._L(f"{kept} = load {ty}, ptr {slot}")
+        return kept
 
     # --- Option/Result wrappers ---
     def _do_wrap_some(self, i: WrapSome) -> None:
@@ -7434,12 +7763,12 @@ runtime:
                 self._L(f"{inner} = extractvalue {t} {v}, 1")
                 r = self._f("uw")
                 self._L(f"{r} = extractvalue {inner_ty} {inner}, 0")
-                self._put(i.dest, r, ok_ty)
+                self._put_payload(i.dest, i.val, r, ok_ty)
                 return
         r = self._f("uw")
         self._L(f"{r} = extractvalue {t} {v}, 1")
         dt = self._rty(i.dest.ty) if i.dest.ty.kind != TypeKind.UNKNOWN else PTR
-        self._put(i.dest, r, dt)
+        self._put_payload(i.dest, i.val, r, dt)
 
     # --- InterpConcat ---
     def _do_interp(self, i: InterpConcat) -> None:
@@ -7556,7 +7885,7 @@ runtime:
             self._L(f"{r} = call {rty} {fnr}({', '.join(f'{t} {v}' for t, v in given)})")
         if rty == STR:  # like any other function, it returns a String of its own
             self._track_copied_string(i.dest.name, r)
-        if rty == LIST and target in getattr(self, "_owned_list_returns", ()):
+        if rty == LIST:  # a closure always calls a function of the program
             self._put_list(i.dest, r, owned=True)
         else:
             self._put(i.dest, r, rty)

@@ -34,10 +34,22 @@ struct OwnTypes:
     enums: NameIndex
     enum_slots: List<Int>
     fns: NameIndex
+    fn_symbols: List<String>
     fn_rets: List<MIRType>
     // Function i has parameters fn_params[i] up to fn_params[i + 1].
     fn_params: List<Int>
     param_writes: List<Int>
+
+// C library functions that the runtime or generated code uses. A program
+// function with one of these names would replace the C one for the whole
+// executable, so it gets another symbol. types.py has the same list.
+fn c_library_names() -> String:
+    return " abort abs accept access acos asin atan atan2 atexit atof atoi atol backtrace backtrace_symbols_fd bcmp bind calloc cbrt ceil clock clock_gettime close " + "closedir connect copysign cos cosh ctime difftime div dlclose dlopen dlsym dprintf dup dup2 environ epoll_create1 epoll_ctl epoll_wait erf erfc execvp " + "exit exp exp2 expm1 fabs fclose fdim feof ferror fflush ffs fgetc fgets fileno floor fma fmax fmin fmod fopen fork fprintf fputc fputs fread free " + "freeaddrinfo freopen frexp fscanf fseek fstat ftell fwrite gamma getaddrinfo getc getchar getenv getline getpid getppid gets gettimeofday gmtime " + "gmtime_r hypot index isatty j0 j1 jn kill labs ldexp ldiv lgamma link listen llabs llrint llround localtime localtime_r log log10 log1p log2 logb " + "lrint lround lseek lstat malloc memchr memcmp memcpy memmove memrchr memset mkdir mkstemps mktime modf nan nanosleep nearbyint nextafter open opendir " + "perror pipe poll pow printf putc putchar puts qsort raise rand random read readdir readlink realloc realpath recv remainder remove rename rewind " + "rindex rint rmdir round scalbn scanf select sem_destroy sem_init sem_post sem_wait send setbuf setenv setsockopt sigaction sigemptyset signal sin sinh " + "sleep snprintf socket sprintf sqrt srand sscanf stat stderr stdin stdout stpcpy strcat strchr strcmp strcoll strcpy strcspn strdup strerror strlen " + "strncat strncmp strncpy strnlen strpbrk strrchr strspn strstr strtod strtof strtok strtol strtoll strtoul sysconf system tan tanh tgamma time timegm " + "tmpfile trunc ungetc unlink usleep vfprintf vprintf vsnprintf waitpid write y0 y1 yn "
+
+// The symbol of a function that the program defines.
+fn program_symbol(c_names: String, name: String) -> String:
+    if len(name) < 25 && c_names.contains(" " + name + " "): return name + "__own"
+    return name
 
 // How a type is managed. MN_NONE needs no retain or release.
 fn MN_NONE() -> Int: return 0
@@ -112,6 +124,8 @@ fn build_own_types(module: MIRModule, enum_slots: List<Int>) -> OwnTypes:
     for i in 0..len(module.enums):
         enum_names.push(module.enums[i].name)
     let mut fn_names: List<String> = []
+    let mut fn_symbols: List<String> = []
+    let c_names: String = c_library_names()
     let mut fn_rets: List<MIRType> = []
     let mut fn_params: List<Int> = [0]
     let no_writes: List<Int> = []
@@ -119,6 +133,7 @@ fn build_own_types(module: MIRModule, enum_slots: List<Int>) -> OwnTypes:
     let enums: NameIndex = build_name_index(enum_names)
     for i in 0..len(module.functions):
         fn_names.push(module.functions[i].name)
+        fn_symbols.push(program_symbol(c_names, module.functions[i].name))
         fn_params.push(fn_params[i] + len(module.functions[i].params))
         if fn_is_async(module.functions[i]):
             // Calling an async function yields its future handle.
@@ -131,7 +146,7 @@ fn build_own_types(module: MIRModule, enum_slots: List<Int>) -> OwnTypes:
     let mut changed: Bool = true
     while changed:
         changed = false
-        let view: OwnTypes = new OwnTypes { structs: structs, struct_infos: module.structs, struct_managed: struct_managed, enums: enums, enum_slots: enum_slots, fns: fns, fn_rets: fn_rets, fn_params: fn_params, param_writes: no_writes }
+        let view: OwnTypes = new OwnTypes { structs: structs, struct_infos: module.structs, struct_managed: struct_managed, enums: enums, enum_slots: enum_slots, fns: fns, fn_symbols: fn_symbols, fn_rets: fn_rets, fn_params: fn_params, param_writes: no_writes }
         let mut next: List<Int> = []
         for i in 0..len(module.structs):
             let mut managed: Int = view.struct_managed[i]
@@ -142,7 +157,7 @@ fn build_own_types(module: MIRModule, enum_slots: List<Int>) -> OwnTypes:
                 if managed != 0: changed = true
             next.push(managed)
         struct_managed = next
-    let mut types: OwnTypes = new OwnTypes { structs: structs, struct_infos: module.structs, struct_managed: struct_managed, enums: enums, enum_slots: enum_slots, fns: fns, fn_rets: fn_rets, fn_params: fn_params, param_writes: no_writes }
+    let mut types: OwnTypes = new OwnTypes { structs: structs, struct_infos: module.structs, struct_managed: struct_managed, enums: enums, enum_slots: enum_slots, fns: fns, fn_symbols: fn_symbols, fn_rets: fn_rets, fn_params: fn_params, param_writes: no_writes }
     types.param_writes = find_param_writes(types, module.functions)
     return types
 

@@ -60,6 +60,10 @@ typedef struct {
 /* Exact-key, best-effort native compiler object cache (1 = hit/stored). */
 MN_EXPORT int64_t __mn_build_cache_lookup(MnString key, MnString output);
 MN_EXPORT int64_t __mn_build_cache_store(MnString key, MnString object_path);
+/** Names one exact build of a compiler without running it: its real path, size
+ *  and time of change. "" when it is missing or is a script, which could run
+ *  anything, and on systems other than Linux. */
+MN_EXPORT MnString __mn_tool_identity(MnString program);
 MN_EXPORT MnString __mn_temp_path(MnString name);
 
 /* Raw-layout constants for LLVM-IR emitters that read the second
@@ -98,6 +102,10 @@ MN_EXPORT MnString __mn_packed_blur3(MnString pixels, int64_t width, int64_t hei
 
 /** Concatenate two strings. Returns a new heap-allocated string. */
 MN_EXPORT MnString __mn_str_concat(MnString a, MnString b);
+
+/** Add `piece` to the end of a string that its owner may change. A buffer with
+ *  no other owner grows in place, so building a string in steps is linear. */
+MN_EXPORT void __mn_str_append(MnString *s, MnString piece);
 
 /* --- StringBuilder (v4.95.0) --- */
 typedef struct { char *buf; int64_t len; int64_t cap; } MnStringBuilder;
@@ -628,6 +636,9 @@ MN_EXPORT void __mn_map_set(MnMap *map, const void *key, const void *val);
 
 /** Look up a key. Returns pointer to value, or NULL if not found. */
 MN_EXPORT void *__mn_map_get(MnMap *map, const void *key);
+
+/** The value `map[key]` that __mn_map_get found; stops the program if there is none. */
+MN_EXPORT void *__mn_map_found(void *value);
 
 /** Delete a key. Returns 1 if deleted, 0 if not found. */
 MN_EXPORT int64_t __mn_map_del(MnMap *map, const void *key);

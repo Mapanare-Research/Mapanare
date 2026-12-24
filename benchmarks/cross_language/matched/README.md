@@ -202,6 +202,26 @@ and candidate bootstrap on seeds 101 to 808. After four rounds each of them has
 met every seed in every position. `run.py --baseline "$baseline" --rounds 2`
 times the same four beside GCC, Clang, Rust and Rattle in one session.
 
+Two more paired scripts cover what the eight workloads leave out. They need no
+reference checkout.
+
+```bash
+python3 "$bench/app_bench.py" "${pair[@]}" --out "$work/apps.csv"
+python3 "$bench/rebuild_bench.py" "${pair[@]}" --trials 8 --out "$work/rebuild.csv"
+```
+
+`app_bench.py` runs the programs in [apps](apps) and compares their output with
+the Python version beside each of them. `log_report` parses a generated log,
+rejects malformed lines and totals the rest, and was used for tuning. `ledger`
+applies transfers to a map of accounts. It is kept out of tuning, so read its
+times and do not optimize for them.
+
+`rebuild_bench.py` times `mnc build --debug` on a project with several files:
+a fresh build, no change, a changed comment, a changed function body, a changed
+body in an imported file and a changed public type. After every build it also
+builds the same source in another folder without the cache, runs both programs
+and stops if their output differs.
+
 ## Library sorting
 
 ```bash

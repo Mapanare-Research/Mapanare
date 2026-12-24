@@ -23,6 +23,8 @@ from mapanare.mir import (
     Branch,
     Call,
     Cast,
+    ClosureCall,
+    ClosureCreate,
     Const,
     Copy,
     EnumInit,
@@ -256,6 +258,7 @@ def function_borrows_arguments(fn: MIRFunction) -> bool:
 _READERS = frozenset("""
     print println len str toString int float ord join char_at byte_at substr starts_with
     ends_with find contains trim trim_start trim_end to_upper to_lower split replace
+    __mn_map_contains __mn_map_del __mn_map_keys __mn_sb_append
     __mn_str_eprint __mn_str_eprintln __mn_stream_free_chain __iter_has_next __iter_next
     """.split())
 _READS = (Assert, BinOp, Branch, Const, EnumTag, InterpConcat, Move, Switch, UnaryOp)
@@ -341,6 +344,11 @@ def _escapes(fn: MIRFunction, param: str, borrowed: dict[str, set[int]], structs
             if callee in borrowed:
                 return all(k in borrowed[callee] for k, v in enumerate(inst.args) if held(v))
             return callee in _READERS
+        if isinstance(inst, ClosureCall):
+            kept = borrowed.get(_ANY_CLOSURE, set())
+            return not held(inst.closure) and all(
+                k in kept for k, v in enumerate(inst.args) if held(v)
+            )
         return isinstance(inst, _READS + _PARTS)
 
     changed = True
@@ -391,8 +399,23 @@ def stays_inside(
     return made and not any(_escapes(fn, each, borrowed, structs) for each in names)
 
 
+# Stands for whichever function a closure calls, without its environment.
+_ANY_CLOSURE = "<closure>"
+
+
+def _closure_borrows(targets: set[str], borrowed: dict[str, set[int]], arity: int) -> set[int]:
+    """The arguments that every function made into a closure leaves to its caller."""
+    kept = set(range(arity))
+    for target in targets:
+        kept &= {k - 1 for k in borrowed.get(target, set())}
+    return kept
+
+
 def borrowed_parameters(
-    functions: list[MIRFunction], structs: Structs, proven: set[str] | None = None
+    functions: list[MIRFunction],
+    structs: Structs,
+    proven: set[str] | None = None,
+    enums: bool = False,
 ) -> dict[str, set[int]]:
     """The parameters of each function that its callers keep owning.
 
@@ -400,9 +423,11 @@ def borrowed_parameters(
     as checked wrappers of the runtime's readers. Some are the readers themselves.
 
     The function takes a reference of its own to whatever it stores or returns,
-    so the caller can release the argument when it is done with it.
+    so the caller can release the argument when it is done with it. With
+    ``enums`` the result also has the enum parameters that are only read.
     """
     owned = (
+        *((TypeKind.ENUM,) if enums else ()),
         TypeKind.STRING,
         TypeKind.LIST,
         TypeKind.STRUCT,
@@ -422,9 +447,18 @@ def borrowed_parameters(
     proven = {name.lstrip("%") for name in proven or ()}
     arity = {fn.name.lstrip("%"): len(fn.params) for fn in functions}
     borrowed.update({name: set(range(arity.get(name, 1))) for name in proven})
+    targets = {
+        inst.fn_name.lstrip("%")
+        for fn in functions
+        for block in fn.blocks
+        for inst in block.instructions
+        if isinstance(inst, ClosureCreate)
+    }
+    widest = max(arity.values(), default=0)
     changed = True
     while changed:
         changed = False
+        borrowed[_ANY_CLOSURE] = _closure_borrows(targets, borrowed, widest)
         for fn in functions:
             if fn.name.lstrip("%") in proven:
                 continue

@@ -1740,9 +1740,9 @@ class CEmitter:
                 self._w(f"{dest} = *({ct}*)__mn_list_get(&{obj}, {idx});")
         elif obj_kind == TypeKind.MAP:
             ct = self._c_type(inst.dest.ty)
-            self._w(f"{{ void *__map_val = __mn_map_get({obj}, &{idx});")
+            self._w(f"{{ void *__map_val = __mn_map_found(__mn_map_get({obj}, &{idx}));")
             # The map packs its entries, so a value may not be aligned.
-            self._w(f"  if (__map_val) memcpy(&{dest}, __map_val, sizeof({ct})); }}")
+            self._w(f"  memcpy(&{dest}, __map_val, sizeof({ct})); }}")
         elif obj_kind == TypeKind.STRING:
             self._w(f"{dest} = __mn_str_char_at({obj}, {idx});")
         else:
@@ -2048,6 +2048,20 @@ class CEmitter:
             self._w(f"{dest} = __mn_str_chr({args[0]});")
             return
 
+        # Files and standard input
+        _IO_MAP = {
+            "read_line": ("__mn_read_line", 0),
+            "read_file": ("__mn_file_read_or_empty", 1),
+            "file_exists": ("__mn_file_exists", 1),
+            "write_file": ("__mn_file_write", 2),
+            "append_file": ("__mn_file_append", 2),
+        }
+        rt_io, arity = _IO_MAP.get(fn_name, ("", -1))
+        if len(args) == arity:
+            stores = "" if self._c_type(inst.dest.ty) == "void" else f"{dest} = "
+            self._w(f"{stores}{rt_io}({', '.join(args)});")
+            return
+
         # join
         if fn_name == "join" and len(inst.args) >= 2:
             self._w(f"{dest} = __mn_str_join({args[0]}, &{args[1]});")
@@ -2142,6 +2156,10 @@ class CEmitter:
                 return
 
         # --- Map iterators: the runtime hands out the address of each key ---
+        if fn_name in ("__mn_map_del", "__mn_map_contains"):
+            key_type = self._c_type(inst.args[1].ty)
+            self._w(f"{{ {key_type} __key = {args[1]}; {dest} = {fn_name}({args[0]}, &__key); }}")
+            return
         if fn_name == "__mn_map_iter_new":
             self._w(f"{dest} = __mn_map_iter_new({args[0]});")
             return
@@ -2282,7 +2300,9 @@ class CEmitter:
                 val_ct = prop.get(
                     val_name, self._local_types.get(val_name, self._c_type(inst.val.ty))
                 )
-                if val_ct == fn_ret or fn_ret in ("void", "int64_t"):
+                if fn_ret == "void":
+                    self._w("return;")
+                elif val_ct == fn_ret or fn_ret == "int64_t":
                     self._w(f"return {val_name};")
                 elif val_ct in ("int64_t", "double") and fn_ret not in (
                     "int64_t",

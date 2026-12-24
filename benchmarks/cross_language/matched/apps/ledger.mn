@@ -1,0 +1,43 @@
+// Apply transfers to accounts, with replaced entries and rejected transfers.
+
+struct Transfer:
+    source: Int
+    target: Int
+    amount: Int
+
+fn next(seed: Int) -> Int = (seed * 1103515245 + 12345) % 2147483648
+
+fn apply(balances: Map<Int, Int>, item: Transfer) -> Option<Map<Int, Int>>:
+    let mut out: Map<Int, Int> = balances
+    if !out.contains(item.source): return none
+    let left: Int = out[item.source] - item.amount
+    if left < 0 || item.source == item.target: return none
+    out[item.source] = left
+    if out.contains(item.target):
+        out[item.target] = out[item.target] + item.amount
+    else:
+        out[item.target] = item.amount
+    return Some(out)
+
+fn main():
+    let mut balances: Map<Int, Int> = #{}
+    for account in 0..500: balances[account * 7] = 1000
+    let mut seed: Int = 23
+    let mut rejected: Int = 0
+    for _ in 0..200000:
+        seed = next(seed)
+        let source: Int = seed / 128 % 4000
+        seed = next(seed)
+        let target: Int = seed / 128 % 4000
+        let item: Transfer = new Transfer { source: source, target: target, amount: seed % 700 }
+        match apply(balances, item):
+            Some(changed) => balances = changed
+            None => rejected = rejected + 1
+    let mut total: Int = 0
+    let mut digest: Int = 0
+    for account in 0..4000:
+        if balances.contains(account):
+            total = total + balances[account]
+            digest = (digest * 31 + account * balances[account]) % 1000000007
+    print(str(len(balances)) + " accounts, " + str(rejected) + " rejected")
+    print(str(total) + " " + str(digest))

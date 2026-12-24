@@ -37,6 +37,7 @@
 #include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <limits.h>
 #include <stdlib.h>
 #include <string.h>
 #ifndef _WIN32
@@ -49,6 +50,19 @@
 #ifndef _WIN32
 #include <sys/wait.h>
 #endif
+
+/* -----------------------------------------------------------------------
+ * Reference counts
+ * ----------------------------------------------------------------------- */
+
+static inline void mn_refs_add(int64_t *refs) {
+    __atomic_fetch_add(refs, 1, __ATOMIC_RELAXED);
+}
+
+/* Give up one reference. Returns whether it was the last. */
+static inline int mn_refs_drop(int64_t *refs) {
+    return __atomic_fetch_sub(refs, 1, __ATOMIC_ACQ_REL) <= 1;
+}
 
 /* -----------------------------------------------------------------------
  * Memory helpers
@@ -211,7 +225,7 @@ int64_t mn_checked_add(int64_t a, int64_t b) {
  * must come from mn_str_alloc; nothing may pass string data to free(). */
 typedef struct MnStrHeader {
     int64_t refs;
-    int64_t reserved;
+    int64_t capacity; /* bytes after the header, or 0 when not recorded */
 } MnStrHeader;
 
 static char *mn_str_alloc(int64_t bytes) {
@@ -226,7 +240,7 @@ static char *mn_str_alloc_uninit(int64_t bytes) {
     MnStrHeader *header = __mn_realloc(
         NULL, mn_checked_add(bytes, (int64_t)sizeof(MnStrHeader)));
     header->refs = 1;
-    header->reserved = 0;
+    header->capacity = 0;
     return (char *)(header + 1);
 }
 
@@ -240,15 +254,14 @@ static char *mn_str_realloc(char *data, int64_t bytes) {
 static inline void mn_str_release_data(const char *data) {
     MnStrHeader *header = ((MnStrHeader *)data) - 1;
     /* A sole owner needs no read-modify-write. */
-    if (__atomic_load_n(&header->refs, __ATOMIC_ACQUIRE) == 1 ||
-        __atomic_fetch_sub(&header->refs, 1, __ATOMIC_ACQ_REL) == 1) {
+    if (__atomic_load_n(&header->refs, __ATOMIC_ACQUIRE) == 1 || mn_refs_drop(&header->refs)) {
         __mn_free(header);
     }
 }
 
 static inline void mn_str_retain_data(const char *data) {
     MnStrHeader *header = ((MnStrHeader *)data) - 1;
-    __atomic_fetch_add(&header->refs, 1, __ATOMIC_RELAXED);
+    mn_refs_add(&header->refs);
 }
 
 static inline void mn_str_free_value(MnString s) {
@@ -903,7 +916,7 @@ MN_EXPORT MnString __mn_str_concat(MnString a, MnString b) {
     atomic_fetch_add_explicit(&mn_concat_count, 1, memory_order_relaxed);
     atomic_fetch_add_explicit(&mn_concat_bytes, (int64_t)(total + 1), memory_order_relaxed);
 #endif
-    char *buf = mn_str_alloc(total + 1);
+    char *buf = mn_str_alloc_uninit(total + 1);
     if (a.len > 0) memcpy(buf, a_data, (size_t)a.len);
     if (b.len > 0) memcpy(buf + a.len, b_data, (size_t)b.len);
     buf[total] = '\0';
@@ -912,6 +925,35 @@ MN_EXPORT MnString __mn_str_concat(MnString a, MnString b) {
     s.len = (uint64_t)total;
     s.is_heap = 1;
     return s;
+}
+
+MN_EXPORT void __mn_str_append(MnString *s, MnString piece) {
+    if (piece.len == 0) return;
+    int64_t old = (int64_t)s->len;
+    int64_t total = mn_checked_add(old, (int64_t)piece.len);
+    int64_t needed = mn_checked_add(total, 1);
+    MnStrHeader *header = s->is_heap ? ((MnStrHeader *)s->data) - 1 : NULL;
+    if (!header || __atomic_load_n(&header->refs, __ATOMIC_ACQUIRE) != 1) {
+        /* Constant or shared: only this owner sees the change. */
+        MnString joined = __mn_str_concat(*s, piece);
+        mn_str_free_value(*s);
+        *s = joined;
+        return;
+    }
+    char *data = (char *)s->data;
+    if (needed > header->capacity) {
+        /* `piece` can be part of the buffer that moves. */
+        ptrdiff_t inside = piece.data >= data && piece.data <= data + old ? piece.data - data : -1;
+        int64_t room = old > INT64_MAX / 4 ? needed : 2 * old;
+        if (room < needed) room = needed;
+        data = mn_str_realloc(data, room);
+        (((MnStrHeader *)data) - 1)->capacity = room;
+        s->data = data;
+        if (inside >= 0) piece.data = data + inside;
+    }
+    memcpy(data + old, piece.data, (size_t)piece.len);
+    data[total] = '\0';
+    s->len = (uint64_t)total;
 }
 
 /* =======================================================================
@@ -1118,7 +1160,7 @@ static void mn_list_str_push_take(MnList *list, MnString s) {
 
 MN_EXPORT MnList __mn_str_split(MnString s, MnString delim) {
     MnList result = __mn_list_str_new_owned();
-    const char *s_data = mn_untag(s.data);
+    const char *s_data = s.len > 0 ? mn_untag(s.data) : "";
 
     if (delim.len == 0) {
         /* Split into individual characters. */
@@ -1131,7 +1173,9 @@ MN_EXPORT MnList __mn_str_split(MnString s, MnString delim) {
 
     const char *d_data = mn_untag(delim.data);
     int64_t start = 0;
-    for (int64_t i = 0; i <= s.len - delim.len; i++) {
+    /* len is unsigned, so subtract as int64_t: s may be the shorter one. */
+    const int64_t last = (int64_t)s.len - (int64_t)delim.len;
+    for (int64_t i = 0; i <= last; i++) {
         if (memcmp(s_data + i, d_data, (size_t)delim.len) == 0) {
             MnString part = __mn_str_from_parts(s_data + start, i - start);
             mn_list_str_push_take(&result, part);
@@ -1618,7 +1662,7 @@ static char *mn_owned_alloc(int64_t cap, int64_t elem_size, MnElementOps ops) {
 
 static void mn_owned_release(MnList *list) {
     MnOwnedListHeader *header = mn_owned_header(list);
-    if (__atomic_fetch_sub(&header->refs, 1, __ATOMIC_ACQ_REL) == 1) {
+    if (mn_refs_drop(&header->refs)) {
         /* The last handle need not be the longest view. */
         for (int64_t i = 0; i < header->initialized; ++i)
             mn_owned_element_drop(&header->ops, list->data + i * list->elem_size);
@@ -1797,6 +1841,9 @@ static int mn_list_is_managed(MnList *list);
 static _Atomic int64_t cow_shares = 0;
 static _Atomic int64_t cow_fallbacks = 0;
 static _Atomic int64_t cow_detaches = 0;
+/* Statistics only, so losing a count to another thread is fine. */
+#define MN_COUNT(n) atomic_store_explicit( \
+    &(n), atomic_load_explicit(&(n), memory_order_relaxed) + 1, memory_order_relaxed)
 
 /* Detach: if refcount > 1, allocate a private copy of the data.
  * Also handles lists that were zero-initialized (data == NULL). */
@@ -1813,14 +1860,15 @@ static void mn_list_detach(MnList *list) {
     int64_t *rc = mn_list_rc(list);
     if (!rc) return;  /* corrupted magic — treat as sole owner */
     if (__atomic_load_n(rc, __ATOMIC_ACQUIRE) <= 1) return;  /* sole owner, no detach needed */
-    atomic_fetch_add_explicit(&cow_detaches, 1, memory_order_relaxed);
-    /* Shared — make a private copy */
-    __atomic_fetch_sub(rc, 1, __ATOMIC_ACQ_REL);  /* decrement original's refcount */
+    MN_COUNT(cow_detaches);
+    /* Shared: make a private copy. Keep our reference until it is made, or
+     * another thread could free the buffer, or change it as its last owner. */
     int64_t cap = list->cap > 0 ? list->cap : MN_LIST_INITIAL_CAP;
     char *new_data = mn_list_alloc_buf(cap, list->elem_size);
     if (list->len > 0) {
         memcpy(new_data, list->data, (size_t)(list->len * list->elem_size));
     }
+    if (mn_refs_drop(rc)) __mn_free(list->data - MN_LIST_HEADER_SIZE);
     list->data = new_data;
     list->cap = cap;
 }
@@ -2014,10 +2062,7 @@ static void mn_list_grow(MnList *list) {
     if (old_data && old_managed) {
         int64_t *rc = ((int64_t *)old_data) - 2;
         if (rc[0] == MN_COW_MAGIC) {
-            int64_t prev = __atomic_fetch_sub(&rc[1], 1, __ATOMIC_ACQ_REL);
-            if (prev <= 1) {
-                __mn_free(((char *)old_data) - MN_LIST_HEADER_SIZE);
-            }
+            if (mn_refs_drop(&rc[1])) __mn_free(((char *)old_data) - MN_LIST_HEADER_SIZE);
         }
     }
 }
@@ -2146,14 +2191,13 @@ MN_EXPORT void *__mn_box_new(int64_t size, void (*drop)(void *)) {
 }
 
 MN_EXPORT void __mn_box_retain(void *payload) {
-    if (payload)
-        __atomic_fetch_add(&mn_box_header(payload)->refs, 1, __ATOMIC_RELAXED);
+    if (payload) mn_refs_add(&mn_box_header(payload)->refs);
 }
 
 MN_EXPORT void __mn_box_release(void *payload) {
     if (!payload) return;
     MnBoxHeader *box = mn_box_header(payload);
-    if (__atomic_fetch_sub(&box->refs, 1, __ATOMIC_ACQ_REL) != 1) return;
+    if (!mn_refs_drop(&box->refs)) return;
     if (box->drop) box->drop(payload);
     __mn_free(box);
 }
@@ -2579,12 +2623,7 @@ MN_EXPORT void __mn_list_free(MnList *list) {
     }
     if (list->data && list->managed) {
         int64_t *rc = mn_list_rc(list);
-        if (rc) {
-            int64_t prev = __atomic_fetch_sub(rc, 1, __ATOMIC_ACQ_REL);
-            if (prev <= 1) {
-                __mn_free(((char *)list->data) - MN_LIST_HEADER_SIZE);
-            }
-        }
+        if (rc && mn_refs_drop(rc)) __mn_free(((char *)list->data) - MN_LIST_HEADER_SIZE);
         list->data = NULL;
     }
     list->len = 0;
@@ -2620,17 +2659,17 @@ MN_EXPORT void __mn_cow_stats(void) {
 MN_EXPORT void __mn_list_retain(MnList *list) {
     if (!list || !list->data) return;
     if (list->managed == MN_LIST_OWNED) {
-        __atomic_fetch_add(&mn_owned_header(list)->refs, 1, __ATOMIC_RELAXED);
+        mn_refs_add(&mn_owned_header(list)->refs);
         return;
     }
     int64_t *rc = mn_list_rc(list);
-    if (rc) __atomic_fetch_add(rc, 1, __ATOMIC_RELAXED);
+    if (rc) mn_refs_add(rc);
 }
 
 MN_EXPORT MnList __mn_list_clone(MnList *src) {
     if (src->managed == MN_LIST_OWNED) {
         MnList copy = *src;
-        __atomic_fetch_add(&mn_owned_header(src)->refs, 1, __ATOMIC_RELAXED);
+        mn_refs_add(&mn_owned_header(src)->refs);
         return copy;
     }
 #ifdef MN_PROFILE_MEM
@@ -2645,24 +2684,24 @@ MN_EXPORT MnList __mn_list_clone(MnList *src) {
     /* Validate ALL fields before touching data. Uninitialised struct fields
      * from lambda/recursive state passing can have garbage in every field. */
     if (!src->data || src->elem_size <= 0 || src->elem_size > 65536
-        || src->cap <= 0 || src->cap > 100000000
+        || src->cap <= 0 || src->cap > INT64_MAX / src->elem_size
         || src->len < 0 || src->len > src->cap) {
         /* Garbage or empty — just copy the raw header */
         dst.cap = src->cap;
         dst.data = src->data;
         dst.managed = src->managed;
-        atomic_fetch_add_explicit(&cow_fallbacks, 1, memory_order_relaxed);
+        MN_COUNT(cow_fallbacks);
         return dst;
     }
     if (mn_list_has_magic(src)) {
         int64_t *rc = mn_list_rc(src);
         int64_t rc_val = rc ? __atomic_load_n(rc, __ATOMIC_ACQUIRE) : 0;
-        if (rc && rc_val > 0 && rc_val < 10000000) {
+        if (rc && rc_val > 0) {
             dst.cap = src->cap;
             dst.data = src->data;
             dst.managed = 1;
-            __atomic_fetch_add(rc, 1, __ATOMIC_RELAXED);
-            atomic_fetch_add_explicit(&cow_shares, 1, memory_order_relaxed);
+            mn_refs_add(rc);
+            MN_COUNT(cow_shares);
             return dst;
         }
     }
@@ -2676,7 +2715,7 @@ MN_EXPORT MnList __mn_list_clone(MnList *src) {
             dst.cap = src->cap;
             dst.data = src->data;
             dst.managed = src->managed;
-            atomic_fetch_add_explicit(&cow_fallbacks, 1, memory_order_relaxed);
+            MN_COUNT(cow_fallbacks);
             return dst;
         }
         dst.cap = src->cap;
@@ -2686,7 +2725,7 @@ MN_EXPORT MnList __mn_list_clone(MnList *src) {
             memcpy(dst.data, src->data, (size_t)(src->len * src->elem_size));
         }
     }
-    atomic_fetch_add_explicit(&cow_fallbacks, 1, memory_order_relaxed);
+    MN_COUNT(cow_fallbacks);
     return dst;
 }
 
@@ -3387,6 +3426,40 @@ static int mn_build_cache_copy(const char *src, const char *dst) {
     return ok;
 }
 
+MN_EXPORT MnString __mn_tool_identity(MnString program) {
+#ifndef __linux__
+    (void)program;
+    return __mn_str_empty();
+#else
+    char *name = mn_to_cstr(program);
+    char candidate[4096], real[PATH_MAX], text[PATH_MAX + 96];
+    int64_t written = 0;
+    /* A name with a slash is a path; PATH has the directories of others. */
+    const char *dirs = strchr(name, '/') ? "" : getenv("PATH");
+    while (dirs && !written) {
+        const char *end = strchr(dirs, ':');
+        int size = (int)(end ? (size_t)(end - dirs) : strlen(dirs));
+        int n = snprintf(candidate, sizeof(candidate), "%.*s%s%s", size, dirs,
+                         size ? "/" : "", name);
+        struct stat info;
+        if (n > 0 && n < (int)sizeof(candidate) && access(candidate, X_OK) == 0 &&
+            realpath(candidate, real) && stat(real, &info) == 0 && S_ISREG(info.st_mode)) {
+            char magic[4] = {0};
+            FILE *file = fopen(real, "rb");
+            size_t got = file ? fread(magic, 1, 4, file) : 0;
+            if (file) fclose(file);
+            if (got != 4 || memcmp(magic, "\177ELF", 4) != 0) break;
+            written = snprintf(text, sizeof(text), "%s\n%lld %lld.%09ld %lld\n", real,
+                               (long long)info.st_size, (long long)info.st_mtim.tv_sec,
+                               info.st_mtim.tv_nsec, (long long)info.st_ino);
+        }
+        dirs = end ? end + 1 : NULL;
+    }
+    __mn_free(name);
+    return written > 0 ? __mn_str_from_parts(text, written) : __mn_str_empty();
+#endif
+}
+
 MN_EXPORT int64_t __mn_build_cache_lookup(MnString key, MnString output) {
     char base[96], lock[104], meta[104], object[104];
     mn_build_cache_paths(key, base, lock);
@@ -4026,6 +4099,15 @@ MN_EXPORT void *__mn_map_get(MnMap *map, const void *key) {
     }
 }
 
+MN_EXPORT void *__mn_map_found(void *value) {
+    if (!value) {
+        fputs("mapanare panic: map key not found\n", stderr);
+        fflush(stdout);
+        exit(1);
+    }
+    return value;
+}
+
 MN_EXPORT int64_t __mn_map_del(MnMap *map, const void *key) {
     if (map->owned) {
         char *entry = mn_owned_map_find(map, key, NULL);
@@ -4147,7 +4229,7 @@ MN_EXPORT MnList __mn_map_keys(MnMap *map) {
 }
 
 MN_EXPORT MnMap *__mn_map_retain(MnMap *map) {
-    if (map) __atomic_fetch_add(&map->refs, 1, __ATOMIC_RELAXED);
+    if (map) mn_refs_add(&map->refs);
     return map;
 }
 
@@ -4180,7 +4262,7 @@ static void mn_map_destroy(MnMap *map) {
 }
 
 MN_EXPORT void __mn_map_free(MnMap *map) {
-    if (!map || __atomic_sub_fetch(&map->refs, 1, __ATOMIC_ACQ_REL) != 0) return;
+    if (!map || !mn_refs_drop(&map->refs)) return;
     mn_map_destroy(map);
 }
 
@@ -5664,6 +5746,8 @@ static int mn_ib_opener_needs_comma(const char *body, int64_t n) {
     if (mn_ib_starts_with(body, n, "struct ")) return 1;
     if (mn_ib_starts_with(body, n, "enum "))   return 1;
     if (mn_ib_starts_with(body, n, "match "))  return 1;
+    if (mn_ib_starts_with(body, n, "pub struct ")) return 1;
+    if (mn_ib_starts_with(body, n, "pub enum "))   return 1;
     /* A match may also be a value: `let n = match o:`. */
     int in_str = 0;
     int64_t word = 0, before = 0, before_len = -1;

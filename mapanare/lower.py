@@ -176,7 +176,13 @@ from mapanare.mir import (
     operands,
     successors,
 )
-from mapanare.types import TypeInfo, TypeKind, kind_from_name, program_function_name
+from mapanare.types import (
+    BUILTIN_FUNCTIONS,
+    TypeInfo,
+    TypeKind,
+    kind_from_name,
+    program_function_name,
+)
 
 # ---------------------------------------------------------------------------
 # Operator mapping from AST strings to MIR enums
@@ -213,6 +219,32 @@ _STREAM_OP_MAP: dict[str, StreamOpKind] = {
 }
 
 _ARITH_TRAIT_MAP: dict[str, str] = {"+": "add", "-": "sub", "*": "mul", "/": "div"}
+
+
+# Map methods that take a key, with their runtime function and result.
+_MAP_KEY_METHODS = {
+    "contains": ("__mn_map_contains", mir_bool()),
+    "contains_key": ("__mn_map_contains", mir_bool()),
+    "delete": ("__mn_map_del", mir_int()),
+    "remove": ("__mn_map_del", mir_int()),
+}
+
+_FIXED_RESULTS = {
+    TypeKind.INT,
+    TypeKind.FLOAT,
+    TypeKind.BOOL,
+    TypeKind.CHAR,
+    TypeKind.STRING,
+    TypeKind.VOID,
+}
+
+
+def _builtin_result(name: str) -> MIRType:
+    """The type a builtin always returns, or unknown when it depends on the call."""
+    info = BUILTIN_FUNCTIONS.get(name)
+    if info is None or info.kind not in _FIXED_RESULTS:
+        return mir_unknown()
+    return MIRType(info)
 
 
 def _ast_span_to_mir(node: ASTNode | None) -> SourceSpan | None:
@@ -820,26 +852,9 @@ class MIRLowerer:
         """Collect identifiers in a lambda body that reference enclosing scope variables.
 
         Returns a deduplicated list of variable names that are free in the body
-        (i.e., not lambda parameters, not builtins, not struct/enum names, and
+        (i.e., not lambda parameters, not struct/enum names, and
         defined in the current scope).
         """
-        from mapanare.types import BUILTIN_FUNCTIONS
-
-        builtin_names = set(BUILTIN_FUNCTIONS.keys()) | {
-            "println",
-            "print",
-            "len",
-            "str",
-            "int",
-            "float",
-            "Some",
-            "Ok",
-            "Err",
-            "signal",
-            "stream",
-            "computed",
-            "block_on",
-        }
         struct_names = set(self._struct_fields.keys())
         enum_names = set(self._enum_variants.keys())
         # All enum variant names as well
@@ -857,7 +872,6 @@ class MIRLowerer:
                 name = node.name
                 if (
                     name not in param_names
-                    and name not in builtin_names
                     and name not in struct_names
                     and name not in enum_names
                     and name not in variant_names
@@ -880,7 +894,6 @@ class MIRLowerer:
                         nm = n.name
                         if (
                             nm not in inner_params
-                            and nm not in builtin_names
                             and nm not in struct_names
                             and nm not in enum_names
                             and nm not in variant_names
@@ -1274,7 +1287,7 @@ class MIRLowerer:
                 self._emit(Return(val=last_val))
             elif ret_type.kind != TypeKind.VOID and last_val is not None:
                 # Implicit return: last expression in a typed function
-                self._emit(Return(val=last_val))
+                self._emit(Return(val=self._as_declared(last_val, ret_type)))
             elif ret_type.kind == TypeKind.VOID:
                 self._emit(Return())
             else:
@@ -1858,6 +1871,8 @@ class MIRLowerer:
                 val = Value(name=val.name, ty=declared)
             elif val.ty.kind in (TypeKind.OPTION, TypeKind.RESULT):
                 val = self._as_declared(val, declared)
+            elif isinstance(let.value, ListLiteral) and declared.kind == TypeKind.LIST:
+                self._patch_wrap_inst(val, declared)
         # Create a named copy for readability
         self._lambda_vars.pop(let.name, None)
         self._closure_vars.discard(let.name)
@@ -2107,7 +2122,10 @@ class MIRLowerer:
         """Lower a return statement."""
         if ret.value is not None:
             val = self._lower_expr(ret.value)
-            self._emit(Return(val=val))
+            if self._fn is not None:
+                val = self._as_declared(val, self._fn.return_type)
+            # `(x) => print(x)` has a body but no value.
+            self._emit(Return() if val.ty.kind == TypeKind.VOID else Return(val=val))
         else:
             self._emit(Return())
 
@@ -2560,6 +2578,8 @@ class MIRLowerer:
                 dest = self._make_value(ty=enum_ty)
                 self._emit(EnumInit(dest=dest, enum_type=enum_ty, variant=expr.name, payload=[]))
                 return dest
+        if expr.name in self._program_fns:
+            return self._lower_function_value(expr.name)
         # Unknown variable — emit a placeholder
         dest = self._make_value(prefix=expr.name)
         self._emit(Const(dest=dest, ty=mir_unknown(), value=None))
@@ -2649,6 +2669,15 @@ class MIRLowerer:
         # Tensor broadcast dispatch (v4.44.0)
         if lhs.ty.kind == TypeKind.TENSOR or rhs.ty.kind == TypeKind.TENSOR:
             return self._lower_tensor_binop(expr.op, lhs, rhs)
+
+        scalar = (TypeKind.INT, TypeKind.FLOAT, TypeKind.BOOL, TypeKind.STRING)
+        kinds = (lhs.ty.kind, rhs.ty.kind)
+        if kinds[0] != kinds[1] and kinds[0] in scalar and kinds[1] in scalar:
+            names = " and ".join(kind.name.capitalize() for kind in kinds)
+            raise ValueError(
+                f"line {expr.span.line}: '{expr.op}' needs two values of the same type,"
+                f" not {names}; convert one with int(), float() or str()"
+            )
 
         op = _BINOP_MAP.get(expr.op)
         if op is None:
@@ -2921,7 +2950,7 @@ class MIRLowerer:
         if isinstance(expr.callee, Identifier):
             _call_ret_ty = self._fn_return_types.get(
                 expr.callee.name,
-                _BUILTIN_RET.get(expr.callee.name, mir_unknown()),
+                _BUILTIN_RET.get(expr.callee.name, _builtin_result(expr.callee.name)),
             )
         elif isinstance(expr.callee, NamespaceAccessExpr):
             _ns = expr.callee.namespace
@@ -4441,9 +4470,10 @@ class MIRLowerer:
             self._emit(Call(dest=dest, fn_name="__mn_agent_halt", args=[obj]))
             return dest
 
-        if obj.ty.kind == TypeKind.MAP and expr.method == "remove" and len(args) == 1:
-            dest = self._make_value(ty=mir_int())
-            self._emit(Call(dest=dest, fn_name="__mn_map_del", args=[obj, args[0]]))
+        map_call = _MAP_KEY_METHODS.get(expr.method)
+        if obj.ty.kind == TypeKind.MAP and map_call is not None and len(args) == 1:
+            dest = self._make_value(ty=map_call[1])
+            self._emit(Call(dest=dest, fn_name=map_call[0], args=[obj, args[0]]))
             return dest
 
         # Check if this is a signal .value access
@@ -4493,6 +4523,8 @@ class MIRLowerer:
             # This avoids SSA aliasing issues in C where the dest might be
             # referenced before the push branch executes
             dest = Value(name=obj.name, ty=obj.ty)
+            if obj.ty.type_info.args:
+                args[0] = self._as_declared(args[0], MIRType(obj.ty.type_info.args[0]))
             self._emit(ListPush(dest=dest, list_val=obj, element=args[0]))
             # v5.4.4 — list.push copies the element into the list buffer;
             # the list owns it now. Drop glue must skip the caller's slot.
@@ -5032,6 +5064,22 @@ class MIRLowerer:
         )
         return dest
 
+    def _lower_function_value(self, name: str) -> Value:
+        """Lower a function used as a value: `apply(double, 3)`."""
+        params = self._fn_param_types.get(name)
+        if params is None:
+            raise ValueError(
+                f"passing the imported function '{name}' as a value is not supported by "
+                "the Python compiler; pass a lambda that calls it"
+            )
+        names = [f"a{i}" for i in range(len(params))]
+        call = CallExpr(callee=Identifier(name=name), args=[Identifier(name=n) for n in names])
+        result = self._fn_return_types.get(name, mir_void())
+        self._lambda_type = TypeInfo(
+            kind=TypeKind.FN, args=[*(p.type_info for p in params), result.type_info]
+        )
+        return self._lower_lambda(LambdaExpr(params=[Param(name=n) for n in names], body=call))
+
     def _lower_comprehension(self, expr: Comprehension) -> Value:
         """Lower a list/map comprehension by synthesizing the equivalent
         let + nested-for + push (or insert) AST and recursing through the
@@ -5196,7 +5244,7 @@ class MIRLowerer:
 
         # Error path: return the error
         self._set_block(err_block)
-        self._emit(Return(val=val))
+        self._emit(Return(val=self._as_returned_error(val)))
 
         # Ok path: unwrap — infer inner type from Option/Result
         self._set_block(ok_block)
@@ -5208,6 +5256,25 @@ class MIRLowerer:
             unwrap_ty = MIRType(val_args[0])  # Ok type
         dest = self._make_value(ty=unwrap_ty)
         self._emit(Unwrap(dest=dest, val=val))
+        return dest
+
+    def _as_returned_error(self, val: Value) -> Value:
+        """The None or Err in ``val`` as the type that the function returns."""
+        assert self._fn is not None
+        want = self._fn.return_type
+        same = want.type_info.args == val.ty.type_info.args
+        if want.kind != val.ty.kind or same or not self._says_all(want):
+            return val
+        dest = self._make_value(ty=want)
+        if want.kind == TypeKind.OPTION:
+            self._emit(WrapNone(dest=dest, ty=want))
+            return dest
+        if want.kind != TypeKind.RESULT or len(val.ty.type_info.args) < 2:
+            return val
+        error = self._make_value(ty=MIRType(val.ty.type_info.args[1]))
+        self._emit(EnumPayload(dest=error, enum_val=val, variant="Err", payload_idx=0))
+        self._emit(WrapErr(dest=dest, val=error))
+        self._emit(Move(value=error))
         return dest
 
     def _lower_list(self, expr: ListLiteral, expected_elem_type: MIRType | None = None) -> Value:
@@ -5309,6 +5376,8 @@ class MIRLowerer:
         if not param_types:
             return
         for ptype, arg_val in zip(param_types, args):
+            if ptype.kind == TypeKind.MAP:
+                arg_val.ty = self._as_declared(arg_val, ptype).ty
             arg_kind = arg_val.ty.type_info.kind
             param_kind = ptype.kind
             # Patch bare Option args: Option() → Option<T> from param
@@ -5339,15 +5408,29 @@ class MIRLowerer:
                 self._patch_listinit_for_value(arg_val, ptype.type_info.args[0])
 
     def _patch_wrap_inst(self, val: Value, new_ty: MIRType) -> None:
-        """Update the WrapNone/WrapSome instruction that produced val."""
+        """Update the instruction that made a None, Some, Ok, Err, [] or #{}."""
         target_name = val.name
         for bb in self._fn.blocks if self._fn else []:
             for inst in bb.instructions:
                 wraps = (WrapNone, WrapSome, WrapOk, WrapErr)
                 if isinstance(inst, wraps) and inst.dest.name == target_name:
                     inst.dest = Value(name=target_name, ty=new_ty)
-                    if isinstance(inst, WrapNone) and hasattr(inst, "ty"):
+                    if isinstance(inst, WrapNone):
                         inst.ty = new_ty
+                    elif new_ty.type_info.args:
+                        held = new_ty.type_info.args[isinstance(inst, WrapErr)]
+                        inst.val = self._as_declared(inst.val, MIRType(type_info=held))
+                    return
+                args = [MIRType(type_info=a) for a in new_ty.type_info.args]
+                if isinstance(inst, ListInit) and inst.dest.name == target_name:
+                    if not inst.elements or args[0].kind in (TypeKind.OPTION, TypeKind.RESULT):
+                        inst.dest, inst.elem_type = Value(name=target_name, ty=new_ty), args[0]
+                        inst.elements = [self._as_declared(v, args[0]) for v in inst.elements]
+                    return
+                if isinstance(inst, MapInit) and inst.dest.name == target_name:
+                    if not inst.pairs:
+                        inst.dest = Value(name=target_name, ty=new_ty)
+                        inst.key_type, inst.val_type = args
                     return
 
     def _patch_listinit_for_value(self, val: Value, elem_type_info: TypeInfo) -> None:
@@ -5393,7 +5476,16 @@ class MIRLowerer:
 
     def _lower_construct(self, expr: ConstructExpr) -> Value:
         """Lower struct construction: `Point { x: 1.0, y: 2.0 }`."""
-        fields = [(f.name, self._lower_expr(f.value)) for f in expr.fields]
+        plain_ty = MIRType(TypeInfo(kind=TypeKind.STRUCT, name=expr.name))
+        fields = [
+            (
+                f.name,
+                self._as_declared(
+                    self._lower_expr(f.value), self._infer_field_type(plain_ty, f.name)
+                ),
+            )
+            for f in expr.fields
+        ]
         field_vals = [v for _, v in fields]
 
         # Monomorphize generic struct if needed
@@ -5940,7 +6032,7 @@ class MIRLowerer:
         return result
 
     def _as_declared(self, val: Value, declared: MIRType) -> Value:
-        """Give a value like None or Ok(1) the full type of where it goes."""
+        """Give a value like None, Ok(1) or [] the full type of where it goes."""
         known = self._says_all(val.ty) and (id(self._fn), val.name) not in self._guessed
         if declared.kind != val.ty.kind or known or not self._says_all(declared):
             return val

@@ -520,7 +520,7 @@ fn get_fn_attrs(name: String) -> String:
     if name == "mn_arena_create": return " nounwind willreturn"
     if name == "mn_arena_alloc": return " nounwind willreturn"
     if name == "free": return " nounwind willreturn"
-    if name == "__mn_list_free" || name == "__mn_list_drop": return " nounwind willreturn"
+    if name == "__mn_list_free" || name == "__mn_drop_many_lists" || name == "__mn_list_drop": return " nounwind willreturn"
     if name == "__mn_map_free_deep": return " nounwind willreturn"
     if name == "__mn_range_free": return " nounwind willreturn"
     if name == "mn_arena_destroy": return " nounwind willreturn"
@@ -645,6 +645,7 @@ fn declare_all_runtime(st: EmitState) -> EmitState:
     s = declare_runtime_fn(s, "__mn_sb_append", "void", "ptr, " + llvm_string())
     s = declare_runtime_fn(s, "__mn_sb_finish", llvm_string(), "ptr")
     s = declare_runtime_fn(s, "__mn_str_concat", llvm_string(), llvm_string() + ", " + llvm_string())
+    s = declare_runtime_fn(s, "__mn_str_append", "void", "ptr, " + llvm_string())
     s = declare_runtime_fn(s, "__mn_str_eq", llvm_int(), llvm_string() + ", " + llvm_string())
     s = declare_runtime_fn(s, "__mn_str_cmp", llvm_int(), llvm_string() + ", " + llvm_string())
     s = declare_runtime_fn(s, "__mn_str_len", llvm_int(), llvm_string())
@@ -670,6 +671,7 @@ fn declare_all_runtime(st: EmitState) -> EmitState:
     s = declare_runtime_fn(s, "__mn_str_join", llvm_string(), llvm_string() + ", ptr")
 
     s = declare_runtime_fn(s, "__mn_list_free", "void", "ptr")
+    s = declare_runtime_fn(s, "__mn_drop_many_lists", "void", "ptr, i64")
     s = declare_runtime_fn(s, "__mn_list_drop", "void", "ptr")
     s = declare_runtime_fn(s, "free", "void", "ptr")
 
@@ -916,6 +918,11 @@ fn register_mir_struct(st: EmitState, info: StructInfo) -> EmitState:
     if len(fields) == 0: fields.push("i8")
     return emit_line(st, "%struct." + info.name + " = type { " + join(", ", fields) + " }")
 
+fn function_symbol(st: EmitState, name: String) -> String:
+    let fi: Int = find_name(st.mods[0].types.fns, name)
+    if fi >= 0: return st.mods[0].types.fn_symbols[fi]
+    return name
+
 fn is_already_declared(st: EmitState, name: String) -> Bool:
     let needle: String = "@" + name + "("
     for i in 0..len(st.lines):
@@ -965,7 +972,7 @@ fn emit_const(st: EmitState, dest: Value, ty: MIRType, val: String) -> EmitState
         return emit_line(st, "  " + dn + " = add i1 0, 0")
     if ty.kind == TK_INT(): return emit_line(st, "  " + dn + " = add i64 0, " + val)
     if ty.kind == TK_FLOAT(): return emit_line(st, "  " + dn + " = fadd double -0.0, " + float_literal(val))
-    if ty.kind == TK_FN(): return emit_line(st, "  " + dn + " = getelementptr i8, ptr @" + val + ", i64 0")
+    if ty.kind == TK_FN(): return emit_line(st, "  " + dn + " = getelementptr i8, ptr @" + function_symbol(st, val) + ", i64 0")
     return emit_empty(st, dest)
 
 // The zero value: empty string, list or map handle, None, zeroed struct.
@@ -1906,8 +1913,10 @@ fn emit_mir_call(st: EmitState, dest: Value, fn_name: String, args: List<Value>)
         if len(params) != len(args):
             fail_in(st, "function " + fn_name + " expects " + toString(len(params)) + " arguments, got " + toString(len(args)))
             return st
-        return emit_user_call(st, dest, fn_name, args, params, st.mods[0].types.fn_rets[fi])
+        return emit_user_call(st, dest, st.mods[0].types.fn_symbols[fi], args, params, st.mods[0].types.fn_rets[fi])
     if fn_name == "push":
+        if value_type(st, args[0]).kind == TK_STRING():
+            return emit_rt_call_void(st, "__mn_str_append", ["ptr", value_addr(st, args[0]), llvm_string(), scalar_text(args[1])])
         if value_type(st, args[0]).kind != TK_LIST():
             fail_in(st, "push needs a list, got " + tk_name(value_type(st, args[0]).kind))
             return st
@@ -2427,7 +2436,7 @@ fn emit_mir_function(st: EmitState, f: MIRFunction) -> EmitState:
 
     if is_async:
         s = emit_coro_end(s, f)
-        return close_function(s, "define ptr @" + f.name + "(" + join(", ", params) + ") nounwind presplitcoroutine {", "coro.entry", before)
+        return close_function(s, "define ptr @" + function_symbol(s, f.name) + "(" + join(", ", params) + ") nounwind presplitcoroutine {", "coro.entry", before)
     if has_exit_block(s):
         s = emit_line(s, "fn.exit:")
         s = emit_owner_releases(s)
@@ -2435,7 +2444,7 @@ fn emit_mir_function(st: EmitState, f: MIRFunction) -> EmitState:
             s = emit_slot(s, "%ret.slot", et)
             s = emit_line(s, llvm_load("%ret.val", et, "%ret.slot"))
         s = emit_exit(s, et, "%ret.val")
-    return close_function(s, "define " + et + " @" + f.name + "(" + join(", ", params) + ") nounwind {", "fn.entry", before)
+    return close_function(s, "define " + et + " @" + function_symbol(s, f.name) + "(" + join(", ", params) + ") nounwind {", "fn.entry", before)
 
 // ---------------------------------------------------------------------------
 // Generated helper functions
@@ -2595,11 +2604,20 @@ fn emit_share_parts(st: EmitState, ty: MIRType, keep: Bool) -> EmitState:
     else:
         return emit_share_at(st, ty, "%at", keep)
     let mut s: EmitState = st
-    for i in 0..len(parts):
+    let mut i: Int = 0
+    while i < len(parts):
+        let mut lists: Int = 0
+        while i + lists < len(parts) && parts[i + lists].kind == TK_LIST(): lists = lists + 1
+        let part: String = "%part" + toString(i)
         if is_managed(s, parts[i]):
-            let part: String = "%part" + toString(i)
             s = emit_line(s, "  " + part + " = getelementptr inbounds " + lt + ", ptr %at, " + prefix + toString(i))
-            s = emit_share_at(s, parts[i], part, keep)
+        if lists >= 4 && !keep:
+            // Fields of one type have no gap between them.
+            s = emit_line(s, "  call void @__mn_drop_many_lists(ptr " + part + ", i64 " + toString(lists) + ")")
+            i = i + lists
+        else:
+            if is_managed(s, parts[i]): s = emit_share_at(s, parts[i], part, keep)
+            i = i + 1
     return s
 
 fn emit_helper(st: EmitState, op: String, key: String, ty: MIRType) -> EmitState:

@@ -635,6 +635,8 @@ class SemanticChecker:
                 ret = _str_method_types.get(expr.method)
                 if ret is not None:
                     return ret
+            if obj_type.kind == TypeKind.MAP and expr.method in ("contains", "contains_key"):
+                return BOOL_TYPE
             # v5.45.0 Ts.2.B + Ts.3.B — tensor methods that return Tensor.
             # Without this rule the result type is UNKNOWN, which makes
             # multi-index writes (`v[i, j] = val`) on a `.view()` result
@@ -744,6 +746,8 @@ class SemanticChecker:
                 return obj_type.args[0]
             if obj_type.kind == TypeKind.MAP and len(obj_type.args) >= 2:
                 return obj_type.args[1]
+            if obj_type.kind == TypeKind.STRING:
+                return STRING_TYPE
             return UNKNOWN_TYPE
         if isinstance(expr, PipeExpr):
             return self._check_pipe_expr(expr)

@@ -755,9 +755,11 @@ def compile_multi_module_mir(
         dep_renames[filepath] = (fn_map, type_map)
         dep_mirs.append(dep_mir)
 
-        # Also record mangled names for completeness
+        # Types that come from another module carry the mangled names.
         for fn in dep_mir.functions:
             cross_dep_ret_types[fn.name] = fn.return_type
+        cross_dep_struct_defs.update(dep_mir.structs)
+        cross_dep_enum_defs.update(dep_mir.enums)
 
     # 3.5. Resolve cross-dependency references (cross-module calls + enum variants)
     resolve_cross_dep_references(dep_mirs, dep_renames, deps, resolver)

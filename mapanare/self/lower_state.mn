@@ -48,6 +48,9 @@ struct LowerState:
     // ExitReason::TransportLost). Empty string = no hint. Cleared
     // after lowering the let value.
     expected_enum_name: String
+    // The type that the value of the `if`, `match` or block that is lowered
+    // next has to have. Whatever reads it also clears it.
+    expected: MIRType
     fn_names: NameIndex
     // Aliases of the module that the current function was written in.
     aliases: List<Alias>
@@ -71,7 +74,7 @@ fn new_lower_state(module_name: String) -> LowerState:
     let generic_enums: List<EnumDefData> = []
     let no_names: List<String> = []
     let fn_sigs: List<FnSig> = []
-    return new LowerState { module: module, current_fn: none, current_block_idx: 0, tmp_counter: 0, block_counter: 0, vars: vars, scope_stack: scope_stack, impl_methods: impl_methods, struct_fields: struct_fields, enum_variants: enum_variants, lambda_vars: lambda_vars, fn_blocks: fn_blocks, generic_fns: generic_fns, generic_structs: generic_structs, generic_enums: generic_enums, loop_header_label: "", loop_exit_label: "", comp_type_hint: none, struct_update_counter: 0, chain_compare_counter: 0, expected_enum_name: "", fn_names: build_name_index(no_names), aliases: [], fn_sigs: fn_sigs, current_fn_ret: mir_void() }
+    return new LowerState { module: module, current_fn: none, current_block_idx: 0, tmp_counter: 0, block_counter: 0, vars: vars, scope_stack: scope_stack, impl_methods: impl_methods, struct_fields: struct_fields, enum_variants: enum_variants, lambda_vars: lambda_vars, fn_blocks: fn_blocks, generic_fns: generic_fns, generic_structs: generic_structs, generic_enums: generic_enums, loop_header_label: "", loop_exit_label: "", comp_type_hint: none, struct_update_counter: 0, chain_compare_counter: 0, expected_enum_name: "", expected: mir_unknown(), fn_names: build_name_index(no_names), aliases: [], fn_sigs: fn_sigs, current_fn_ret: mir_void() }
 
 // Lower result: value + updated state
 struct LowerResult:

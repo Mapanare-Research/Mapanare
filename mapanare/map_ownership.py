@@ -25,6 +25,15 @@ from mapanare.mir import (
 )
 from mapanare.types import TypeKind
 
+# Built-in functions that take a map and do not keep it.
+_MAP_READERS = {
+    "len",
+    "__mn_map_contains",
+    "__mn_map_del",
+    "__mn_map_iter_new",
+    "__mn_map_keys",
+}
+
 
 def owned_map_factories(functions: list[MIRFunction]) -> set[str]:
     """Find factories whose every returned map has a fresh allocation origin."""
@@ -76,7 +85,7 @@ def owned_map_factories(functions: list[MIRFunction]) -> set[str]:
                             returns.append(inst.val)
                     # Unknown map consumers may capture a local allocation.
                     if isinstance(inst, Call) and any(a.ty.kind == TypeKind.MAP for a in inst.args):
-                        if inst.fn_name not in ("len", "__mn_map_iter_new"):
+                        if inst.fn_name not in _MAP_READERS:
                             unsafe = True
 
             parameters = {param.name for param in fn.params}

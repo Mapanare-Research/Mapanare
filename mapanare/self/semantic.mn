@@ -312,6 +312,14 @@ fn scope_lookup(scope: Scope, name: String) -> Option<Symbol>:
         i = i - 1
     return none
 
+// Whether the program defines `name`, even if this module did not import it.
+fn is_defined(scope: Scope, name: String) -> Bool:
+    for i in 0..len(scope.symbols):
+        if scope.symbols[i].name == name && scope.symbols[i].kind != "hidden": return true
+    match scope.parent:
+        Some(parent) => return is_defined(parent, name)
+        _ => return false
+
 fn scope_lookup_local(scope: Scope, name: String) -> Option<Symbol>:
     // Only search the current scope (no parent walk).
     let mut i: Int = len(scope.symbols) - 1
@@ -684,7 +692,7 @@ fn infer_expr(st: SemState, expr: Expr) -> InferResult:
     if ek == "namespace_access":
         let owner: String = expr_ns_name(expr)
         if member_index(members_of(st, owner), expr_ns_member(expr)) >= 0: return new_infer_result(make_type(owner), st)
-        return new_infer_result(unknown_type(), st)
+        return new_infer_result(unknown_type(), check_module(st, owner, expr_ns_member(expr)))
 
     if ek == "index":
         let obj_r_idx: InferResult = infer_expr(st, expr_index_obj(expr))
@@ -698,6 +706,7 @@ fn infer_expr(st: SemState, expr: Expr) -> InferResult:
             if len(obj_r_idx.type_info.args) > 0:
                 let elem_ti: TypeInfo = obj_r_idx.type_info.args[0]
                 return new_infer_result(elem_ti, idx_r.st)
+        if obj_r_idx.type_info.name == "String": return new_infer_result(make_type("String"), idx_r.st)
         return new_infer_result(unknown_type(), idx_r.st)
 
     // v5.6.1 Sh.6 Phase 2 — multi-dim tensor indexing `a[i, j]`. Walk the
@@ -927,6 +936,8 @@ fn infer_expr(st: SemState, expr: Expr) -> InferResult:
 // Binary operators
 // ---------------------------------------------------------------------------
 
+fn is_scalar_name(name: String) -> Bool = name == "Int" || name == "Float" || name == "Bool" || name == "String"
+
 fn check_binary_expr(st: SemState, left: Expr, op: String, right: Expr) -> InferResult:
     let lr: InferResult = infer_expr(st, left)
     let rr: InferResult = infer_expr(lr.st, right)
@@ -936,6 +947,8 @@ fn check_binary_expr(st: SemState, left: Expr, op: String, right: Expr) -> Infer
     // v4.53.0: cascade suppression — ERROR on either side propagates
     if lt == "<error>": return new_infer_result(error_type(), st2)
     if rt == "<error>": return new_infer_result(error_type(), st2)
+    if op != "&&" && op != "||" && lt != rt && is_scalar_name(lt) && is_scalar_name(rt):
+        return new_infer_result(error_type(), add_error_here(st2, "Operator '" + op + "' not supported for types " + lt + " and " + rt + "; convert one with int(), float() or str()"))
 
     // Arithmetic operators
     if op == "+": return check_arithmetic_binary(st2, lt, rt, op, lr.type_info, rr.type_info)
@@ -1103,14 +1116,26 @@ fn substitute_sem_type(t: TypeInfo, params: List<TypeInfo>, concrete: List<TypeI
         _ => {}
     return result
 
+// `owner::member`, where `owner` is not a type, needs an import of `owner`.
+fn check_module(st: SemState, owner: String, member: String) -> SemState:
+    if is_defined(st.scope, owner + "::"):
+        if is_defined(st.scope, owner + "::" + member): return st
+        return add_error_here(st, "module '" + owner + "' has no public '" + member + "'")
+    let first: Int = owner.byte_at(0)
+    if first < 97 || first > 122 || is_defined(st.scope, owner): return st
+    return add_error_here(st, "Unknown module '" + owner + "'")
+
 fn check_type_applied_call(st: SemState, applied: Expr, args: List<Expr>) -> InferResult:
     let callee: Expr = expr_type_apply_callee(applied)
     let mut name: String = expr_ident_name(callee)
     if expr_kind(callee) == "namespace_access":
         name = expr_ns_member(callee)
+        let builtin: Bool = name == "from_json" || name == "decode_to"
         match scope_lookup(st.scope, expr_ns_name(callee) + "::" + name):
             Some(_) => name = expr_ns_name(callee) + "::" + name
-            _ => {}
+            _ =>:
+                let checked: SemState = check_module(st, expr_ns_name(callee), name)
+                if !builtin && len(checked.errors) > len(st.errors): return new_infer_result(error_type(), checked)
     let annotations: List<TypeExpr> = expr_type_apply_args(applied)
     if name == "__struct_meta":
         if len(annotations) != 1 || len(args) != 0:
@@ -1221,7 +1246,7 @@ fn check_method(st: SemState, owner: TypeInfo, method: String, args: List<Expr>,
     let mut known: List<String> = []
     if name == "String": known = string_methods()
     if name == "List": known = ["len", "push", "is_empty", "pop", "reverse", "sort", "concat"]
-    if name == "Map": known = ["len", "contains_key", "contains", "is_empty", "keys", "values", "get", "set", "remove"]
+    if name == "Map": known = ["len", "contains_key", "contains", "is_empty", "keys", "values", "get", "set", "remove", "delete"]
     if len(known) > 0:
         if list_contains(known, method): return new_infer_result(unknown_type(), st)
         return new_infer_result(error_type(), add_error_here(st, "a " + name + " has no method '" + method + "'"))
@@ -1335,11 +1360,7 @@ fn check_call_resolved(st: SemState, callee: Expr, args: List<Expr>, arg_types: 
             _ => {}
         match scope_lookup(st.scope, owner):
             Some(sym) =>:
-                let mut bare: Bool = false
-                match scope_lookup(st.scope, expr_ns_member(callee)):
-                    Some(_) => bare = true
-                    _ => {}
-                if (sym.kind == "struct" || sym.kind == "enum") && !bare:
+                if (sym.kind == "struct" || sym.kind == "enum") && !is_defined(st.scope, expr_ns_member(callee)):
                     return new_infer_result(error_type(), add_error_here(st, owner + " has no function '" + expr_ns_member(callee) + "'"))
             _ => {}
     let cr: InferResult = infer_expr(st, callee)
@@ -2162,8 +2183,10 @@ fn check_fn_body(st: SemState, data: FnDefData) -> SemState:
     let mut inner: SemState = push_scope(st)
     if data.span.line > 0: inner = set_span(inner, data.span)
     for i in 0..len(data.aliases):
-        // An unlisted name of an imported module has no target here.
-        if data.aliases[i].target == "": inner = define_in_scope(inner, data.aliases[i].name, new_symbol(data.aliases[i].name, "hidden", unknown_type(), false))
+        // An imported module has no target, nor does a name that its import does not list.
+        if data.aliases[i].target == "":
+            let kind: String = if data.aliases[i].name.ends_with("::") { "module" } else { "hidden" }
+            inner = define_in_scope(inner, data.aliases[i].name, new_symbol(data.aliases[i].name, kind, unknown_type(), false))
         match scope_lookup(inner.scope, data.aliases[i].target):
             Some(sym) => inner = define_in_scope(inner, data.aliases[i].name, new_symbol(data.aliases[i].name, sym.kind, sym.type_info, sym.mutable))
             _ => {}

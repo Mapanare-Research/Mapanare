@@ -2,17 +2,154 @@
 
 from __future__ import annotations
 
+import re
+import subprocess
 from pathlib import Path
 
 import pytest
 
-from tests.integration.both_compilers import BACKENDS, Refused, build_runtime, run_program
+from mapanare.types import C_LIBRARY_NAMES
+from tests.integration.both_compilers import BACKENDS, ROOT, Refused, build_runtime, run_program
 from tests.integration.test_reviewed_defects import _compile, _link
 
 ALL_BACKENDS = [*BACKENDS, "c-O2"]
 
 # name: (program, output)
 PROGRAMS = {
+    "names-of-the-c-library": (
+        """fn fwrite(a: Int) -> Int = a + 1
+fn calloc(a: Int) -> Int = a + 2
+fn free(a: Int) -> Int = a + 3
+fn abort(a: Int) -> Int = a + 4
+fn time(a: Int) -> Int = a + 5
+fn pow(a: Int) -> Int = a + 6
+fn twice(f: fn(Int) -> Int, a: Int) -> Int = f(f(a))
+fn main():
+    let mut words: List<String> = []
+    for i in 0..40: words.push("item " + str(i))
+    print(len(words))
+    print(fwrite(0) + calloc(0) + free(0) + abort(0) + time(0) + pow(0))
+    print(twice(free, 1))
+""",
+        """40
+21
+7
+""",
+    ),
+    "named-function-as-a-value": (
+        """struct P:
+    x: Int
+    name: String
+fn inc(a: Int) -> Int = a + 1
+fn label(p: P) -> String = p.name + str(p.x)
+fn show(s: String):
+    print(s)
+fn half(a: Float) -> Float = a / 2.0
+fn twice(f: fn(Int) -> Int, a: Int) -> Int = f(f(a))
+fn use(f: fn(P) -> String, p: P) -> String = f(p)
+fn run(f: fn(String) -> Void, s: String):
+    f(s)
+fn app(f: fn(Float) -> Float) -> Float = f(3.0)
+fn main():
+    print(twice(inc, 1))
+    print(use(label, new P { x: 4, name: "n" }))
+    run(show, "hey" + str(2))
+    print(app(half))
+    let g = inc
+    print(g(9))
+""",
+        """3
+n4
+hey2
+1.500000
+10
+""",
+    ),
+    "closures-that-take-and-return-lists": (
+        """fn total(xs: List<Int>) -> Int = xs[0] + len(xs)
+fn dup(xs: List<String>) -> List<String>:
+    let mut ys = xs
+    ys.push("z")
+    return ys
+fn run(f: fn(List<Int>) -> Int, xs: List<Int>) -> Int = f(xs)
+fn run2(f: fn(List<String>) -> List<String>, xs: List<String>) -> List<String> = f(xs)
+fn main():
+    print(run(total, [4, 5]))
+    let a: List<String> = ["p" + str(1)]
+    let b = run2(dup, a)
+    print(str(len(a)) + str(len(b)) + b[1] + b[0])
+""",
+        """6
+12zp1
+""",
+    ),
+    "closures-that-keep-their-text": (
+        """struct Box:
+    s: String
+fn wrap(s: String) -> Box = new Box { s: s }
+fn same(s: String) -> String = s
+fn run(f: fn(String) -> Box, s: String) -> Box = f(s)
+fn run2(f: fn(String) -> String, s: String) -> String = f(s)
+fn main():
+    for i in 0..3:
+        let b = run(wrap, "k" + str(i))
+        print(b.s)
+        print(run2(same, "j" + str(i)))
+        let mut xs: List<String> = []
+        let t = "lit" + str(i)
+        xs.push(run2((x) => x, t))
+        xs.push(run2((x) => x + "!", t))
+        print(xs[0] + xs[1])
+""",
+        """k0
+j0
+lit0lit0!
+k1
+j1
+lit1lit1!
+k2
+j2
+lit2lit2!
+""",
+    ),
+    "split-by-something-longer": (
+        """fn main():
+    print(len("".split(".")))
+    print(len("a".split("abc")))
+    print("a".split("abc")[0])
+    print(len("abc".split("abc")))
+""",
+        """1
+1
+a
+2
+""",
+    ),
+    "public-types-as-blocks": (
+        """pub struct Point:
+    x: Int
+    name: String
+pub enum Shape:
+    Dot(Point)
+    Empty
+fn main():
+    match Dot(new Point { x: 3, name: "p" }):
+        Dot(p) => print(p.name + str(p.x))
+        Empty => print("none")
+""",
+        """p3
+""",
+    ),
+    "captured-variable-named-like-a-builtin": (
+        """fn main():
+    let len: Int = 5
+    let float: Int = 2
+    let add = (x) => x + len + float
+    print(add(1))
+""",
+        """8
+""",
+    ),
     "stream-lambda-chain": (
         """fn main():
     let xs: List<Int> = [1, 2, 3, 4, 5, 6]
@@ -590,10 +727,201 @@ fn main():
         """8
 """,
     ),
+    "append-to-a-string": (
+        """struct Doc:
+    text: String
+    n: Int
+fn grow(s: String) -> String:
+    let mut out: String = s
+    out += "!"
+    return out
+fn pick(n: Int) -> Option<Int>:
+    if n > 1: return Some(n)
+    return None
+fn main():
+    let mut s: String = "a"
+    let before: String = s
+    s = s + "b" + str(1) + "c"
+    let middle: String = s
+    s += "d"
+    print(before + " " + middle + " " + s)
+    s = s + s
+    print(s)
+    s = s + "<" + s + ">"
+    print(s)
+    let kept: List<String> = [s]
+    s = s + "x"
+    print(kept[0] + " " + s)
+    print(grow(before) + before)
+    let mut d: Doc = new Doc { text: "t", n: 0 }
+    let old: Doc = d
+    for i in 0..3: d.text = d.text + str(i) + ","
+    print(old.text + " " + d.text)
+    let mut long: String = ""
+    for i in 0..2000:
+        let word: String = str(i % 7)
+        long = long + word + "-"
+    print(str(len(long)) + " " + long.substr(0, 14))
+    let mut m: String = ""
+    for i in 0..4:
+        m = m + match pick(i) { Some(v) => str(v), None => "none" } + ";"
+    print(m)
+    let mut whole: String = ""
+    for i in 0..3:
+        let sum: String = whole + "p" + str(i)
+        whole = sum
+        print(sum)
+""",
+        """a ab1c ab1cd
+ab1cdab1cd
+ab1cdab1cd<ab1cdab1cd>
+ab1cdab1cd<ab1cdab1cd> ab1cdab1cd<ab1cdab1cd>x
+a!a
+t t0,1,2,
+4000 0-1-2-3-4-5-6-
+none;none;2;3;
+p0
+p0p1
+p0p1p2
+""",
+    ),
+    "join-the-items-of-a-list-parameter": (
+        """fn joined(label: String, xs: List<String>) -> String:
+    let mut out: String = label + ":"
+    for x in xs:
+        out = out + " " + x
+    return out
+fn main():
+    let names: List<String> = ["n" + str(1), "n" + str(2)]
+    print(joined("all", names))
+    print(names[1])
+""",
+        """all: n1 n2
+n2
+""",
+    ),
+    "map-key-methods": (
+        """fn main():
+    let mut ages: Map<String, Int> = #{"ann": 3, "bob": 4}
+    print(ages.contains("ann"))
+    print(ages.contains("cat"))
+    if ages.contains_key("bob"): print("bob is here")
+    ages.delete("ann")
+    print(ages.contains("ann"))
+    ages.remove("bob")
+    print(len(ages))
+    let mut seen: Map<Int, String> = #{7: "x"}
+    print(seen.contains(7) && !seen.contains(8))
+""",
+        """true
+false
+bob is here
+false
+0
+true
+""",
+    ),
+    "empty-literals-take-the-declared-type": (
+        """struct Report:
+    totals: Map<String, Int>
+    names: List<String>
+fn fresh() -> Map<String, Int>:
+    return #{}
+fn nothing() -> List<String> = []
+fn count(m: Map<String, Int>, k: String) -> Int:
+    let mut out: Map<String, Int> = m
+    out[k] = 5
+    return out[k] + len(out)
+fn add(r: Report, k: String) -> Report:
+    let mut out: Report = r
+    if out.totals.contains(k):
+        out.totals[k] = out.totals[k] + 1
+    else:
+        out.totals[k] = 1
+    out.names.push(k + "!")
+    return out
+fn main():
+    let mut r: Report = new Report { totals: #{}, names: [] }
+    for k in ["a", "b", "a"]: r = add(r, k)
+    print(str(len(r.totals)) + " " + str(r.totals["a"]) + " " + r.names[2])
+    r.totals = #{}
+    r = add(r, "z")
+    print(str(len(r.totals)) + " " + str(r.totals["z"]))
+    let mut m: Map<String, Int> = fresh()
+    m["q"] = 9
+    print(m["q"])
+    let mut n: List<String> = nothing()
+    n.push("n")
+    print(n[0])
+    print(count(#{}, "k"))
+""",
+        """2 2 a!
+1 1
+9
+n
+6
+""",
+    ),
+    "a-character-of-a-string": (
+        """fn wrap(c: String) -> String = "<" + c + ">"
+fn is_number(text: String) -> Bool:
+    if len(text) == 0: return false
+    for i in 0..len(text):
+        let ch: String = text[i]
+        if ch < "0" || ch > "9": return false
+    return true
+fn main():
+    let t: String = "2326"
+    print(t[0])
+    print(t[0] == "2")
+    print(wrap(t[1]) + t[2])
+    print(is_number(t))
+    print(is_number("2x"))
+""",
+        """2
+true
+<3>2
+true
+false
+""",
+    ),
 }
 
 # name: (program, a word that the diagnostic must contain)
 REFUSED = {
+    "mixed-arithmetic": (
+        """fn main():
+    print(1 + 2.0)
+""",
+        "type",
+    ),
+    "text-plus-number": (
+        """fn main():
+    print("a" + 1)
+""",
+        "type",
+    ),
+    "mixed-comparison": (
+        """fn main():
+    print(1 < 2.5)
+""",
+        "type",
+    ),
+    "mixed-compound": (
+        """fn main():
+    let mut x: Int = 1
+    x += 1.5
+    print(x)
+""",
+        "ype",
+    ),
+    "character-as-number": (
+        """fn main():
+    let c: Int = "abc"[1]
+    print(c)
+""",
+        "ype",
+    ),
     "stream-filter-not-bool": (
         """fn f(x: Int) -> Int = x
 fn main():
@@ -710,3 +1038,35 @@ def test_refused(case: str, backend: str, tmp_path: Path) -> None:
         _compile(backend, source, tmp_path)
     if case != "stream-for-each-wrong" or backend == "native":
         assert word in str(refused.value)
+
+
+def test_c_library_names_cover_the_runtime(runtime: list[Path]) -> None:
+    """A program function must not replace a C function that the runtime calls."""
+    source = (ROOT / "mapanare/self/ownership.mn").read_text(encoding="utf-8")
+    body = source[source.index("fn c_library_names()") :].split("\n\n")[0]
+    native = {name for text in re.findall(r'"([^"]*)"', body) for name in text.split()}
+    assert native == set(C_LIBRARY_NAMES)
+    symbols = subprocess.run(
+        ["nm", "-u", *map(str, runtime)], capture_output=True, text=True, check=True
+    ).stdout.split()
+    used = {name for name in symbols if re.fullmatch("[a-z][a-z0-9_]+", name)}
+    used = {name for name in used if not name.startswith(("mapanare", "mn_", "pthread_"))}
+    assert used, "nm listed no symbols"
+    assert used - C_LIBRARY_NAMES == set()
+
+
+@pytest.mark.parametrize("backend", ALL_BACKENDS)
+def test_a_missing_map_key_stops_the_program(
+    backend: str, runtime: list[Path], tmp_path: Path
+) -> None:
+    source = """fn main():
+    let ages: Map<String, Int> = #{"ann": 3}
+    print(ages["ann"])
+    print(ages["bob"])
+    print("not reached")
+"""
+    program = _link(backend, source, runtime, tmp_path)
+    run = run_program(program, leaks=False)
+    assert run.returncode == 1
+    assert run.stdout == "3\n"
+    assert "map key not found" in run.stderr

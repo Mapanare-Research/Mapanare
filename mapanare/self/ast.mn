@@ -251,6 +251,7 @@ struct FnDefData:
 
 // Two modules may each have a function or constant of the same name. The
 // compiler renames one of them, and the module it belongs to keeps an alias.
+// Imported modules and what they offer are aliases too: "module::name".
 struct Alias:
     name: String
     target: String

@@ -1735,10 +1735,10 @@ def string_concat_optimization(fn: MIRFunction, stats: MIRPassStats) -> bool:
     holds:
       1. The function contains a natural loop (``find_natural_loops``).
       2. A loop-body block contains ``BinOp(ADD, lhs, rhs)`` with both
-         ``lhs`` and ``rhs`` typed ``TypeKind.STRING``.
-      3. The *next* instruction is ``Copy(dest=lhs, src=binop.dest)`` —
-         i.e. the concat result is written back to the same variable
-         (the loop accumulator).
+         ``lhs`` and ``rhs`` typed ``TypeKind.STRING``, or a chain of them
+         (``s + a + b``) in which each sum is read only by the next one.
+      3. A ``Copy`` writes the last sum back to the same variable (the
+         loop accumulator).
       4. The accumulator's only uses inside the loop body are (a) the
          BinOp's lhs we are about to rewrite and (b) the Copy's dest.
          No other loop-internal instruction reads it. No terminator
@@ -1792,33 +1792,16 @@ def string_concat_optimization(fn: MIRFunction, stats: MIRPassStats) -> bool:
 
             i = 0
             while i < len(bb.instructions) - 1:
-                inst = bb.instructions[i]
-                nxt = bb.instructions[i + 1]
-
-                if not (
-                    isinstance(inst, BinOp)
-                    and inst.op == BinOpKind.ADD
-                    and inst.lhs.ty.kind == TypeKind.STRING
-                    and inst.rhs.ty.kind == TypeKind.STRING
-                    and inst.rhs.name != inst.lhs.name
-                ):
+                chain = _concat_chain(fn, bb, i)
+                if not chain:
                     i += 1
                     continue
-                if not (
-                    isinstance(nxt, Copy)
-                    and nxt.src.name == inst.dest.name
-                    and nxt.dest.name == inst.lhs.name
-                ):
-                    i += 1
-                    continue
-
-                acc_name = inst.lhs.name
-                chunk_val = inst.rhs
+                first = chain[0]
+                assert isinstance(first, BinOp)
+                acc_name = first.lhs.name
 
                 # Safety check: no other uses of %acc in the loop.
-                if _accumulator_has_other_loop_uses(
-                    fn, block_map, loop.body, acc_name, concat_inst=inst, copy_inst=nxt
-                ):
+                if _accumulator_has_other_loop_uses(block_map, loop.body, acc_name, chain):
                     i += 1
                     continue
 
@@ -1852,14 +1835,19 @@ def string_concat_optimization(fn: MIRFunction, stats: MIRPassStats) -> bool:
                     ),
                 ]
 
-                # 2. Loop body: replace BinOp + Copy with __mn_sb_append(sb, chunk).
-                bb.instructions[i : i + 2] = [
-                    Call(
-                        dest=append_void,
-                        fn_name="__mn_sb_append",
-                        args=[sb_val, chunk_val],
-                    )
-                ]
+                # 2. Loop body: each BinOp becomes __mn_sb_append(sb, chunk),
+                #    and the Copy goes away.
+                body: list[Instruction] = []
+                for inst in bb.instructions:
+                    if not any(inst is link for link in chain):
+                        body.append(inst)
+                    elif isinstance(inst, BinOp):
+                        body.append(
+                            Call(
+                                dest=append_void, fn_name="__mn_sb_append", args=[sb_val, inst.rhs]
+                            )
+                        )
+                bb.instructions[:] = body
 
                 # 3. Exit block: finalize sb into the accumulator Value.
                 exit_bb.instructions.insert(
@@ -1876,16 +1864,54 @@ def string_concat_optimization(fn: MIRFunction, stats: MIRPassStats) -> bool:
     return changed
 
 
+def _concat_chain(fn: MIRFunction, bb: BasicBlock, start: int) -> list[Instruction]:
+    """The additions and the final Copy of ``s = s + a + b`` that begin at ``start``.
+
+    Instructions that compute a later operand may come between them. Empty when
+    the block does not hold that shape.
+    """
+    chain: list[Instruction] = []
+    result = ""
+    for inst in bb.instructions[start:]:
+        if isinstance(inst, Copy) and chain and inst.src.name == result:
+            first = chain[0]
+            assert isinstance(first, BinOp)
+            return [*chain, inst] if inst.dest.name == first.lhs.name else []
+        adds = (
+            isinstance(inst, BinOp)
+            and inst.op == BinOpKind.ADD
+            and inst.lhs.ty.kind == TypeKind.STRING
+            and inst.rhs.ty.kind == TypeKind.STRING
+        )
+        if chain and not (adds and isinstance(inst, BinOp) and inst.lhs.name == result):
+            if _uses_name(inst, result):
+                return []
+            continue
+        if not adds:
+            return []
+        assert isinstance(inst, BinOp)
+        first_name = chain[0].lhs.name if chain and isinstance(chain[0], BinOp) else inst.lhs.name
+        if inst.rhs.name in (inst.lhs.name, first_name):
+            return []
+        # A sum that anything else reads has to stay a string.
+        readers = sum(
+            _uses_name(other, inst.dest.name) for b in fn.blocks for other in b.instructions
+        )
+        if readers != 1:
+            return []
+        chain.append(inst)
+        result = inst.dest.name
+    return []
+
+
 def _accumulator_has_other_loop_uses(
-    fn: MIRFunction,
     block_map: dict[str, BasicBlock],
     loop_body: set[str],
     acc_name: str,
-    concat_inst: BinOp,
-    copy_inst: Copy,
+    chain: list[Instruction],
 ) -> bool:
-    """Returns True if %acc is used inside the loop outside the exact
-    ``BinOp.lhs`` and ``Copy.dest`` slots we plan to rewrite.
+    """Returns True if %acc is used inside the loop outside the first
+    ``BinOp.lhs`` and the ``Copy.dest`` that we plan to rewrite.
 
     Uses that would invalidate the transform include:
       - Any other instruction reading %acc inside a body block.
@@ -1897,7 +1923,7 @@ def _accumulator_has_other_loop_uses(
         if bb is None:
             continue
         for inst in bb.instructions:
-            if inst is concat_inst or inst is copy_inst:
+            if any(inst is link for link in chain):
                 continue
             if _uses_name(inst, acc_name):
                 return True

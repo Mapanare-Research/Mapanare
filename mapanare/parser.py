@@ -2111,7 +2111,7 @@ _parser = _LazyParser()
 # one of these tokens, every content line at the inner indent gets
 # a trailing comma appended (the grammar accepts trailing commas on
 # struct fields, enum variants, and match arms — see mapanare.lark).
-_COMMA_BODY_OPENERS = ("struct ", "enum ", "match ")
+_COMMA_BODY_OPENERS = ("struct ", "enum ", "match ", "pub struct ", "pub enum ")
 
 # Continuation keywords that re-open the previous block on the same
 # logical line (``else``, ``sino``, ``else if``, ``sino si``).

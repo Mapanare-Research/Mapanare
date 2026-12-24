@@ -12,9 +12,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `from_json::<T>` and `decode_to::<T>` work in the native compiler.
 - The `fixture` AI provider reads a reply from a file, so programs that ask a
   model can be tested offline.
+- `app_bench.py` and `rebuild_bench.py` compare two compiler builds on whole
+  programs and on repeated builds of a small project.
 
 ### Changed
 
+- Appending to a string grows it in place when nothing else holds it, so
+  building text in a loop takes linear time in both compilers.
+- `mnc build` checks its cache with less work and links with GCC when it is
+  installed, which starts faster than Clang.
 - Cascabel moved from the compiler examples into the independent
   [Mapanare-Research/cascabel](https://github.com/Mapanare-Research/cascabel)
   repository. Its chess execution tests moved with it; the former example
@@ -41,6 +47,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `scripts/check_struct_registry.py` compares every compiler struct with the
   type the built compiler emits. Before, it passed after checking nothing.
 - `scripts/verify_fixed_point.py` compares program output byte for byte.
+- A write through a list parameter reaches the caller, and never an earlier
+  copy or another parameter. Both compilers and the C backend follow the same
+  rule, which is in `docs/SPEC.md` §4.5.
+- Shadowed variables, closure captures and results, matches on literals, and
+  functions named like a builtin or a C library function gave wrong output or
+  did not compile in the Python compiler.
+- The Python compiler releases what an `Option` or `Result` holds exactly once.
+  Before, matching the same `Option` twice freed its text twice, a map inside a
+  `Result` was used after it was freed, and payloads that a loop or an early
+  return ignored leaked.
+- `x?` passes the error on when the two `Result` types have different `Ok`
+  types. Before, the Python compiler read the error from the wrong place.
+- `if` and `match` can choose between `Ok`, `Err`, `Some` and `None` in the
+  native compiler when the result type is known.
+- A list of `Result` values no longer reads past its elements in programs built
+  by the Python compiler.
+- `text[i]` is a one-character `String` in both compilers, and arithmetic or
+  comparison between different types is an error in both, as the specification
+  says.
+- Reading a missing map key stops the program with a message in programs built
+  by the Python compiler. Before, it crashed.
+- `map.contains(key)` and `map.delete(key)` work in both compilers.
+- Two threads that change a shared list at the same time each get their own copy.
 - The paired benchmarks accept two builds of the same version and keep their
   caches, executables and rows apart.
 

@@ -13,6 +13,7 @@ import self::emit_llvm
 
 extern "C" fn __mn_build_cache_lookup(key: String, output: String) -> Int
 extern "C" fn __mn_build_cache_store(key: String, object_path: String) -> Int
+extern "C" fn __mn_tool_identity(program: String) -> String
 
 // ---------------------------------------------------------------------------
 // Compilation result
@@ -68,6 +69,11 @@ fn print_help_text():
 fn quoted(text: String) -> String:
     if __mn_host_is_windows() != 0: return "\"" + text.replace("\"", "\\\"") + "\""
     return "'" + text.replace("'", "'\\''") + "'"
+
+// A path from quoted(). One that needed escapes comes back as it was.
+fn unquoted(text: String) -> String:
+    if text.starts_with("'") && text.ends_with("'") && len(text) > 1: return text.substr(1, len(text) - 2)
+    return text
 
 // The command-line arguments from `first` on, for a shell command.
 fn arguments_from(first: Int) -> String:
@@ -157,6 +163,11 @@ fn find_clang() -> String:
 fn check_clang_available() -> Bool:
     let clang_bin: String = find_clang()
     let tool_id_path: String = __mn_temp_path("mnc_toolchain.txt")
+    // Starting clang only to learn its version costs as much as a small compile.
+    let known: String = __mn_tool_identity(unquoted(clang_bin))
+    if len(known) > 0:
+        __mn_file_write(tool_id_path, known)
+        return true
     if __mn_host_is_windows() != 0:
         let rw: Int = __mn_system(clang_bin + " --version > " + quoted(tool_id_path) + " 2>NUL")
         return rw == 0
@@ -358,18 +369,27 @@ fn resolve_import_file(segments: List<String>, source_dir: String) -> String:
 
 struct Modules:
     files: List<String>
+    // The files being loaded, each one imported by the one before it.
+    chain: List<String>
     defs: List<Definition>
     origins: List<SourcePos>
     errors: List<SemanticError>
     types: List<Token>
     imports: List<Import>
+    // The words that each file contains.
+    words: List<NameIndex>
+    // `aliases[i]` holds in the file `owners[i]`.
+    owners: List<String>
+    aliases: List<Alias>
 
 // The file `user` imports the file `used`: the names listed, or all if none are.
+// With `import self::...` both are parts of one module, without private names.
 struct Import:
     user: String
     used: String
     module: String
     names: List<String>
+    inside: Bool
 
 fn exposes(link: Import, name: String) -> Bool = len(link.names) == 0 || list_contains(link.names, name)
 
@@ -392,10 +412,33 @@ fn module_error(mods: Modules, origin: SourcePos, message: String) -> Modules:
     m.errors.push(new_semantic_error(message, origin.span.line, origin.span.column, origin.file))
     return m
 
+// Every identifier in `source`, also those in comments and strings.
+fn words_of(source: String) -> NameIndex:
+    let no_names: List<String> = []
+    let mut words: NameIndex = build_name_index(no_names)
+    let mut start: Int = 0
+    for i in 0..len(source) + 1:
+        let mut inside: Bool = false
+        if i < len(source): inside = is_alnum(source.substr(i, 1))
+        if !inside:
+            if i > start:
+                let word: String = source.substr(start, i - start)
+                if find_name(words, word) < 0: words = add_name(words, word)
+            start = i + 1
+    return words
+
+fn add_alias(mods: Modules, owner: String, name: String, target: String) -> Modules:
+    let mut m: Modules = mods
+    m.owners.push(owner)
+    m.aliases.push(new Alias { name: name, target: target })
+    return m
+
 fn load_module(mods: Modules, source: String, filename: String) -> Modules:
     let mut m: Modules = mods
+    m.words.push(words_of(source))
     let mut program: Program = parse(source, filename)
     m.files.push(plain_path(filename))
+    m.chain.push(plain_path(filename))
     for i in 0..len(program.definitions):
         let def: Definition = program.definitions[i]
         if def_kind(def) == "import_def":
@@ -403,9 +446,12 @@ fn load_module(mods: Modules, source: String, filename: String) -> Modules:
             let file: String = resolve_import_file(path, dir_of_path(filename))
             if file == "":
                 m = module_error(m, program.origins[i], "cannot find module '" + join("::", path) + "'")
+            else if len(def_import_items(def)) > 0 && list_contains(m.chain, plain_path(file)):
+                // Its names are not known yet.
+                m = module_error(m, program.origins[i], "circular import detected: " + import_cycle(m.chain, plain_path(file)))
             else:
                 if !list_contains(m.files, plain_path(file)): m = load_module(m, __mn_file_read_or_empty(file), file)
-                m.imports.push(new Import { user: plain_path(filename), used: plain_path(file), module: path[len(path) - 1], names: def_import_items(def) })
+                m.imports.push(new Import { user: plain_path(filename), used: plain_path(file), module: path[len(path) - 1], names: def_import_items(def), inside: path[0] == "self" })
                 m = check_imported_names(m, def_import_items(def), plain_path(file), program.origins[i], join("::", path))
     if len(m.types) > 0: program = parse_with(source, filename, m.types)
     let own: List<Token> = type_names(tokenize(source, filename), filename)
@@ -414,7 +460,15 @@ fn load_module(mods: Modules, source: String, filename: String) -> Modules:
         if def_kind(program.definitions[i]) != "import_def":
             m.defs.push(program.definitions[i])
             m.origins.push(program.origins[i])
+    m.chain = mods.chain
     return m
+
+// The part of `chain` that leads from `file` back to itself, as file names.
+fn import_cycle(chain: List<String>, file: String) -> String:
+    let mut names: List<String> = []
+    for i in 0..len(chain):
+        if len(names) > 0 || chain[i] == file: names.push(chain[i].split("/")[len(chain[i].split("/")) - 1])
+    return join(" -> ", names + [names[0]])
 
 // The names that `import a::b { x, y }` lists must be public in that module.
 fn check_imported_names(mods: Modules, names: List<String>, file: String, origin: SourcePos, module: String) -> Modules:
@@ -495,45 +549,61 @@ fn imported_with(mods: Modules, name: String, file: String) -> String:
             if both && defines(mods, two.used, name, true): return two.used
     return ""
 
-// Settle what the shared name `name` means in each file that imports a module
-// with a public function of that name.
-fn alias_imports(mods: Modules, name: String, owners: List<String>, aliases: List<Alias>) -> AliasTable:
-    let mut table: AliasTable = new AliasTable { owners: owners, aliases: aliases }
-    for i in 0..len(mods.imports):
-        let link: Import = mods.imports[i]
-        let mut target: String = ""
-        for j in 0..len(mods.defs):
-            let known: String = def_name(mods.defs[j])
-            if (known == name || known.starts_with(name + ".")) && is_public_fn(mods.defs[j]) && plain_path(mods.origins[j].file) == link.used: target = known
-        if target != "":
-            table.owners.push(link.user)
-            table.aliases.push(new Alias { name: link.module + "::" + name, target: target })
-            let mut seen: Bool = defines(mods, link.user, name, false)
-            for j in 0..len(mods.imports):
-                let other: Import = mods.imports[j]
-                if other.user == link.user && exposes(other, name) && defines(mods, other.used, name, true): seen = true
-            if !seen:
-                // Only listed names are imported, and this one is not.
-                table.owners.push(link.user)
-                table.aliases.push(new Alias { name: name, target: "" })
-    return table
+// Whether other files may use `def` by its name.
+fn is_offered(def: Definition) -> Bool = def_name(def) != "" && (def_kind(def) != "fn_def" || is_public_fn(def))
 
-struct AliasTable:
-    owners: List<String>
-    aliases: List<Alias>
+// What the names in each file mean if other files define them. The alias
+// "module::name" stands for a definition that an imported module offers, and
+// "module::" for the module itself. A function that the file does not import
+// gets an alias without a target.
+fn alias_imports(mods: Modules, builtins: Scope) -> Modules:
+    let mut m: Modules = mods
+    for u in 0..len(m.files):
+        let user: String = m.files[u]
+        let mut links: List<Import> = []
+        let mut inside: Bool = false
+        for i in 0..len(m.imports):
+            if m.imports[i].user == user:
+                links.push(m.imports[i])
+                inside = inside || m.imports[i].inside
+                m = add_alias(m, user, m.imports[i].module + "::", "")
+        for j in 0..len(m.defs):
+            let target: String = def_name(m.defs[j])
+            let mut name: String = target
+            if target.contains("."): name = target.split(".")[0]
+            if name != "" && find_name(m.words[u], name) >= 0:
+                let file: String = plain_path(m.origins[j].file)
+                let mut known: Bool = inside || file == user || def_kind(m.defs[j]) != "fn_def" || is_defined(builtins, name) || defines(m, user, name, false)
+                for i in 0..len(links):
+                    if links[i].used == file && is_offered(m.defs[j]): m = add_alias(m, user, links[i].module + "::" + name, target)
+                    if !known && exposes(links[i], name): known = defines(m, links[i].used, name, true)
+                if !known: m = add_alias(m, user, name, "")
+    return m
+
+// Rename definition `at`. Its file, and those that import it, keep the old name.
+fn give_own_name(mods: Modules, at: Int) -> Modules:
+    let mut m: Modules = mods
+    let name: String = def_name(m.defs[at])
+    let target: String = name + "." + str(at)
+    let file: String = plain_path(m.origins[at].file)
+    m = add_alias(m, file, name, target)
+    if is_public_fn(m.defs[at]):
+        for j in 0..len(m.imports):
+            let user: String = m.imports[j].user
+            if m.imports[j].used == file && exposes(m.imports[j], name) && !defines(m, user, name, false): m = add_alias(m, user, name, target)
+    m.defs[at] = rename_def(m.defs[at], target)
+    return m
 
 // Give every definition a name of its own. A module always means its own
 // function or constant first. The main file keeps its names, then public
-// functions do; the others are renamed and reached through an alias. The files
-// that import a renamed public function get the alias too.
+// functions do; the others are renamed and reached through an alias. So is a
+// function named like a builtin, which other files may still mean.
 fn settle_names(mods: Modules) -> Modules:
     let mut m: Modules = mods
     let no_names: List<String> = []
     let mut names: NameIndex = build_name_index(no_names)
     let mut holders: List<Int> = []
     let mut dropped: List<Int> = []
-    let mut owners: List<String> = []
-    let mut aliases: List<Alias> = []
     let root: String = m.files[0]
     for i in 0..len(m.defs):
         let name: String = def_name(m.defs[i])
@@ -563,31 +633,20 @@ fn settle_names(mods: Modules) -> Modules:
                 if takes:
                     loser = other
                     holders[at] = i
-                let target: String = name + "." + str(loser)
-                let file: String = plain_path(m.origins[loser].file)
-                owners.push(file)
-                aliases.push(new Alias { name: name, target: target })
-                if is_public_fn(m.defs[loser]):
-                    for j in 0..len(m.imports):
-                        let user: String = m.imports[j].user
-                        if m.imports[j].used == file && exposes(m.imports[j], name) && !defines(m, user, name, false):
-                            owners.push(user)
-                            aliases.push(new Alias { name: name, target: target })
-                m.defs[loser] = rename_def(m.defs[loser], target)
-    let mut shared: List<String> = []
-    for i in 0..len(aliases):
-        if !list_contains(shared, aliases[i].name): shared.push(aliases[i].name)
-    for i in 0..len(shared):
-        let table: AliasTable = alias_imports(m, shared[i], owners, aliases)
-        owners = table.owners
-        aliases = table.aliases
-    if len(aliases) == 0 && len(dropped) == 0: return m
+                m = give_own_name(m, loser)
+    let builtins: Scope = register_builtins(new_sem_state("")).scope
+    if len(m.files) > 1:
+        for i in 0..len(m.defs):
+            if def_kind(m.defs[i]) == "fn_def" && is_defined(builtins, def_name(m.defs[i])): m = give_own_name(m, i)
+    m = alias_imports(m, builtins)
+    if len(m.aliases) == 0 && len(dropped) == 0: return m
     let mut defs: List<Definition> = []
     let mut origins: List<SourcePos> = []
     for i in 0..len(m.defs):
         let mut own: List<Alias> = []
-        for j in 0..len(aliases):
-            if owners[j] == plain_path(m.origins[i].file): own.push(aliases[j])
+        let file: String = plain_path(m.origins[i].file)
+        for j in 0..len(m.aliases):
+            if m.owners[j] == file: own.push(m.aliases[j])
         let mut drop: Bool = false
         for j in 0..len(dropped):
             if dropped[j] == i: drop = true
@@ -611,7 +670,7 @@ fn compile(source: String, filename: String) -> CompileResult = compile_for(sour
 // `level` is how much work the MIR optimizer does, from 0 to 3.
 fn compile_for(source: String, filename: String, target: String, level: Int) -> CompileResult:
     // Stages 1 and 2: parse the file and everything it imports
-    let mods: Modules = settle_names(load_module(new Modules { files: [], defs: [], origins: [], errors: [], types: [], imports: [] }, source, filename))
+    let mods: Modules = settle_names(load_module(new Modules { files: [], chain: [], defs: [], origins: [], errors: [], types: [], imports: [], words: [], owners: [], aliases: [] }, source, filename))
     if len(mods.errors) > 0: return new_compile_result(false, "", mods.errors)
     let mut resolved: Program = start(mods.defs)
     resolved.origins = mods.origins
@@ -745,20 +804,26 @@ fn find_runtime_archive() -> String:
 // Windows (clang+lld errors out), and locate the archive via
 // find_runtime_archive() so SDK installs work.
 fn link_with_runtime(obj_path: String, flags: String, out_path: String) -> Int:
-    let null_r: String = __mn_dev_null_redirect()
-    let clang_bin: String = find_clang()
     let archive: String = find_runtime_archive()
     let mut linux_only_flags: String = " -no-pie -rdynamic"
     if __mn_host_is_windows() != 0:
         linux_only_flags = ""
-    let link_pre: String = clang_bin + " " + quoted(obj_path) + " " + flags + " " + archive + " -o " + quoted(out_path) + linux_only_flags + " -lm -lpthread" + null_r
+    // clang loads all of LLVM before it starts the linker, gcc does not. LTO
+    // objects hold LLVM's own format, which only clang can read.
+    if !flags.contains("-flto") && len(__mn_tool_identity("gcc")) > 0:
+        if link_using("gcc", obj_path, flags, archive, linux_only_flags, out_path) == 0: return 0
+    return link_using(find_clang(), obj_path, flags, archive, linux_only_flags, out_path)
+
+fn link_using(linker: String, obj_path: String, flags: String, archive: String, linux_only_flags: String, out_path: String) -> Int:
+    let null_r: String = __mn_dev_null_redirect()
+    let link_pre: String = linker + " " + quoted(obj_path) + " " + flags + " " + archive + " -o " + quoted(out_path) + linux_only_flags + " -lm -lpthread" + null_r
     let r: Int = __mn_system(link_pre)
     if r == 0: return 0
     // Source fallback only works in a dev workspace (the runtime/
     // sources aren't shipped in install bundles). Match the v5.51.x
     // clang+platform-flags shape so dev workspaces on Windows still
     // link via clang instead of unavailable gcc.
-    let link_src: String = clang_bin + " " + quoted(obj_path) + " " + flags + " runtime/native/mapanare_core.c runtime/native/mn_user_main.c -I runtime/native -o " + quoted(out_path) + linux_only_flags + " -lm -lpthread" + null_r
+    let link_src: String = linker + " " + quoted(obj_path) + " " + flags + " runtime/native/mapanare_core.c runtime/native/mn_user_main.c -I runtime/native -o " + quoted(out_path) + linux_only_flags + " -lm -lpthread" + null_r
     return __mn_system(link_src)
 
 // v5.13.1 At.2: source-text scan for `@test fn NAME(...)`. The native
@@ -1089,7 +1154,7 @@ fn run_program(filename: String):
     let run_exe: String = __mn_temp_path("mnc_run")
     __mn_file_write(run_ll, rename_main(cr.ir_text))
 
-    // Single-step compile+link via clang (faster than separate clang + gcc).
+    // Compile and link in one step, unless gcc can link: that is faster still.
     // v5.10.0 Win.1b.D: clang resolved via find_clang() — bundled if present,
     // PATH otherwise. Both the fast path and the two-step fallback share it.
     // v5.51.x: archive resolved via find_runtime_archive() so SDK installs
@@ -1097,7 +1162,8 @@ fn run_program(filename: String):
     let clang_bin: String = find_clang()
     let archive: String = find_runtime_archive()
     let compile_cmd: String = clang_bin + " -O0 " + quoted(run_ll) + " " + archive + " -o " + quoted(run_exe) + " -lm -lpthread" + clang_stderr_redirect()
-    let r1: Int = __mn_system(compile_cmd)
+    let mut r1: Int = 1
+    if len(__mn_tool_identity("gcc")) == 0: r1 = __mn_system(compile_cmd)
     if r1 != 0:
         // Fall back to two-step compile+link
         let r1b: Int = __mn_system(clang_bin + " -c -O0 " + quoted(run_ll) + " -o " + quoted(run_o) + clang_stderr_redirect())

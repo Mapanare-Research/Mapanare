@@ -24,9 +24,15 @@ longer needed to certify it.
   MIR before the optimizer runs, and `tests/integration/test_list_parameters.py`
   covers it. A temporary list literal built inside a loop no longer leaks.
 - Known Python compiler gaps: the WebAssembly backend shares a list's elements
-  between all of its copies. In the LLVM backend a list stored in a map, an
-  `Option` or a `Result` is released only if that container never leaves the
-  function that made it; otherwise it leaks.
+  between all of its copies. In the LLVM backend a list stored in a map is
+  released only if the map never leaves the function that made it.
+- The Python LLVM backend releases what an `Option` or `Result` holds:
+  strings, lists, maps, structs, another `Option` or `Result`, and an enum whose
+  payloads are numbers and strings. `mapanare/payload_ownership.py` decides
+  which function does it, and
+  `tests/integration/test_option_result_ownership.py` covers it. These still
+  leak: an `Option` or `Result` inside a list, an enum that a list or a second
+  variable keeps, and a container passed to a function that returns it.
 
 The release plan and the rest of the audit work are tracked in
 `docs/audits/2026-12-16/REMEDIATION.md`.

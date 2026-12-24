@@ -287,7 +287,6 @@ BUILTIN_GENERIC_KINDS = frozenset(
 # Built-in functions: name -> return TypeInfo
 # Calls that the emitters recognize by name. A program may define a function
 # with one of these names; its calls must then not be taken for the builtin.
-# The last line has the C functions that generated code calls.
 EMITTED_BUILTINS = frozenset(
     """append_file byte_at chr file_exists float gpu_available gpu_device_memory gpu_device_name
     gpu_tensor_add gpu_tensor_div gpu_tensor_matmul gpu_tensor_mul gpu_tensor_sub hex_encode
@@ -296,14 +295,39 @@ EMITTED_BUILTINS = frozenset(
     toString typeof write_file
     char_at contains ends_with find replace split starts_with substr to_lower to_upper trim
     trim_end trim_start base64_decode base64_encode block_on length panic pop push sb_append
-    sb_create sb_to_string sha256 spawn
-    abort exit free malloc memcpy memset printf realloc""".split()
+    sb_create sb_to_string sha256 spawn""".split()
+)
+
+# C library functions that the runtime, generated code or the generated C
+# headers use. A program function with one of these names would replace the
+# C one for the whole executable. `c_library_names` in ownership.mn is the
+# same list, and test_scopes_and_closures.py compares it with the runtime.
+C_LIBRARY_NAMES = frozenset(
+    """abort abs accept access acos asin atan atan2 atexit atof atoi atol backtrace
+    backtrace_symbols_fd bcmp bind calloc cbrt ceil clock clock_gettime close closedir
+    connect copysign cos cosh ctime difftime div dlclose dlopen dlsym dprintf dup dup2
+    environ epoll_create1 epoll_ctl epoll_wait erf erfc execvp exit exp exp2 expm1 fabs
+    fclose fdim feof ferror fflush ffs fgetc fgets fileno floor fma fmax fmin fmod fopen fork
+    fprintf fputc fputs fread free freeaddrinfo freopen frexp fscanf fseek fstat ftell fwrite
+    gamma getaddrinfo getc getchar getenv getline getpid getppid gets gettimeofday gmtime
+    gmtime_r hypot index isatty j0 j1 jn kill labs ldexp ldiv lgamma link listen llabs llrint
+    llround localtime localtime_r log log10 log1p log2 logb lrint lround lseek lstat malloc
+    memchr memcmp memcpy memmove memrchr memset mkdir mkstemps mktime modf nan nanosleep
+    nearbyint nextafter open opendir perror pipe poll pow printf putc putchar puts qsort
+    raise rand random read readdir readlink realloc realpath recv remainder remove rename
+    rewind rindex rint rmdir round scalbn scanf select sem_destroy sem_init sem_post sem_wait
+    send setbuf setenv setsockopt sigaction sigemptyset signal sin sinh sleep snprintf socket
+    sprintf sqrt srand sscanf stat stderr stdin stdout stpcpy strcat strchr strcmp strcoll
+    strcpy strcspn strdup strerror strlen strncat strncmp strncpy strnlen strpbrk strrchr
+    strspn strstr strtod strtof strtok strtol strtoll strtoul sysconf system tan tanh tgamma
+    time timegm tmpfile trunc ungetc unlink usleep vfprintf vprintf vsnprintf waitpid write
+    y0 y1 yn""".split()
 )
 
 
 def program_function_name(name: str) -> str:
-    """Name a program's own function so that no emitter takes it for a builtin."""
-    return f"{name}__own" if name in EMITTED_BUILTINS else name
+    """Name a program's own function so that nothing else goes by that name."""
+    return f"{name}__own" if name in EMITTED_BUILTINS or name in C_LIBRARY_NAMES else name
 
 
 BUILTIN_FUNCTIONS: dict[str, TypeInfo] = {
@@ -363,7 +387,7 @@ BUILTIN_FUNCTIONS: dict[str, TypeInfo] = {
     "write_file": VOID_TYPE,
     "append_file": VOID_TYPE,
     "file_exists": TypeInfo(kind=TypeKind.BOOL),
-    "list_dir": TypeInfo(kind=TypeKind.LIST),
+    "list_dir": TypeInfo(kind=TypeKind.LIST, args=[STRING_TYPE]),
     # Network, crypto, regex builtins (v3.42.0)
     "http_get": STRING_TYPE,
     "sha256": STRING_TYPE,
