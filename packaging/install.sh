@@ -116,35 +116,32 @@ fi
 echo "Extracting..."
 tar -xzf "${TMP_DIR}/${ARTIFACT}" -C "$TMP_DIR"
 
-# Install binary
-NEEDS_SUDO=false
-if [ ! -w "$INSTALL_DIR" ]; then
-  NEEDS_SUDO=true
+# Keep the program next to its _internal folder and link to it from
+# INSTALL_DIR. The program looks for _internal beside its own real path,
+# so copying the two into different folders leaves it unable to start.
+mkdir -p "$INSTALL_DIR" 2>/dev/null || true
+SUDO=""
+if [ ! -w "$INSTALL_DIR" ] || { [ -e "${INSTALL_DIR}/../lib" ] && [ ! -w "${INSTALL_DIR}/../lib" ]; }; then
+  SUDO="sudo"
+  $SUDO mkdir -p "$INSTALL_DIR"
 fi
+INSTALL_DIR="$(cd "$INSTALL_DIR" && pwd)"
+MAPANARE_LIB_DIR="$(dirname "$INSTALL_DIR")/lib/mapanare"
 
 echo "Installing to ${INSTALL_DIR}..."
-if [ "$NEEDS_SUDO" = true ]; then
-  sudo cp -f "${TMP_DIR}/mapanare/mapanare" "${INSTALL_DIR}/mapanare"
-  sudo chmod +x "${INSTALL_DIR}/mapanare"
-  # v5.9.0 DX.6: alias mnc -> mapanare so the name in the docs and the
-  # name in the install both work. PyInstaller doesn't look at argv[0].
-  sudo ln -sf "${INSTALL_DIR}/mapanare" "${INSTALL_DIR}/mnc" 2>/dev/null || true
-else
-  cp -f "${TMP_DIR}/mapanare/mapanare" "${INSTALL_DIR}/mapanare"
-  chmod +x "${INSTALL_DIR}/mapanare"
-  ln -sf "${INSTALL_DIR}/mapanare" "${INSTALL_DIR}/mnc" 2>/dev/null || true
-fi
+$SUDO mkdir -p "$MAPANARE_LIB_DIR"
+# Drop the previous version's libraries so the two never mix.
+$SUDO rm -rf "${MAPANARE_LIB_DIR}/_internal"
+$SUDO cp -Rf "${TMP_DIR}/mapanare/." "$MAPANARE_LIB_DIR/"
+$SUDO chmod +x "${MAPANARE_LIB_DIR}/mapanare"
+$SUDO ln -sf "${MAPANARE_LIB_DIR}/mapanare" "${INSTALL_DIR}/mapanare"
+# v5.9.0 DX.6: alias mnc -> mapanare so the name in the docs and the
+# name in the install both work. PyInstaller doesn't look at argv[0].
+$SUDO ln -sf "${MAPANARE_LIB_DIR}/mapanare" "${INSTALL_DIR}/mnc"
 
-# Copy supporting files (shared libs, etc.) if the dist has them
-if [ -d "${TMP_DIR}/mapanare/_internal" ]; then
-  MAPANARE_LIB_DIR="${INSTALL_DIR}/../lib/mapanare"
-  if [ "$NEEDS_SUDO" = true ]; then
-    sudo mkdir -p "$MAPANARE_LIB_DIR"
-    sudo cp -rf "${TMP_DIR}/mapanare/_internal" "$MAPANARE_LIB_DIR/"
-  else
-    mkdir -p "$MAPANARE_LIB_DIR"
-    cp -rf "${TMP_DIR}/mapanare/_internal" "$MAPANARE_LIB_DIR/"
-  fi
+if ! "${INSTALL_DIR}/mapanare" --version >/dev/null; then
+  echo "Error: ${INSTALL_DIR}/mapanare was installed but does not start."
+  exit 1
 fi
 
 # ---------- Install mapanare-up (version manager) ----------
