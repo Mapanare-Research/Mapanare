@@ -444,6 +444,49 @@ jobs:
           TSAN_OPTIONS=halt_on_error=1 ./test_c_runtime_tsan
 
   # ---------------------------------------------------------------------------
+  # Playground: build the site and run its examples in the runner's Chrome.
+  # playground.yml does the same before it deploys from main.
+  # ---------------------------------------------------------------------------
+  playground:
+    name: Playground
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Install Mapanare
+        run: pip install -e ".[dev]"
+
+      - name: Install playground packages
+        working-directory: playground
+        run: npm ci
+
+      - name: Bundle compiler modules
+        run: python playground/scripts/bundle_compiler.py
+
+      - name: Build the site
+        working-directory: playground
+        run: npm run build
+
+      - name: Run the examples in a browser
+        working-directory: playground
+        run: npm run check
+
+      - name: Run programs through the WASM backend
+        run: pytest tests/playground tests/wasm/test_wasm_run.py -v
+
+  # ---------------------------------------------------------------------------
   # WASM cross-compilation (wasm32-wasi via wasmtime, wasm32 compile-only)
   # ---------------------------------------------------------------------------
   wasm:

@@ -93,21 +93,18 @@ const view = new EditorView({ state, parent: editorEl });
 
 // ---- Worker ----
 
-const worker = new Worker(new URL("./worker.js", import.meta.url));
+const worker = new Worker(new URL("./worker.js", import.meta.url), { type: "module" });
 const statusEl = document.getElementById("status");
 const outputEl = document.getElementById("output");
 const btnRun = document.getElementById("btn-run");
 let ready = false;
-
-let activeBackend = "python";
 
 worker.onmessage = (e) => {
   const msg = e.data;
   switch (msg.type) {
     case "ready":
       ready = true;
-      activeBackend = msg.backend || "python";
-      statusEl.textContent = `Ready (${activeBackend === "wasm" ? "WASM" : "Python"})`;
+      statusEl.textContent = "Ready";
       statusEl.className = "status ready";
       btnRun.disabled = false;
       // If there's code in the URL hash, load it
@@ -119,25 +116,31 @@ worker.onmessage = (e) => {
     case "stderr":
       appendOutput(msg.text, "out-error");
       break;
-    case "done": {
-      const backendLabel = msg.backend ? ` [${msg.backend}]` : "";
+    case "done":
       appendOutput(
-        `\n--- ${msg.ok ? "OK" : "FAILED"} (${msg.elapsed.toFixed(0)}ms)${backendLabel} ---`,
+        `\n--- ${msg.ok ? "OK" : "FAILED"} (${msg.elapsed.toFixed(0)}ms) ---`,
         msg.ok ? "out-info" : "out-warn"
       );
       btnRun.disabled = false;
-      statusEl.textContent = `Ready (${activeBackend === "wasm" ? "WASM" : "Python"})`;
+      statusEl.textContent = "Ready";
       statusEl.className = "status ready";
       break;
-    }
     case "error":
-      appendOutput(msg.message, "out-error");
-      statusEl.textContent = "Error";
-      statusEl.className = "status error";
-      btnRun.disabled = false;
+      showLoadError(msg.message);
       break;
   }
 };
+
+// The worker's own script did not load or start.
+worker.onerror = (e) => {
+  showLoadError(`Could not start the compiler: ${e.message || "the worker did not load"}`);
+};
+
+function showLoadError(message) {
+  appendOutput(message, "out-error");
+  statusEl.textContent = "Error";
+  statusEl.className = "status error";
+}
 
 worker.postMessage({ type: "init" });
 btnRun.disabled = true;
