@@ -360,6 +360,12 @@ struct Modules:
     origins: List<SourcePos>
     errors: List<SemanticError>
     types: List<Token>
+    imports: List<Import>
+
+// The file `user` imports the file `used`.
+struct Import:
+    user: String
+    used: String
 
 // One spelling for a path: no "." or "x/.." parts.
 fn plain_path(path: String) -> String:
@@ -393,6 +399,7 @@ fn load_module(mods: Modules, source: String, filename: String) -> Modules:
                 m = module_error(m, program.origins[i], "cannot find module '" + join("::", path) + "'")
             else:
                 if !list_contains(m.files, plain_path(file)): m = load_module(m, __mn_file_read_or_empty(file), file)
+                m.imports.push(new Import { user: plain_path(filename), used: plain_path(file) })
                 m = check_imported_names(m, def_import_items(def), plain_path(file), program.origins[i], join("::", path))
     if len(m.types) > 0: program = parse_with(source, filename, m.types)
     let own: List<Token> = type_names(tokenize(source, filename), filename)
@@ -462,9 +469,29 @@ fn alias_all(fns: List<FnDefData>, aliases: List<Alias>) -> List<FnDefData>:
     for i in 0..len(fns): result[i].aliases = aliases
     return result
 
+// Whether `file` defines `name`, or, with `public`, offers it to other files. A
+// renamed definition is still found by its first name, the part before the dot.
+fn defines(mods: Modules, file: String, name: String, public: Bool) -> Bool:
+    for i in 0..len(mods.defs):
+        let known: String = def_name(mods.defs[i])
+        if (known == name || known.starts_with(name + ".")) && plain_path(mods.origins[i].file) == file:
+            if !public || is_public_fn(mods.defs[i]): return true
+    return false
+
+// Another file with a public `name` that some file imports along with `file`, so
+// that the name could mean either; or "".
+fn imported_with(mods: Modules, name: String, file: String) -> String:
+    for i in 0..len(mods.imports):
+        for j in 0..len(mods.imports):
+            let one: Import = mods.imports[i]
+            let two: Import = mods.imports[j]
+            if one.used == file && one.user == two.user && two.used != file && defines(mods, two.used, name, true): return two.used
+    return ""
+
 // Give every definition a name of its own. A module always means its own
 // function or constant first. The main file keeps its names, then public
-// functions do; the others are renamed and reached through an alias.
+// functions do; the others are renamed and reached through an alias. The files
+// that import a renamed public function get the alias too.
 fn settle_names(mods: Modules) -> Modules:
     let mut m: Modules = mods
     let no_names: List<String> = []
@@ -496,14 +523,22 @@ fn settle_names(mods: Modules) -> Modules:
                 // `i` takes the plain name if it has the better claim to it.
                 let takes: Bool = plain_path(here) == root || (is_public_fn(m.defs[i]) && !is_public_fn(m.defs[other]))
                 if is_public_fn(m.defs[i]) && is_public_fn(m.defs[other]) && plain_path(here) != root:
-                    m = module_error(m, m.origins[i], "'" + name + "' is public both here and in " + there)
+                    let rival: String = imported_with(m, name, plain_path(here))
+                    if rival != "": m = module_error(m, m.origins[i], "'" + name + "' is public both here and in " + rival)
                 let mut loser: Int = i
                 if takes:
                     loser = other
                     holders[at] = i
                 let target: String = name + "." + str(loser)
-                owners.push(m.origins[loser].file)
+                let file: String = plain_path(m.origins[loser].file)
+                owners.push(file)
                 aliases.push(new Alias { name: name, target: target })
+                if is_public_fn(m.defs[loser]):
+                    for j in 0..len(m.imports):
+                        let user: String = m.imports[j].user
+                        if m.imports[j].used == file && !defines(m, user, name, false):
+                            owners.push(user)
+                            aliases.push(new Alias { name: name, target: target })
                 m.defs[loser] = rename_def(m.defs[loser], target)
     if len(aliases) == 0 && len(dropped) == 0: return m
     let mut defs: List<Definition> = []
@@ -511,7 +546,7 @@ fn settle_names(mods: Modules) -> Modules:
     for i in 0..len(m.defs):
         let mut own: List<Alias> = []
         for j in 0..len(aliases):
-            if owners[j] == m.origins[i].file: own.push(aliases[j])
+            if owners[j] == plain_path(m.origins[i].file): own.push(aliases[j])
         let mut drop: Bool = false
         for j in 0..len(dropped):
             if dropped[j] == i: drop = true
@@ -534,7 +569,7 @@ fn compile(source: String, filename: String) -> CompileResult = compile_for(sour
 // `target` is an LLVM triple, or "" for the machine running the compiler.
 fn compile_for(source: String, filename: String, target: String) -> CompileResult:
     // Stages 1 and 2: parse the file and everything it imports
-    let mods: Modules = settle_names(load_module(new Modules { files: [], defs: [], origins: [], errors: [], types: [] }, source, filename))
+    let mods: Modules = settle_names(load_module(new Modules { files: [], defs: [], origins: [], errors: [], types: [], imports: [] }, source, filename))
     if len(mods.errors) > 0: return new_compile_result(false, "", mods.errors)
     let mut resolved: Program = start(mods.defs)
     resolved.origins = mods.origins

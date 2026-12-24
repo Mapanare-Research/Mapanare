@@ -201,14 +201,18 @@ fn main() -> Int {
         schema
     )
     match r {
-        Ok(json) => print("ASK_OK: " + json),
+        Ok(json) => {
+            match from_json::<Answer>(json) {
+                Ok(answer) => print("greeting=" + answer.greeting),
+                Err(e) => print("DECODE_ERR: " + e.message)
+            }
+        },
         Err(e) => print("ASK_ERR: " + ask_error_message(e))
     }
-    print("PASSED test_ai_ask_live")
     return 0
 }
 """
     combined = stdlib_source + "\n\n// === live test ===\n\n" + main_body
     env = dict(os.environ)
     stdout = _compile_link_run(combined, "test_ai_ask_live", runtime_archive, tmp_path, run_env=env)
-    assert "PASSED" in stdout
+    assert "greeting=hi" in stdout.lower(), stdout

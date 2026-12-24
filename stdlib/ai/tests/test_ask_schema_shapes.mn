@@ -1,12 +1,6 @@
-// v5.40.0 Ai.3 — schema generation across the struct shapes that
-// v5.39.x's typed-serde round-trip closes. __struct_meta::<T>() is
-// already a compile-time intrinsic (v4.48.0); v5.40.0 just verifies
-// every shape produces a JSON Schema string compatible with what an
-// LLM provider's structured-output mode will accept.
-//
-// Falsifiability: removing any branch from _lower_struct_meta or the
-// sister _json_type helper would drop one of the asserted "type:"
-// substrings.
+// __struct_meta::<T>() describes every field of T in full: the items of a
+// list, the values of a map, and the fields of a nested struct. The text goes
+// into the prompt, and the reply is checked against the same text.
 
 struct Plain { name: String, count: Int }
 struct WithFloat { ratio: Float }
@@ -38,7 +32,7 @@ fn case_with_bool() -> Bool {
 
 fn case_with_list() -> Bool {
     pon s: String = __struct_meta::<WithList>()
-    da s.contains("\"tags\": {\"type\": \"array\"}")
+    da s.contains("\"tags\": {\"type\": \"array\", \"items\": {\"type\": \"string\"}}")
 }
 
 fn case_with_opt() -> Bool {
@@ -53,18 +47,12 @@ fn case_with_opt() -> Bool {
 fn case_nested() -> Bool {
     pon s: String = __struct_meta::<Nested>()
     si s.contains("\"name\": {\"type\": \"string\"}") == false { da false }
-    // Nested struct fields drop through to the default ("string")
-    // bucket pre-Ai.\* schema-recursion work; v5.41.x is a candidate
-    // for proper $ref / nested-object handling.
-    da true
+    da s.contains("\"inner\": {\"type\": \"object\", \"properties\": {\"x\": {\"type\": \"integer\"}}, \"required\": [\"x\"]}")
 }
 
 fn case_with_map() -> Bool {
     pon s: String = __struct_meta::<WithMap>()
-    // Map fields fall through to "string" today; structured-output
-    // providers tolerate a flat string description and the
-    // round-trip post-call is what enforces shape.
-    da s.contains("\"lookup\":")
+    da s.contains("\"lookup\": {\"type\": \"object\", \"additionalProperties\": {\"type\": \"integer\"}}")
 }
 
 fn main() -> Int {

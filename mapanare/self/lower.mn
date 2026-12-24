@@ -6,6 +6,7 @@
 // State management (LowerState, lookups, type resolution) is in lower_state.mn.
 
 import self::ast
+import self::parser
 import self::mir
 import self::lower_state
 import self::ownership
@@ -1888,37 +1889,208 @@ fn lower_type_applied_call(st: LowerState, applied: Expr, args: List<Value>) -> 
     name = own_name(st, name)
     let annotations: List<TypeExpr> = expr_type_apply_args(applied)
     if name == "__struct_meta" && len(annotations) == 1:
-        return lower_native_struct_meta(st, type_expr_name(annotations[0]))
+        return lower_json_schema(st, lower_resolve_type_checked(st, annotations[0]), name)
     let mut concrete: List<MIRType> = []
     for i in 0..len(annotations): concrete.push(lower_resolve_type_checked(st, annotations[i]))
     let generic_fn: Option<FnDefData> = find_generic_fn(st, name)
     match generic_fn:
         Some(gfn) => return lower_specialized_call(st, gfn, args, concrete)
-        _ => return new_lower_result(void_value(), st)
+        _ => {}
+    if (name == "from_json" || name == "decode_to") && len(concrete) == 1: return lower_typed_decode(st, name, concrete[0], args)
+    return new_lower_result(void_value(), st)
 
-fn native_schema_type(ty: MIRType) -> String:
-    if ty.kind == TK_INT(): return "integer"
-    if ty.kind == TK_FLOAT(): return "number"
-    if ty.kind == TK_BOOL(): return "boolean"
-    if ty.kind == TK_LIST(): return "array"
-    if ty.kind == TK_OPTION() && len(ty.args) > 0: return native_schema_type(ty.args[0])
-    return "string"
+// ---------------------------------------------------------------------------
+// Typed JSON
+//
+// `__struct_meta::<T>()` is the JSON schema of struct T. `from_json::<T>(text)`
+// and `decode_to::<T>(value)` check their input against it with encoding::json,
+// then read the fields. The functions that read them are written here as
+// Mapanare source and compiled like any others.
+// ---------------------------------------------------------------------------
 
-fn lower_native_struct_meta(st: LowerState, name: String) -> LowerResult:
-    let mut props: List<String> = []
+// The schema text is the same as the one `_json_schema` in mapanare/lower.py
+// writes. `inside` names the types being described, so that a recursive one can
+// be refused.
+fn json_schema(st: LowerState, ty: MIRType, call: String, inside: List<String>) -> String:
+    if ty.kind == TK_STRING(): return "{\"type\": \"string\"}"
+    if ty.kind == TK_INT(): return "{\"type\": \"integer\"}"
+    if ty.kind == TK_FLOAT(): return "{\"type\": \"number\"}"
+    if ty.kind == TK_BOOL(): return "{\"type\": \"boolean\"}"
+    if ty.kind == TK_LIST() && len(ty.args) > 0:
+        return "{\"type\": \"array\", \"items\": " + json_schema(st, ty.args[0], call, inside) + "}"
+    if ty.kind == TK_OPTION() && len(ty.args) > 0:
+        return "{\"anyOf\": [" + json_schema(st, ty.args[0], call, inside) + ", {\"type\": \"null\"}]}"
+    if ty.kind == TK_MAP() && len(ty.args) > 1 && !is_signal_type(ty):
+        if ty.args[0].kind != TK_STRING(): emit_failure(call + ": Map<K, V> requires K = String (got " + json_type_text(ty.args[0]) + ")")
+        return "{\"type\": \"object\", \"additionalProperties\": " + json_schema(st, ty.args[1], call, inside) + "}"
+    if ty.name == "JsonValue": return "{}"
+    if list_contains_str(inside, ty.name): emit_failure(call + ": '" + ty.name + "' contains itself, which has no JSON schema")
+    let within: List<String> = inside + [ty.name]
+    if is_enum_name(st, ty.name): return json_enum_schema(st, ty.name, call, within)
+    if !is_struct_name(st, ty.name): emit_failure(call + ": a value of type '" + json_type_text(ty) + "' has no JSON form")
+    let mut members: List<String> = []
     let mut required: List<String> = []
-    for struct_idx in 0..len(st.struct_fields):
-        let info: StructFieldInfo = st.struct_fields[struct_idx]
-        if info.name == name:
-            for fi in 0..len(info.field_names):
-                let field: String = "\"" + info.field_names[fi] + "\""
-                let ty: MIRType = info.field_types[fi]
-                props.push(field + ": {\"type\": \"" + native_schema_type(ty) + "\"}")
-                if ty.kind != TK_OPTION(): required.push(field)
-    let schema: String = "{\"type\": \"object\", \"properties\": {" + join(", ", props) + "}, \"required\": [" + join(", ", required) + "]}"
+    for i in 0..len(st.struct_fields):
+        let info: StructFieldInfo = st.struct_fields[i]
+        if info.name == ty.name:
+            for j in 0..len(info.field_names):
+                let field: String = "\"" + info.field_names[j] + "\""
+                let field_ty: MIRType = info.field_types[j]
+                // An Option field may be absent or null.
+                if field_ty.kind == TK_OPTION() && len(field_ty.args) > 0:
+                    members.push(field + ": " + json_schema(st, field_ty.args[0], call, within))
+                else:
+                    members.push(field + ": " + json_schema(st, field_ty, call, within))
+                    required.push(field)
+    return "{\"type\": \"object\", \"properties\": {" + join(", ", members) + "}, \"required\": [" + join(", ", required) + "]}"
+
+// A variant without a payload is its name. One with a payload is an object with
+// the name as its only key; several payloads are an array.
+fn json_enum_schema(st: LowerState, name: String, call: String, inside: List<String>) -> String:
+    let variants: List<EnumVariantInfo> = enum_variant_infos(st, name)
+    let mut names: List<String> = []
+    let mut forms: List<String> = []
+    for i in 0..len(variants):
+        if len(variants[i].payload_types) == 0: names.push("\"" + variants[i].name + "\"")
+    if len(names) > 0: forms.push("{\"enum\": [" + join(", ", names) + "]}")
+    for i in 0..len(variants):
+        let payload: List<MIRType> = variants[i].payload_types
+        if len(payload) > 0:
+            let mut items: List<String> = []
+            for j in 0..len(payload): items.push(json_schema(st, payload[j], call, inside))
+            let mut form: String = items[0]
+            if len(items) > 1: form = "{\"type\": \"array\", \"prefixItems\": [" + join(", ", items) + "]}"
+            let key: String = "\"" + variants[i].name + "\""
+            forms.push("{\"type\": \"object\", \"properties\": {" + key + ": " + form + "}, \"required\": [" + key + "], \"additionalProperties\": false}")
+    if len(forms) == 1: return forms[0]
+    return "{\"anyOf\": [" + join(", ", forms) + "]}"
+
+fn enum_variant_infos(st: LowerState, name: String) -> List<EnumVariantInfo>:
+    for i in 0..len(st.module.enums):
+        if st.module.enums[i].name == name: return st.module.enums[i].variants
+    return []
+
+fn lower_json_schema(st: LowerState, ty: MIRType, call: String) -> LowerResult:
+    if !is_struct_name(st, ty.name): emit_failure(call + ": '" + json_type_text(ty) + "' is not a struct")
+    let schema: String = json_schema(st, ty, call, [])
     let dest: LowerResult = make_value(st, mir_string(), "schema")
     let s: LowerState = emit_instr(dest.state, Instruction::Const(dest.value, mir_string(), schema))
     return new_lower_result(dest.value, s)
+
+// `name` is from_json, which takes text, or decode_to, which takes a JsonValue.
+fn lower_typed_decode(st: LowerState, name: String, ty: MIRType, args: List<Value>) -> LowerResult:
+    let schema: LowerResult = lower_json_schema(st, ty, name)
+    let made: String = mangle_generic_name(name, [ty])
+    let mut s: LowerState = schema.state
+    if !is_already_specialized(s, made):
+        let mut given: String = "JsonValue"
+        let mut check: String = "json_check_value"
+        if name == "from_json":
+            given = "String"
+            check = "json_decode_checked"
+        s = add_json_reader(s, ty)
+        s = add_json_function(s, [
+            "fn " + made + "(given: " + given + ", schema: String) -> Result<" + ty.name + ", JsonError>:",
+            "    match " + check + "(given, schema):",
+            "        Ok(value) => return Ok(" + json_read(ty, "value") + ")",
+            "        Err(error) => return Err(error)"
+        ])
+    let result: MIRType = new_mir_type_with_args("Result", TK_RESULT(), [ty, mir_struct("JsonError")])
+    let dest: LowerResult = make_value(s, result, "t")
+    return new_lower_result(dest.value, emit_instr(dest.state, Instruction::Call(dest.value, made, args + [schema.value])))
+
+// Source for reading a value of type `ty` out of the JsonValue `from`.
+fn json_read(ty: MIRType, from: String) -> String:
+    if ty.name == "JsonValue": return from
+    if ty.kind == TK_FLOAT(): return "json_number_value(" + from + ")"
+    return mangle_generic_name("json_read", [ty]) + "(" + from + ")"
+
+// Adds the function that `json_read` calls for `ty`, and those it needs itself.
+// The value has passed the check, so any other shape is a bug in the compiler.
+fn add_json_reader(st: LowerState, ty: MIRType) -> LowerState:
+    let name: String = mangle_generic_name("json_read", [ty])
+    if ty.name == "JsonValue" || ty.kind == TK_FLOAT() || is_already_specialized(st, name): return st
+    let mut s: LowerState = st
+    let mut lines: List<String> = ["fn " + name + "(value: JsonValue) -> " + json_type_text(ty) + ":"]
+    if ty.kind == TK_LIST():
+        s = add_json_reader(s, ty.args[0])
+        lines.push("    let mut out: " + json_type_text(ty) + " = []")
+        lines.push("    match value:")
+        lines.push("        Array(items) =>:")
+        lines.push("            for i in 0..len(items): out.push(" + json_read(ty.args[0], "items[i]") + ")")
+        lines.push("            return out")
+    else if ty.kind == TK_MAP():
+        s = add_json_reader(s, ty.args[1])
+        lines.push("    let mut out: " + json_type_text(ty) + " = #{}")
+        lines.push("    match value:")
+        lines.push("        Object(entries) =>:")
+        lines.push("            for key in entries: out[key] = " + json_read(ty.args[1], "entries[key]"))
+        lines.push("            return out")
+    else:
+        lines.push("    match value:")
+        if ty.kind == TK_STRING(): lines.push("        Str(plain) => return plain")
+        if ty.kind == TK_INT(): lines.push("        Int(plain) => return plain")
+        if ty.kind == TK_BOOL(): lines.push("        Bool(plain) => return plain")
+        if ty.kind == TK_OPTION():
+            s = add_json_reader(s, ty.args[0])
+            lines.push("        Null => return none")
+            lines.push("        _ => return Some(" + json_read(ty.args[0], "value") + ")")
+        if is_enum_name(st, ty.name):
+            let variants: List<EnumVariantInfo> = enum_variant_infos(st, ty.name)
+            for i in 0..len(variants):
+                for j in 0..len(variants[i].payload_types): s = add_json_reader(s, variants[i].payload_types[j])
+            lines = lines + json_enum_arms(ty.name, variants)
+        else if is_struct_name(st, ty.name):
+            let mut fields: List<String> = []
+            for i in 0..len(st.struct_fields):
+                let info: StructFieldInfo = st.struct_fields[i]
+                if info.name == ty.name:
+                    for j in 0..len(info.field_names):
+                        let field: String = info.field_names[j]
+                        let field_ty: MIRType = info.field_types[j]
+                        s = add_json_reader(s, field_ty)
+                        let mut from: String = "entries[\"" + field + "\"]"
+                        if field_ty.kind == TK_OPTION(): from = "json_member_or_null(entries, \"" + field + "\")"
+                        fields.push(field + ": " + json_read(field_ty, from))
+            lines.push("        Object(entries) => return new " + ty.name + " { " + join(", ", fields) + " }")
+    if ty.kind != TK_OPTION(): lines.push("        _ => {}")
+    lines.push("    panic(\"unchecked JSON value\")")
+    return add_json_function(s, lines)
+
+fn json_enum_arms(name: String, variants: List<EnumVariantInfo>) -> List<String>:
+    let mut plain: List<String> = []
+    let mut carrying: List<String> = []
+    for i in 0..len(variants):
+        let variant: String = variants[i].name
+        let payload: List<MIRType> = variants[i].payload_types
+        if len(payload) == 0:
+            plain.push("            if text == \"" + variant + "\": return " + name + "::" + variant)
+        if len(payload) == 1:
+            carrying.push("            if entries.contains_key(\"" + variant + "\"): return " + name + "::" + variant + "(" + json_read(payload[0], "entries[\"" + variant + "\"]") + ")")
+        if len(payload) > 1:
+            let mut items: List<String> = []
+            for j in 0..len(payload): items.push(json_read(payload[j], "items[" + str(j) + "]"))
+            carrying.push("            if entries.contains_key(\"" + variant + "\"):")
+            carrying.push("                match entries[\"" + variant + "\"]:")
+            carrying.push("                    Array(items) => return " + name + "::" + variant + "(" + join(", ", items) + ")")
+            carrying.push("                    _ => {}")
+    let mut arms: List<String> = []
+    if len(plain) > 0: arms = ["        Str(text) =>:"] + plain
+    if len(carrying) > 0: arms = arms + ["        Object(entries) =>:"] + carrying
+    return arms
+
+fn json_type_text(ty: MIRType) -> String:
+    if ty.kind == TK_STRUCT() || ty.kind == TK_ENUM(): return ty.name
+    if is_signal_type(ty): return "Signal<" + json_type_text(ty.args[1]) + ">"
+    let mut args: List<String> = []
+    for i in 0..len(ty.args): args.push(json_type_text(ty.args[i]))
+    if len(args) == 0: return kind_to_type_name(ty.kind)
+    return kind_to_type_name(ty.kind) + "<" + join(", ", args) + ">"
+
+fn add_json_function(st: LowerState, lines: List<String>) -> LowerState:
+    let program: Program = parse(join("\n", lines) + "\n", "")
+    let made: FnDefData = def_fn_data(program.definitions[0])
+    return lower_fn(register_definition(st, Definition::FnDef(made)), made, "")
 
 fn find_type_param_index(type_params: List<String>, name: String) -> Int:
     let mut i: Int = 0

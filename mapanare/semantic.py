@@ -240,6 +240,7 @@ class Symbol:
     mutable: bool = False
     node: ASTNode | None = None
     const_value: ConstantValue | None = None
+    computed_signal: bool = False
 
 
 class Scope:
@@ -1132,9 +1133,15 @@ class SemanticChecker:
                 # pre-parsed JsonValue. Same return type either way.
                 if len(expr.type_args) != 1:
                     self._error(f"{name} expects exactly one type argument", expr)
+                arg_kind = "String" if name == "from_json" else "JsonValue"
                 if len(expr.args) != 1:
-                    arg_kind = "String" if name == "from_json" else "JsonValue"
                     self._error(f"{name} expects exactly one argument ({arg_kind})", expr)
+                want = STRING_TYPE
+                if name == "decode_to":
+                    want = TypeInfo(kind=TypeKind.ENUM, name="JsonValue")
+                for arg, got in zip(expr.args, arg_types):
+                    if got.kind != TypeKind.ERROR and not want.is_compatible_with(got):
+                        self._error(f"{name} takes a {arg_kind}, got {_type_display(got)}", arg)
                 type_arg = expr.type_args[0]
                 type_name = type_arg.name if hasattr(type_arg, "name") else ""
                 return TypeInfo(
@@ -1288,6 +1295,13 @@ class SemanticChecker:
             return VOID_TYPE
         if isinstance(expr.target, FieldAccessExpr) and expr.target.field_name == "value":
             obj_type = self._infer_expr(expr.target.object)
+            if isinstance(expr.target.object, Identifier):
+                name = expr.target.object.name
+                sym = self.current_scope.lookup(name)
+                if sym is not None and sym.computed_signal:
+                    self._error(
+                        f"Cannot assign to '{name}.value': '{name}' is a computed signal", expr
+                    )
             if obj_type.kind == TypeKind.SIGNAL and obj_type.args:
                 payload = obj_type.args[0]
                 if (
@@ -1995,6 +2009,7 @@ class SemanticChecker:
                 kind=SymbolKind.VARIABLE,
                 type_info=resolved,
                 mutable=let.mutable,
+                computed_signal=isinstance(let.value, SignalExpr) and let.value.is_computed,
             ),
         )
 

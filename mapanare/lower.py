@@ -2629,10 +2629,9 @@ class MIRLowerer:
                 # v5.36.0 Js.4 (Shape B): alias of encode_struct
                 return self._lower_encode_struct(expr, args[0])
             if fn_name == "decode_to" and len(args) == 1:
-                return self._lower_decode_to(expr, args[0])
+                return self._lower_typed_decode(expr, args[0], "json_check_value")
             if fn_name == "from_json" and len(args) == 1:
-                # v5.36.0 Js.4 (Shape B): parse + decode_to chain
-                return self._lower_from_json(expr, args[0])
+                return self._lower_typed_decode(expr, args[0], "json_decode_checked")
             if fn_name == "__struct_meta" and len(args) == 0:
                 return self._lower_struct_meta(expr)
 
@@ -3037,47 +3036,103 @@ class MIRLowerer:
         return final
 
     def _lower_struct_meta(self, expr: CallExpr) -> Value:
-        """Lower __struct_meta::<T>() — returns JSON schema string for struct T (v4.48.0)."""
-        type_arg = expr.type_args[0]
-        struct_name = type_arg.name if hasattr(type_arg, "name") else ""
-        fields = self._module.structs.get(struct_name, [])
+        """Lower __struct_meta::<T>(): the JSON Schema of struct T, as a constant."""
+        return self._json_schema_const(expr)[1]
 
-        # Map Mapanare types to JSON schema types
-        def _json_type(ftype: MIRType) -> str:
-            kind = ftype.type_info.kind
-            if kind == TypeKind.STRING:
-                return "string"
-            if kind == TypeKind.INT:
-                return "integer"
-            if kind == TypeKind.FLOAT:
-                return "number"
-            if kind == TypeKind.BOOL:
-                return "boolean"
-            if kind == TypeKind.LIST:
-                return "array"
-            if kind == TypeKind.OPTION:
-                # Optional fields: use the inner type
-                if ftype.type_info.args:
-                    return _json_type(MIRType(ftype.type_info.args[0]))
-                return "string"
-            return "string"
+    def _json_schema_const(self, expr: CallExpr) -> tuple[MIRType, Value]:
+        """The struct a typed JSON call names, and its schema as a string constant."""
+        call = expr.callee.name if isinstance(expr.callee, Identifier) else ""
+        name = getattr(expr.type_args[0], "name", "")
+        if self._json_struct(name) is None:
+            raise RuntimeError(f"{call}: '{name}' is not a struct")
+        target = MIRType(TypeInfo(kind=TypeKind.STRUCT, name=name))
+        schema = self._make_value(ty=mir_string())
+        self._emit(Const(dest=schema, ty=mir_string(), value=self._json_schema(target, call)))
+        return target, schema
 
-        # Build JSON schema at compile time as a constant string
-        props: list[str] = []
-        required: list[str] = []
-        for fname, ftype in fields:
-            jtype = _json_type(ftype)
-            props.append(f'"{fname}": {{"type": "{jtype}"}}')
-            if ftype.type_info.kind != TypeKind.OPTION:
-                required.append(f'"{fname}"')
+    def _json_struct(self, name: str) -> list[tuple[str, MIRType]] | None:
+        """The fields of a struct of this module or of an imported one."""
+        if name in self._module.structs:
+            return self._module.structs[name]
+        return self._imported_struct_defs.get(name)
 
-        props_str = ", ".join(props)
-        req_str = ", ".join(required)
-        schema = f'{{"type": "object", "properties": {{{props_str}}}, ' f'"required": [{req_str}]}}'
+    def _json_enum(self, name: str) -> list[tuple[str, list[MIRType]]] | None:
+        """The variants of an enum that is read by name, so not JsonValue."""
+        if name in ("Option", "Result") or name.split("__")[-1] == "JsonValue":
+            return None
+        if name in self._module.enums:
+            return self._module.enums[name]
+        return self._imported_enum_defs.get(name)
 
-        dest = self._make_value(ty=mir_string())
-        self._emit(Const(dest=dest, ty=mir_string(), value=schema))
-        return dest
+    def _json_schema(self, ty: MIRType, call: str, inside: tuple[str, ...] = ()) -> str:
+        """JSON Schema text for a declared type.
+
+        ``json_schema`` in mapanare/self/lower.mn writes the same text, and
+        ``json_mismatch`` in stdlib/encoding/json.mn reads it. ``inside`` names
+        the types being described, so that a recursive one can be refused.
+        """
+        info = ty.type_info
+
+        def inner(t: TypeInfo | MIRType) -> str:
+            nested = t if isinstance(t, MIRType) else MIRType(t)
+            return self._json_schema(nested, call, (*inside, info.name))
+
+        plain = {
+            TypeKind.STRING: "string",
+            TypeKind.INT: "integer",
+            TypeKind.FLOAT: "number",
+            TypeKind.BOOL: "boolean",
+        }.get(info.kind)
+        if plain:
+            return f'{{"type": "{plain}"}}'
+        if info.kind == TypeKind.LIST and info.args:
+            return f'{{"type": "array", "items": {inner(info.args[0])}}}'
+        if info.kind == TypeKind.OPTION and info.args:
+            return f'{{"anyOf": [{inner(info.args[0])}, {{"type": "null"}}]}}'
+        if info.kind == TypeKind.MAP and len(info.args) == 2:
+            if info.args[0].kind != TypeKind.STRING:
+                raise RuntimeError(
+                    f"{call}: Map<K, V> requires K = String (got {info.args[0].kind.name})"
+                )
+            return f'{{"type": "object", "additionalProperties": {inner(info.args[1])}}}'
+        if info.name.split("__")[-1] == "JsonValue":
+            return "{}"
+        if info.name in inside:
+            raise RuntimeError(f"{call}: '{info.name}' contains itself, which has no JSON schema")
+        variants = self._json_enum(info.name)
+        if variants is not None:
+            forms = []
+            names = [f'"{name}"' for name, payload in variants if not payload]
+            if names:
+                forms.append(f'{{"enum": [{", ".join(names)}]}}')
+            for name, payload in variants:
+                if not payload:
+                    continue
+                form = inner(payload[0])
+                if len(payload) > 1:
+                    items = ", ".join(inner(item) for item in payload)
+                    form = f'{{"type": "array", "prefixItems": [{items}]}}'
+                forms.append(
+                    f'{{"type": "object", "properties": {{"{name}": {form}}}, '
+                    f'"required": ["{name}"], "additionalProperties": false}}'
+                )
+            return forms[0] if len(forms) == 1 else f'{{"anyOf": [{", ".join(forms)}]}}'
+        fields = self._json_struct(info.name)
+        if fields is not None:
+            members = []
+            required = []
+            for name, field in fields:
+                # An Option field may be absent or null.
+                if field.kind == TypeKind.OPTION and field.type_info.args:
+                    members.append(f'"{name}": {inner(field.type_info.args[0])}')
+                else:
+                    members.append(f'"{name}": {inner(field)}')
+                    required.append(f'"{name}"')
+            return (
+                f'{{"type": "object", "properties": {{{", ".join(members)}}}, '
+                f'"required": [{", ".join(required)}]}}'
+            )
+        raise RuntimeError(f"{call}: a value of type '{info}' has no JSON form")
 
     def _encode_field_to_json(self, field_val: Value, ftype: MIRType) -> Value:
         """Generate MIR to convert a field value to its JSON string representation."""
@@ -3669,104 +3724,63 @@ class MIRLowerer:
                 ("col", mir_int()),
             ]
 
-    def _lower_decode_to(self, expr: CallExpr, json_val: Value) -> Value:
-        """Lower decode_to::<T>(json_value) — deserialize JsonValue to struct.
+    def _lower_typed_decode(self, expr: CallExpr, source: Value, checker: str) -> Value:
+        """Lower from_json::<T>(text) and decode_to::<T>(value) to a Result.
 
-        Takes a JsonValue (already parsed), extracts Object variant's map,
-        looks up each struct field by key, converts to proper type, constructs struct.
-        v5.39.4 Js.4.D.2: factored out _emit_decode_struct_inline so the
-        nested-struct field decoder can reuse the field-extraction body
-        without the outer Result-wrap + tag-check.
+        ``checker`` is the function in stdlib/encoding/json.mn that checks the
+        input against the schema of T. Fields are read only from a value that
+        passed, so the code that reads them needs no fallback.
         """
         self._ensure_json_types_registered()
-        type_arg = expr.type_args[0]
-        struct_name = type_arg.name if hasattr(type_arg, "name") else ""
+        target, schema = self._json_schema_const(expr)
+        json_error = TypeInfo(kind=TypeKind.STRUCT, name="JsonError")
+        json_value = TypeInfo(kind=TypeKind.ENUM, name="JsonValue")
 
-        # v5.36.0 Js.4: result_ty must carry type args so the user's match
-        # arms extract the correct payload shape. Pre-fix this was a bare
-        # `Result` with no args; downstream Phi merges + Ok extraction
-        # produced `ptr` instead of `{i64, i64, ...}` for the Point payload.
-        # Bug stayed latent because tests/stdlib/test_struct_json.py only
-        # checked compilation-to-IR-text, never link.
-        result_ty = MIRType(
-            TypeInfo(
-                kind=TypeKind.RESULT,
-                name="Result",
-                args=[
-                    TypeInfo(kind=TypeKind.STRUCT, name=struct_name),
-                    TypeInfo(kind=TypeKind.STRUCT, name="JsonError"),
-                ],
-            )
-        )
-        err_struct_ty = MIRType(TypeInfo(kind=TypeKind.STRUCT, name="JsonError"))
+        def result_of(ok: TypeInfo) -> MIRType:
+            return MIRType(TypeInfo(kind=TypeKind.RESULT, name="Result", args=[ok, json_error]))
 
-        # Step 1: Check if json_val is an Object variant
+        checked = self._make_value(ty=result_of(json_value))
+        self._emit(Call(dest=checked, fn_name=checker, args=[source, schema]))
         tag = self._make_value(ty=mir_int())
-        self._emit(EnumTag(dest=tag, enum_val=json_val))
+        self._emit(EnumTag(dest=tag, enum_val=checked))
+        ok_bb = self._new_block(self._fresh_block("typed_decode_ok"))
+        err_bb = self._new_block(self._fresh_block("typed_decode_err"))
+        merge_bb = self._new_block(self._fresh_block("typed_decode_merge"))
+        self._emit(Switch(tag=tag, cases=[("Ok", ok_bb.label)], default_block=err_bb.label))
 
-        obj_bb = self._new_block("decode_object")
-        err_bb = self._new_block("decode_type_err")
-        merge_bb = self._new_block("decode_merge")
-
-        self._emit(Switch(tag=tag, cases=[("Object", obj_bb.label)], default_block=err_bb.label))
-
-        # Error path: not an Object
-        self._set_block(err_bb)
-        err_msg = self._make_value(ty=mir_string())
-        self._emit(Const(dest=err_msg, ty=mir_string(), value="expected JSON object"))
-        err_line = self._make_value(ty=mir_int())
-        self._emit(Const(dest=err_line, ty=mir_int(), value=0))
-        err_col = self._make_value(ty=mir_int())
-        self._emit(Const(dest=err_col, ty=mir_int(), value=0))
-        err_struct = self._make_value(ty=err_struct_ty)
-        self._emit(
-            StructInit(
-                dest=err_struct,
-                struct_type=err_struct_ty,
-                fields=[("message", err_msg), ("line", err_line), ("col", err_col)],
-            )
-        )
-        self._emit_struct_field_moves([err_msg, err_line, err_col])
-        err_result = self._make_value(ty=result_ty)
-        self._emit(WrapErr(dest=err_result, val=err_struct))
-        self._emit(Move(value=err_struct))
-        self._emit(Jump(target=merge_bb.label))
-        assert self._block is not None
-        err_exit = self._block.label
-
-        # Object path: shared inline decoder
-        self._set_block(obj_bb)
-        struct_val = self._emit_decode_struct_inline(json_val, struct_name)
-
-        # Wrap in Ok
-        ok_result = self._make_value(ty=result_ty)
-        self._emit(WrapOk(dest=ok_result, val=struct_val))
-        self._emit(Move(value=struct_val))
+        self._set_block(ok_bb)
+        value = self._make_value(ty=MIRType(json_value))
+        self._emit(EnumPayload(dest=value, enum_val=checked, variant="Ok", payload_idx=0))
+        decoded = self._emit_decode_struct_inline(value, target.type_info.name)
+        ok_result = self._make_value(ty=result_of(target.type_info))
+        self._emit(WrapOk(dest=ok_result, val=decoded))
+        self._emit(Move(value=decoded))
         self._emit(Jump(target=merge_bb.label))
         assert self._block is not None
         ok_exit = self._block.label
 
-        # Merge block
+        self._set_block(err_bb)
+        error = self._make_value(ty=MIRType(json_error))
+        self._emit(EnumPayload(dest=error, enum_val=checked, variant="Err", payload_idx=0))
+        err_result = self._make_value(ty=result_of(target.type_info))
+        self._emit(WrapErr(dest=err_result, val=error))
+        self._emit(Move(value=error))
+        self._emit(Jump(target=merge_bb.label))
+
         self._set_block(merge_bb)
-        final = self._make_value(ty=result_ty)
-        self._emit(Phi(dest=final, incoming=[(err_exit, err_result), (ok_exit, ok_result)]))
+        final = self._make_value(ty=result_of(target.type_info))
+        self._emit(Phi(dest=final, incoming=[(ok_exit, ok_result), (err_bb.label, err_result)]))
         return final
 
     def _emit_decode_struct_inline(self, json_val: Value, struct_name: str) -> Value:
-        """Emit MIR that extracts a struct of `struct_name` from `json_val`,
-        assuming `json_val` is a `JsonValue::Object`. Returns the bare
-        struct value (NOT wrapped in Result).
+        """Emit MIR that reads struct `struct_name` out of `json_val`.
 
-        Shared between top-level decode_to::<T> / from_json::<T> (via
-        _lower_decode_to's Object branch) and struct-typed-field recursion
-        (via _decode_json_field's STRUCT branch). v5.39.4 Js.4.D.2 —
-        sibling to v5.39.3's encode-side _emit_struct_json_body factoring.
-
-        The caller is responsible for any tag-check + error-result wrap;
-        this helper is the pure Object → struct conversion.
+        The value has passed the schema check in _lower_typed_decode, so it is
+        an Object with every required member of the right type. Returns the
+        bare struct. Also used for struct-typed fields.
         """
         struct_ty = MIRType(TypeInfo(kind=TypeKind.STRUCT, name=struct_name))
-        fields = self._module.structs.get(struct_name, [])
+        fields = self._json_struct(struct_name) or []
 
         # Extract the entries map from the Object variant
         entries = self._make_value(ty=MIRType(TypeInfo(kind=TypeKind.MAP)))
@@ -3779,7 +3793,11 @@ class MIRLowerer:
             self._emit(Const(dest=key, ty=mir_string(), value=fname))
 
             jval = self._make_value(ty=MIRType(TypeInfo(kind=TypeKind.ENUM, name="JsonValue")))
-            self._emit(IndexGet(dest=jval, obj=entries, index=key))
+            if ftype.kind == TypeKind.OPTION:
+                # May be absent, which reads as null.
+                self._emit(Call(dest=jval, fn_name="json_member_or_null", args=[entries, key]))
+            else:
+                self._emit(IndexGet(dest=jval, obj=entries, index=key))
 
             converted = self._decode_json_field(jval, ftype)
             field_values.append((fname, converted))
@@ -3789,83 +3807,6 @@ class MIRLowerer:
         self._emit(StructInit(dest=struct_val, struct_type=struct_ty, fields=field_values))
         self._emit_struct_field_moves([value for _, value in field_values])
         return struct_val
-
-    def _lower_from_json(self, expr: CallExpr, str_val: Value) -> Value:
-        """Lower from_json::<T>(s: String) — parse + decode_to chain.
-
-        v5.36.0 Js.4 (Shape B). Lowers to:
-            let r = decode(s)         // Result<JsonValue, JsonError>
-            match r {
-                Ok(jv)  => decode_to::<T>(jv),
-                Err(e)  => Err(e),
-            }
-        """
-        self._ensure_json_types_registered()
-        type_arg = expr.type_args[0]
-        struct_name = type_arg.name if hasattr(type_arg, "name") else ""
-        # Result<T, JsonError> where T is the user-specified type.
-        result_ty = MIRType(
-            TypeInfo(
-                kind=TypeKind.RESULT,
-                name="Result",
-                args=[
-                    TypeInfo(kind=TypeKind.STRUCT, name=struct_name),
-                    TypeInfo(kind=TypeKind.STRUCT, name="JsonError"),
-                ],
-            )
-        )
-        # decode() returns Result<JsonValue, JsonError>.
-        decode_result_ty = MIRType(
-            TypeInfo(
-                kind=TypeKind.RESULT,
-                name="Result",
-                args=[
-                    TypeInfo(kind=TypeKind.ENUM, name="JsonValue"),
-                    TypeInfo(kind=TypeKind.STRUCT, name="JsonError"),
-                ],
-            )
-        )
-        json_value_ty = MIRType(TypeInfo(kind=TypeKind.ENUM, name="JsonValue"))
-        err_struct_ty = MIRType(TypeInfo(kind=TypeKind.STRUCT, name="JsonError"))
-
-        # Step 1: call decode(s)
-        decode_result = self._make_value(ty=decode_result_ty)
-        self._emit(Call(dest=decode_result, fn_name="decode", args=[str_val]))
-
-        # Step 2: switch on Ok/Err
-        tag = self._make_value(ty=mir_int())
-        self._emit(EnumTag(dest=tag, enum_val=decode_result))
-
-        ok_bb = self._new_block("from_json_ok")
-        err_bb = self._new_block("from_json_err")
-        merge_bb = self._new_block("from_json_merge")
-        self._emit(Switch(tag=tag, cases=[("Ok", ok_bb.label)], default_block=err_bb.label))
-
-        # Ok path: extract JsonValue payload, run decode_to
-        self._set_block(ok_bb)
-        jv = self._make_value(ty=json_value_ty)
-        self._emit(EnumPayload(dest=jv, enum_val=decode_result, variant="Ok", payload_idx=0))
-        decoded = self._lower_decode_to(expr, jv)
-        self._emit(Jump(target=merge_bb.label))
-        assert self._block is not None
-        ok_exit = self._block.label
-
-        # Err path: pass error through, re-wrap into Result<T, JsonError>
-        self._set_block(err_bb)
-        err_val = self._make_value(ty=err_struct_ty)
-        self._emit(EnumPayload(dest=err_val, enum_val=decode_result, variant="Err", payload_idx=0))
-        err_result = self._make_value(ty=result_ty)
-        self._emit(WrapErr(dest=err_result, val=err_val))
-        self._emit(Move(value=err_val))
-        self._emit(Jump(target=merge_bb.label))
-        assert self._block is not None
-        err_exit = self._block.label
-
-        # Merge
-        self._set_block(merge_bb)
-        final = self._make_value(ty=result_ty)
-        self._emit(Phi(dest=final, incoming=[(ok_exit, decoded), (err_exit, err_result)]))
-        return final
 
     def _decode_json_field(self, jval: Value, target_type: MIRType) -> Value:
         """Generate MIR to extract a typed value from a JsonValue enum."""
@@ -3882,8 +3823,9 @@ class MIRLowerer:
             return dest
 
         if kind == TypeKind.FLOAT:
+            # The number may have been written as an integer.
             dest = self._make_value(ty=MIRType(TypeInfo(kind=TypeKind.FLOAT)))
-            self._emit(EnumPayload(dest=dest, enum_val=jval, variant="Float", payload_idx=0))
+            self._emit(Call(dest=dest, fn_name="json_number_value", args=[jval]))
             return dest
 
         if kind == TypeKind.BOOL:
@@ -3893,18 +3835,18 @@ class MIRLowerer:
 
         if kind == TypeKind.OPTION:
             # Check if Null → None, otherwise extract inner value
-            tag = self._make_value(ty=mir_int())
+            tag = self._make_value(ty=jval.ty)
             self._emit(EnumTag(dest=tag, enum_val=jval))
-            some_bb = self._new_block("field_some")
-            none_bb = self._new_block("field_none")
-            merge_bb = self._new_block("field_opt_merge")
+            some_bb = self._new_block(self._fresh_block("field_some"))
+            none_bb = self._new_block(self._fresh_block("field_none"))
+            merge_bb = self._new_block(self._fresh_block("field_opt_merge"))
             self._emit(
                 Switch(tag=tag, cases=[("Null", none_bb.label)], default_block=some_bb.label)
             )
 
             # None path (JSON null)
             self._set_block(none_bb)
-            none_val = self._make_value(ty=MIRType(TypeInfo(kind=TypeKind.OPTION)))
+            none_val = self._make_value(ty=target_type)
             self._emit(WrapNone(dest=none_val))
             self._emit(Jump(target=merge_bb.label))
             assert self._block is not None
@@ -3918,7 +3860,7 @@ class MIRLowerer:
                 else mir_unknown()
             )
             inner = self._decode_json_field(jval, inner_type)
-            some_val = self._make_value(ty=MIRType(TypeInfo(kind=TypeKind.OPTION)))
+            some_val = self._make_value(ty=target_type)
             self._emit(WrapSome(dest=some_val, val=inner))
             self._emit(Jump(target=merge_bb.label))
             assert self._block is not None
@@ -3926,31 +3868,18 @@ class MIRLowerer:
 
             # Merge
             self._set_block(merge_bb)
-            result = self._make_value(ty=MIRType(TypeInfo(kind=TypeKind.OPTION)))
+            result = self._make_value(ty=target_type)
             self._emit(Phi(dest=result, incoming=[(none_exit, none_val), (some_exit, some_val)]))
             return result
 
-        if kind == TypeKind.STRUCT:
-            # v5.39.4 Js.4.D.2 — recurse into nested struct field via shared
-            # helper. Pre-fix this fell into the raw-jval fallback below,
-            # which returned the JsonValue enum where the struct shape was
-            # expected — silent shape mismatch on the consumer side.
-            # Trusts that the JsonValue is an Object variant (consistent
-            # with the no-tag-check behavior of the primitive branches).
-            #
-            # v5.39.7 Js.4.F.2 — same enum-vs-struct disambiguation as the
-            # encode side: _resolve_type_expr cannot tell enum from struct
-            # at parse time, so check the enums registry first and route
-            # to the ENUM decode helper.
-            struct_name = target_type.type_info.name if target_type.type_info else ""
-            if (
-                struct_name
-                and struct_name not in {"Option", "Result", "JsonValue"}
-                and struct_name in self._module.enums
-            ):
-                return self._emit_enum_decode_body(jval, struct_name)
-            if struct_name and struct_name in self._module.structs:
-                return self._emit_decode_struct_inline(jval, struct_name)
+        if kind in (TypeKind.STRUCT, TypeKind.ENUM):
+            # _resolve_type_expr cannot tell an enum from a struct, so the
+            # enums come first. A JsonValue is neither and is kept as it is.
+            type_name = target_type.type_info.name
+            if self._json_enum(type_name) is not None:
+                return self._emit_enum_decode_body(jval, type_name)
+            if self._json_struct(type_name) is not None:
+                return self._emit_decode_struct_inline(jval, type_name)
 
         if kind == TypeKind.LIST:
             # v5.39.5 Js.4.D.3 — symmetric pair to v5.39.4 Js.4.D.1's LIST
@@ -4112,10 +4041,6 @@ class MIRLowerer:
                     acc[key] = decoded             ; IndexSet (in-place)
                     new_counter = counter + 1; jump header
             exit:   return acc
-
-        Trusts that the JsonValue is an Object variant (consistent with
-        the no-tag-check behavior of the primitive branches and with the
-        v5.39.4 STRUCT decode and v5.39.5 LIST decode helpers).
         """
         assert self._block is not None
         entry_label = self._block.label
@@ -4205,210 +4130,96 @@ class MIRLowerer:
         return acc
 
     def _emit_enum_decode_body(self, jval: Value, enum_name: str) -> Value:
-        """Decode externally-tagged JSON to an enum value.
+        """Emit MIR that reads a tagged enum out of a checked JsonValue.
 
-        v5.39.7 Js.4.F.2 — symmetric pair to Js.4.F.1's encode helper.
-        Accepts two JSON shapes per the externally-tagged invariant:
-
-            "VariantName"             → no-payload variant
-            {"VariantName": payload}  → payload-bearing variant
-                payload is a single JSON value for 1-tuple variants,
-                a JSON array for n-tuple (n>=2) variants.
-
-        Switch on EnumTag(jval):
-            Str    → string-cascade compare against each no-payload
-                     variant; on match, EnumInit; on miss, fallback.
-            Object → extract entries Map<String, JsonValue>; pull the
-                     single key (keys[0]); cascade against each
-                     payload-bearing variant; for 1-tuple decode the
-                     value through _decode_json_field; for n-tuple
-                     extract Array(List<JsonValue>) from the value
-                     and decode positionally; EnumInit with the
-                     decoded payloads; on miss, fallback.
-            default→ fallback (EnumInit of the first variant; same
-                     no-tag-check no-error pattern as STRUCT decode).
-
-        Linear cascade is fast enough for typical enums (< 20 variants).
-        Hash-based dispatch is a v5.40+ candidate if benchmarks show need.
+        A variant without a payload is a string holding its name. A variant
+        with one is an object with the variant's name as its only key; several
+        payloads are an array. The value has passed the schema check, so the
+        last variant of each form needs no test and nothing falls through.
         """
-        variants = self._module.enums.get(enum_name, [])
+        variants = self._json_enum(enum_name) or []
         enum_ty = MIRType(TypeInfo(kind=TypeKind.ENUM, name=enum_name))
         jv_ti = TypeInfo(kind=TypeKind.ENUM, name="JsonValue")
-
-        # Pick a default variant for fallback paths (first variant; if it
-        # has no payload, EnumInit with empty payload is safe).
-        default_variant: tuple[str, list[MIRType]] | None = variants[0] if variants else None
-
-        def _emit_default_init() -> Value:
-            """Emit a default-init enum value for fallback. Uses the first
-            variant; for payload-bearing first variants, populate with
-            zero/empty values of the correct types so EnumInit's payload
-            list matches the variant arity.
-            """
-            ev = self._make_value(ty=enum_ty)
-            if default_variant is None:
-                self._emit(EnumInit(dest=ev, enum_type=enum_ty, variant="", payload=[]))
-                return ev
-            vname, ptypes = default_variant
-            payload: list[Value] = []
-            for ptype in ptypes:
-                pkind = ptype.type_info.kind
-                pv = self._make_value(ty=ptype)
-                if pkind == TypeKind.INT:
-                    self._emit(Const(dest=pv, ty=mir_int(), value=0))
-                elif pkind == TypeKind.FLOAT:
-                    self._emit(Const(dest=pv, ty=MIRType(TypeInfo(kind=TypeKind.FLOAT)), value=0.0))
-                elif pkind == TypeKind.BOOL:
-                    self._emit(Const(dest=pv, ty=mir_bool(), value=False))
-                elif pkind == TypeKind.STRING:
-                    self._emit(Const(dest=pv, ty=mir_string(), value=""))
-                else:
-                    # For aggregate types, emit a null-ish const; this
-                    # path only fires on malformed JSON for the first
-                    # variant and is intentionally lossy.
-                    self._emit(Const(dest=pv, ty=ptype, value=None))
-                payload.append(pv)
-            self._emit(EnumInit(dest=ev, enum_type=enum_ty, variant=vname, payload=payload))
-            return ev
-
-        no_payload = [(n, p) for n, p in variants if not p]
-        with_payload = [(n, p) for n, p in variants if p]
-
-        # 1. Switch on jval tag (Str / Object / default)
-        tag = self._make_value(ty=mir_int())
-        self._emit(EnumTag(dest=tag, enum_val=jval))
-
-        str_bb = self._new_block(self._fresh_block("enum_dec_str"))
-        obj_bb = self._new_block(self._fresh_block("enum_dec_obj"))
-        err_bb = self._new_block(self._fresh_block("enum_dec_err"))
         merge_bb = self._new_block(self._fresh_block("enum_dec_merge"))
-
-        self._emit(
-            Switch(
-                tag=tag,
-                cases=[("Str", str_bb.label), ("Object", obj_bb.label)],
-                default_block=err_bb.label,
-            )
-        )
-
         incoming: list[tuple[str, Value]] = []
 
-        # ---- Str path: bare-string variant cascade ----
-        self._set_block(str_bb)
-        s = self._make_value(ty=mir_string())
-        self._emit(EnumPayload(dest=s, enum_val=jval, variant="Str", payload_idx=0))
+        def constant(value: str | int) -> Value:
+            ty = mir_string() if isinstance(value, str) else mir_int()
+            dest = self._make_value(ty=ty)
+            self._emit(Const(dest=dest, ty=ty, value=value))
+            return dest
 
-        for vname, _ptypes in no_payload:
-            match_bb = self._new_block(self._fresh_block(f"enum_dec_str_match_{vname}"))
-            next_bb = self._new_block(self._fresh_block("enum_dec_str_next"))
+        def choose(
+            name: Value, choices: list[tuple[str, list[MIRType]]], obj: Value | None
+        ) -> None:
+            """Build the variant called ``name``, reading payloads from ``obj``."""
+            for position, (vname, payload_types) in enumerate(choices):
+                next_bb = None
+                if position < len(choices) - 1:
+                    match_bb = self._new_block(self._fresh_block(f"enum_dec_{vname}"))
+                    next_bb = self._new_block(self._fresh_block("enum_dec_next"))
+                    same = self._make_value(ty=mir_bool())
+                    self._emit(BinOp(dest=same, op=BinOpKind.EQ, lhs=name, rhs=constant(vname)))
+                    self._emit(
+                        Branch(cond=same, true_block=match_bb.label, false_block=next_bb.label)
+                    )
+                    self._set_block(match_bb)
+                payload: list[Value] = []
+                if obj is not None:
+                    member = self._make_value(ty=MIRType(jv_ti))
+                    self._emit(IndexGet(dest=member, obj=obj, index=constant(vname)))
+                    if len(payload_types) == 1:
+                        payload.append(self._decode_json_field(member, payload_types[0]))
+                    else:
+                        items = self._make_value(
+                            ty=MIRType(TypeInfo(kind=TypeKind.LIST, args=[jv_ti]))
+                        )
+                        self._emit(
+                            EnumPayload(dest=items, enum_val=member, variant="Array", payload_idx=0)
+                        )
+                        for idx, ptype in enumerate(payload_types):
+                            item = self._make_value(ty=MIRType(jv_ti))
+                            self._emit(IndexGet(dest=item, obj=items, index=constant(idx)))
+                            payload.append(self._decode_json_field(item, ptype))
+                built = self._make_value(ty=enum_ty)
+                self._emit(EnumInit(dest=built, enum_type=enum_ty, variant=vname, payload=payload))
+                self._emit(Jump(target=merge_bb.label))
+                assert self._block is not None
+                incoming.append((self._block.label, built))
+                if next_bb is not None:
+                    self._set_block(next_bb)
 
-            cv = self._make_value(ty=mir_string())
-            self._emit(Const(dest=cv, ty=mir_string(), value=vname))
-            cmp = self._make_value(ty=mir_bool())
-            self._emit(BinOp(dest=cmp, op=BinOpKind.EQ, lhs=s, rhs=cv))
-            self._emit(Branch(cond=cmp, true_block=match_bb.label, false_block=next_bb.label))
-
-            self._set_block(match_bb)
-            ev = self._make_value(ty=enum_ty)
-            self._emit(EnumInit(dest=ev, enum_type=enum_ty, variant=vname, payload=[]))
-            self._emit(Jump(target=merge_bb.label))
-            assert self._block is not None
-            incoming.append((self._block.label, ev))
-
-            self._set_block(next_bb)
-
-        # Str cascade fall-through: emit default and merge
-        str_default_val = _emit_default_init()
-        self._emit(Jump(target=merge_bb.label))
-        assert self._block is not None
-        incoming.append((self._block.label, str_default_val))
-
-        # ---- Object path: tagged-union variant cascade ----
-        self._set_block(obj_bb)
-        # entries: Map<String, JsonValue>
-        entries_ty = MIRType(
-            TypeInfo(kind=TypeKind.MAP, args=[TypeInfo(kind=TypeKind.STRING), jv_ti])
-        )
-        entries = self._make_value(ty=entries_ty)
-        self._emit(EnumPayload(dest=entries, enum_val=jval, variant="Object", payload_idx=0))
-
-        # keys = __mn_map_keys(entries); variant_key = keys[0]
-        keys_ty = MIRType(TypeInfo(kind=TypeKind.LIST, args=[TypeInfo(kind=TypeKind.STRING)]))
-        keys_val = self._make_value(ty=keys_ty)
-        self._emit(Call(dest=keys_val, fn_name="__mn_map_keys", args=[entries]))
-
-        zero = self._make_value(ty=mir_int())
-        self._emit(Const(dest=zero, ty=mir_int(), value=0))
-        variant_key = self._make_value(ty=mir_string())
-        self._emit(IndexGet(dest=variant_key, obj=keys_val, index=zero))
-
-        for vname, payload_types in with_payload:
-            match_bb = self._new_block(self._fresh_block(f"enum_dec_obj_match_{vname}"))
-            next_bb = self._new_block(self._fresh_block("enum_dec_obj_next"))
-
-            cv = self._make_value(ty=mir_string())
-            self._emit(Const(dest=cv, ty=mir_string(), value=vname))
-            cmp = self._make_value(ty=mir_bool())
-            self._emit(BinOp(dest=cmp, op=BinOpKind.EQ, lhs=variant_key, rhs=cv))
-            self._emit(Branch(cond=cmp, true_block=match_bb.label, false_block=next_bb.label))
-
-            self._set_block(match_bb)
-            # payload_jval = entries[vname]
-            key_const = self._make_value(ty=mir_string())
-            self._emit(Const(dest=key_const, ty=mir_string(), value=vname))
-            payload_jv = self._make_value(ty=MIRType(jv_ti))
-            self._emit(IndexGet(dest=payload_jv, obj=entries, index=key_const))
-
-            decoded_payload: list[Value] = []
-            if len(payload_types) == 1:
-                ptype = payload_types[0]
-                decoded = self._decode_json_field(payload_jv, ptype)
-                decoded_payload.append(decoded)
-            else:
-                # Multi-payload: payload_jv is JsonValue::Array.
-                # Extract the inner List<JsonValue>; decode positionally.
-                arr_ty = MIRType(TypeInfo(kind=TypeKind.LIST, args=[jv_ti]))
-                arr = self._make_value(ty=arr_ty)
-                self._emit(
-                    EnumPayload(dest=arr, enum_val=payload_jv, variant="Array", payload_idx=0)
-                )
-                for idx, ptype in enumerate(payload_types):
-                    idx_v = self._make_value(ty=mir_int())
-                    self._emit(Const(dest=idx_v, ty=mir_int(), value=idx))
-                    elem_jv = self._make_value(ty=MIRType(jv_ti))
-                    self._emit(IndexGet(dest=elem_jv, obj=arr, index=idx_v))
-                    decoded = self._decode_json_field(elem_jv, ptype)
-                    decoded_payload.append(decoded)
-
-            ev = self._make_value(ty=enum_ty)
-            self._emit(
-                EnumInit(
-                    dest=ev,
-                    enum_type=enum_ty,
-                    variant=vname,
-                    payload=decoded_payload,
+        plain = [(name, payload) for name, payload in variants if not payload]
+        carrying = [(name, payload) for name, payload in variants if payload]
+        if plain and carrying:
+            # The tag carries the enum's type: another enum may have a `Str` too.
+            tag = self._make_value(ty=MIRType(jv_ti))
+            self._emit(EnumTag(dest=tag, enum_val=jval))
+            str_bb = self._new_block(self._fresh_block("enum_dec_str"))
+            obj_bb = self._new_block(self._fresh_block("enum_dec_obj"))
+            self._emit(Switch(tag=tag, cases=[("Str", str_bb.label)], default_block=obj_bb.label))
+            self._set_block(str_bb)
+        if plain:
+            text = self._make_value(ty=mir_string())
+            self._emit(EnumPayload(dest=text, enum_val=jval, variant="Str", payload_idx=0))
+            choose(text, plain, None)
+        if plain and carrying:
+            self._set_block(obj_bb)
+        if carrying:
+            entries = self._make_value(
+                ty=MIRType(
+                    TypeInfo(kind=TypeKind.MAP, args=[TypeInfo(kind=TypeKind.STRING), jv_ti])
                 )
             )
-            self._emit(Jump(target=merge_bb.label))
-            assert self._block is not None
-            incoming.append((self._block.label, ev))
+            self._emit(EnumPayload(dest=entries, enum_val=jval, variant="Object", payload_idx=0))
+            keys = self._make_value(
+                ty=MIRType(TypeInfo(kind=TypeKind.LIST, args=[TypeInfo(kind=TypeKind.STRING)]))
+            )
+            self._emit(Call(dest=keys, fn_name="__mn_map_keys", args=[entries]))
+            key = self._make_value(ty=mir_string())
+            self._emit(IndexGet(dest=key, obj=keys, index=constant(0)))
+            choose(key, carrying, entries)
 
-            self._set_block(next_bb)
-
-        # Object cascade fall-through
-        obj_default_val = _emit_default_init()
-        self._emit(Jump(target=merge_bb.label))
-        assert self._block is not None
-        incoming.append((self._block.label, obj_default_val))
-
-        # ---- Default path: not Str / not Object ----
-        self._set_block(err_bb)
-        err_default_val = _emit_default_init()
-        self._emit(Jump(target=merge_bb.label))
-        assert self._block is not None
-        incoming.append((self._block.label, err_default_val))
-
-        # ---- Merge ----
         self._set_block(merge_bb)
         result = self._make_value(ty=enum_ty)
         self._emit(Phi(dest=result, incoming=incoming))
