@@ -45,6 +45,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   file has a public function of the same name. Before, a function in the main
   file could replace them. Two modules may now share a public name if no file
   imports both.
+- The native compiler follows the import rules of the Python one. A file sees
+  only the `pub` names of the modules that it imports itself. A program that
+  used another name now gets an error: add `pub` to it, or the missing
+  `import`.
 - The leak gate compiles, links and runs the async golden programs too. It
   fails when any golden is missing, repeated, not run to completion or printing
   the wrong output. Before, those cases were notes in a passing run.

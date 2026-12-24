@@ -46,6 +46,7 @@ def _output(backend: str, source: str, runtime: list[Path], folder: Path) -> str
 def _modules(folder: Path) -> None:
     (folder / "a.mn").write_text(A)
     (folder / "b.mn").write_text(B)
+    (folder / "c.mn").write_text("import a\n")
 
 
 IMPORTS = {
@@ -77,6 +78,8 @@ REFUSED = {
     "unknown-module": ("import a {left}\n", "other::pick()", "other"),
     "missing": ("import a {nothing}\n", "1", "nothing"),
     "private": ("import a {hidden}\n", "hidden()", "hidden"),
+    "private-in-module": ("import a\n", "hidden()", "hidden"),
+    "imported-by-a-module": ("import c\n", "pick()", "pick"),
 }
 
 
