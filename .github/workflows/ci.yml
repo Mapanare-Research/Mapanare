@@ -748,6 +748,13 @@ jobs:
           file mapanare/self/mnc-stage1
           ./mapanare/self/mnc-stage1 --version || true
 
+      - name: Run mnc from a release folder outside the checkout
+        run: |
+          mkdir -p "$RUNNER_TEMP/bundle"
+          cp mapanare/self/mnc-stage1 "$RUNNER_TEMP/bundle/mnc"
+          bash packaging/native-bundle.sh stage "$RUNNER_TEMP/bundle" runtime/native/libmapanare_rt.a
+          bash packaging/native-bundle.sh check "$RUNNER_TEMP/bundle"
+
       - name: Self-compile mnc_all.mn (Da.2)
         run: |
           # v5.9.1 DX.5 / v5.10.0 Bb.4: explicit `emit-llvm` subcommand.
@@ -873,6 +880,13 @@ jobs:
             timeout 30 "$work/$fixture" > "$work/$fixture.stdout"
             diff -u "tests/integration/expected/$fixture.expected" "$work/$fixture.stdout"
           done
+
+      - name: Run mnc from a release folder outside the checkout
+        run: |
+          mkdir -p "$RUNNER_TEMP/bundle"
+          cp mnc "$RUNNER_TEMP/bundle/mnc"
+          bash packaging/native-bundle.sh stage "$RUNNER_TEMP/bundle" runtime/native/libmapanare_rt.a
+          bash packaging/native-bundle.sh check "$RUNNER_TEMP/bundle"
 
   # ---------------------------------------------------------------------------
   # Fixed-point verification: compiler compiles itself

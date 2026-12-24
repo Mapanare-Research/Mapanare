@@ -3349,6 +3349,9 @@ MN_EXPORT MnString __mn_executable_dir(void) {
         path[0] = '\0';
         return __mn_str_empty();
     }
+    /* The installer puts a link on PATH. Follow it, as /proc/self/exe does. */
+    char real[PATH_MAX];
+    if (realpath(path, real) && strlen(real) < sizeof(path)) strcpy(path, real);
 #else
     ssize_t n = readlink("/proc/self/exe", path, sizeof(path) - 1);
     if (n <= 0) {

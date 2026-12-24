@@ -12,6 +12,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `packaging/install.sh` keeps the program and its libraries in one folder, so
   the installed `mapanare` and `mnc` commands start, and it reports an error
   when they do not.
+- `mnc run` and `mnc build` link programs in an installed copy. The Linux and
+  macOS downloads now contain the runtime library, the Windows library contains
+  the program entry point, and the native `mnc` finds the standard library.
 
 ## [5.63.0] - 2026-12-24
 

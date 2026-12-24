@@ -131,3 +131,23 @@ def test_every_publish_smoke_fixture_parses():
             )
     if failures:
         pytest.fail("publish.yml has unparseable .mn fixture(s):\n\n" + "\n\n".join(failures))
+
+
+def test_native_mnc_is_checked_outside_the_checkout():
+    """`mnc` falls back to ./runtime/native, which hid an incomplete download."""
+    src = WORKFLOW.read_text(encoding="utf-8")
+    assert src.count("bash packaging/native-bundle.sh check ") == 3
+    windows = re.findall(r"\$mnc = .*?\$mnc run hello\.mn", src, re.DOTALL)
+    assert len(windows) == 2
+    for step in windows:
+        assert "Set-Location $away" in step
+        assert "import math" in step
+
+
+def test_windows_runtime_library_uses_the_makefile_modules():
+    src = WORKFLOW.read_text(encoding="utf-8")
+    start = src.index("- name: Pre-build Windows runtime archive with SDK")
+    step = src[start : src.index("- name:", start + 10)]
+    assert "RUNTIME_SOURCES" in step
+    assert "mn_user_main.c" in step
+    assert "for src in $sources; do" in step
