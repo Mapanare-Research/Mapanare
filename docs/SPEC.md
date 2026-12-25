@@ -1,6 +1,6 @@
 # Mapanare Language Specification
 
-**Version:** 5.63.0
+**Version:** 5.63.1
 **Status:** Live. Both LLVM compilers recognize guarded lower-bound searches, stable integer merge passes and 3 × 3 grayscale averages.
 
 > **v5.53.0 — Te.3.F — nested single-line stmt-block recursive
@@ -2169,9 +2169,8 @@ function's copy, and later writes through that parameter go to the copy.
 When the same list is passed for two parameters, writes through one are not
 seen through the other; do not rely on which of them reaches the caller.
 
-The Python compiler follows the same rule in its LLVM and C backends, with and
-without optimization. Its WebAssembly backend does not: there every copy of a
-list shares the same elements.
+The Python compiler follows the same rule in its LLVM, C and WebAssembly
+backends, with and without optimization.
 
 ### 4.6 Match Expression
 
@@ -3578,13 +3577,15 @@ The `stdlib/wasm/runtime.mn` module provides WASI syscall wrappers:
 | `proc_exit(code)` | `proc_exit` |
 | `random(len)` | `random_get` |
 
-### 24.6 Signal, Stream and Agent Support
+### 24.6 Unsupported Features
 
 Signals compile to WASM with eager evaluation semantics, and signal
 subscriptions fire synchronously. The WASM backend refuses agents and
-streams with an error that names the function, because it has no thread or
-queue for agents and its stream code has not been verified to run; build a
-native program for those.
+streams, because it has no thread or queue for agents and its stream code has
+not been verified to run. It also refuses maps, tensors, `await`, string
+methods such as `to_upper`, turning a list, `Option` or `Result` into text,
+and calls to C functions. The error names the feature and the function that
+uses it; build a native program for those.
 
 ---
 

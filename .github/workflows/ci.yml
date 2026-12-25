@@ -444,6 +444,49 @@ jobs:
           TSAN_OPTIONS=halt_on_error=1 ./test_c_runtime_tsan
 
   # ---------------------------------------------------------------------------
+  # Playground: build the site and run its examples in the runner's Chrome.
+  # playground.yml does the same before it deploys from main.
+  # ---------------------------------------------------------------------------
+  playground:
+    name: Playground
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Install Mapanare
+        run: pip install -e ".[dev]"
+
+      - name: Install playground packages
+        working-directory: playground
+        run: npm ci
+
+      - name: Bundle compiler modules
+        run: python playground/scripts/bundle_compiler.py
+
+      - name: Build the site
+        working-directory: playground
+        run: npm run build
+
+      - name: Run the examples in a browser
+        working-directory: playground
+        run: npm run check
+
+      - name: Run programs through the WASM backend
+        run: pytest tests/playground tests/wasm/test_wasm_run.py -v
+
+  # ---------------------------------------------------------------------------
   # WASM cross-compilation (wasm32-wasi via wasmtime, wasm32 compile-only)
   # ---------------------------------------------------------------------------
   wasm:
@@ -748,6 +791,13 @@ jobs:
           file mapanare/self/mnc-stage1
           ./mapanare/self/mnc-stage1 --version || true
 
+      - name: Run mnc from a release folder outside the checkout
+        run: |
+          mkdir -p "$RUNNER_TEMP/bundle"
+          cp mapanare/self/mnc-stage1 "$RUNNER_TEMP/bundle/mnc"
+          bash packaging/native-bundle.sh stage "$RUNNER_TEMP/bundle" runtime/native/libmapanare_rt.a
+          bash packaging/native-bundle.sh check "$RUNNER_TEMP/bundle"
+
       - name: Self-compile mnc_all.mn (Da.2)
         run: |
           # v5.9.1 DX.5 / v5.10.0 Bb.4: explicit `emit-llvm` subcommand.
@@ -873,6 +923,13 @@ jobs:
             timeout 30 "$work/$fixture" > "$work/$fixture.stdout"
             diff -u "tests/integration/expected/$fixture.expected" "$work/$fixture.stdout"
           done
+
+      - name: Run mnc from a release folder outside the checkout
+        run: |
+          mkdir -p "$RUNNER_TEMP/bundle"
+          cp mnc "$RUNNER_TEMP/bundle/mnc"
+          bash packaging/native-bundle.sh stage "$RUNNER_TEMP/bundle" runtime/native/libmapanare_rt.a
+          bash packaging/native-bundle.sh check "$RUNNER_TEMP/bundle"
 
   # ---------------------------------------------------------------------------
   # Fixed-point verification: compiler compiles itself

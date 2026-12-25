@@ -3,12 +3,16 @@
   "version": "1.0.0",
   "description": "Browser-based Mapanare playground powered by Pyodide",
   "private": true,
+  "type": "module",
   "scripts": {
+    "bundle": "python scripts/bundle_compiler.py",
     "dev": "vite",
     "build": "vite build",
+    "check": "node tests/check-page.mjs",
     "preview": "vite preview"
   },
   "devDependencies": {
+    "playwright-core": "^1.66.1",
     "vite": "^5.4.0"
   },
   "dependencies": {
@@ -19,6 +23,7 @@
     "@codemirror/view": "^6.33.0",
     "@lezer/highlight": "^1.2.0",
     "@lezer/lr": "^1.4.0",
-    "codemirror": "^6.0.1"
+    "codemirror": "^6.0.1",
+    "wabt": "^1.0.39"
   }
 }

@@ -53,18 +53,15 @@ enum Shape {
 
 fn describe(s: Shape) -> String {
     match s {
-        Shape_Circle(r) => { return "Circle area: " + str(3.14159 * r * r) },
-        Shape_Rect(w, h) => { return "Rect area: " + str(w * h) },
-        _ => { return "unknown" }
+        Circle(r) => { return "Circle area: \${3.14159 * r * r}" },
+        Rect(w, h) => { return "Rect area: \${w * h}" }
     }
-    return "unreachable"
 }
 
 fn main() {
-    let c = Shape_Circle(5.0)
-    let r = Shape_Rect(4.0, 6.0)
-    print(describe(c))
-    print(describe(r))
+    let corner = Point(4.0, 6.0)
+    print(describe(Circle(5.0)))
+    print(describe(Rect(corner.x, corner.y)))
 }`,
   },
   {
@@ -88,16 +85,27 @@ fn find_first(items: List<Int>, target: Int) -> Option<Int> {
     return none
 }
 
-fn main() {
-    let result = divide(10.0, 3.0)
-    print("10 / 3 = \${result}")
+fn show_division(a: Float, b: Float) {
+    match divide(a, b) {
+        Ok(value) => { print("\${a} / \${b} = \${value}") },
+        Err(message) => { print("\${a} / \${b} failed: \${message}") }
+    }
+}
 
-    let err = divide(1.0, 0.0)
-    print("1 / 0 = \${err}")
+fn show_search(items: List<Int>, target: Int) {
+    match find_first(items, target) {
+        Some(index) => { print("found \${target} at index \${index}") },
+        None => { print("\${target} is not in the list") }
+    }
+}
+
+fn main() {
+    show_division(10.0, 4.0)
+    show_division(1.0, 0.0)
 
     let nums = [1, 2, 3, 4, 5]
-    print("find 3: \${find_first(nums, 3)}")
-    print("find 9: \${find_first(nums, 9)}")
+    show_search(nums, 3)
+    show_search(nums, 9)
 }`,
   },
   {
