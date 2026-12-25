@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- `mapanare login`, `install`, `search` and `publish` can reach the registry.
+  Cloudflare refused them because they sent Python's default program name.
+
 ## [5.63.1] - 2026-12-25
 
 ### Added

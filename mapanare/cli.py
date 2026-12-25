@@ -1026,7 +1026,7 @@ def cmd_login(args: argparse.Namespace) -> None:
     import urllib.request
     import webbrowser
 
-    from stdlib.pkg import REGISTRY_URL, _save_token
+    from stdlib.pkg import REGISTRY_URL, USER_AGENT, _save_token
 
     session_id = secrets.token_urlsafe(32)
     login_url = f"{REGISTRY_URL}/auth/github?session={session_id}"
@@ -1048,7 +1048,7 @@ def cmd_login(args: argparse.Namespace) -> None:
         time.sleep(1)
         print(".", end="", flush=True)
         try:
-            req = urllib.request.Request(poll_url, method="GET")
+            req = urllib.request.Request(poll_url, headers={"User-Agent": USER_AGENT})
             with urllib.request.urlopen(req, timeout=10) as resp:
                 data = json.loads(resp.read().decode("utf-8"))
                 if data.get("status") == "ready":

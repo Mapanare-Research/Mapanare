@@ -649,6 +649,9 @@ class PackageError(Exception):
 
 REGISTRY_URL = os.environ.get("MAPANARE_REGISTRY_URL", "https://mapanare.dev")
 TOKEN_FILE = os.path.join(os.path.expanduser("~"), ".mapanare", "token")
+# Every registry request must send this. Cloudflare answers Python's default
+# name with "403 error code: 1010".
+USER_AGENT = "mapanare-pkg"
 
 
 def _read_token() -> str | None:
@@ -768,6 +771,7 @@ def publish_package(project_dir: str, token: str | None = None) -> dict[str, str
         headers={
             "Authorization": f"Bearer {auth_token}",
             "Content-Type": f"multipart/form-data; boundary={boundary}",
+            "User-Agent": USER_AGENT,
         },
         method="POST",
     )
@@ -806,7 +810,7 @@ def search_packages(
     url = f"{REGISTRY_URL}/api/packages?{params}"
 
     try:
-        req = urllib.request.Request(url, method="GET")
+        req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
         with urllib.request.urlopen(req, timeout=30) as resp:
             result: dict[str, Any] = json.loads(resp.read().decode("utf-8"))
             return result
@@ -832,7 +836,7 @@ def _install_from_registry(
     # First, get package info to find available versions
     url = f"{REGISTRY_URL}/api/packages/{urllib.parse.quote(package_name)}"
     try:
-        req = urllib.request.Request(url, method="GET")
+        req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
         with urllib.request.urlopen(req, timeout=30) as resp:
             pkg_info = json.loads(resp.read().decode("utf-8"))
     except urllib.error.HTTPError as e:
@@ -881,7 +885,7 @@ def _registry_download(
         raise PackageError(f"missing or invalid SHA256 checksum for {package_name}@{best}")
     dl_url = f"{REGISTRY_URL}/api/packages/{package_name}/{best}/download"
     try:
-        req = urllib.request.Request(dl_url, method="GET")
+        req = urllib.request.Request(dl_url, headers={"User-Agent": USER_AGENT})
         with urllib.request.urlopen(req, timeout=60) as resp:
             tarball_data = resp.read()
     except (urllib.error.URLError, TimeoutError) as e:
