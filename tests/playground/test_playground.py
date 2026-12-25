@@ -4,8 +4,17 @@ example programs, and share URL encoding/decoding."""
 from __future__ import annotations
 
 import base64
+import importlib.util
+import json
+import re
+import subprocess
+import sys
 import textwrap
+import zipfile
+from collections.abc import Callable
 from pathlib import Path
+from types import ModuleType
+from typing import cast
 
 import pytest
 
@@ -14,134 +23,150 @@ from mapanare.semantic import SemanticErrors, check_or_raise
 
 REPO_ROOT = Path(__file__).parent.parent.parent
 PLAYGROUND_DIR = REPO_ROOT / "playground"
-COMPILER_DIR = PLAYGROUND_DIR / "public" / "compiler"
+
+
+def _load_script(path: Path) -> ModuleType:
+    spec = importlib.util.spec_from_file_location(path.stem, path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def _read_examples() -> dict[str, str]:
+    """The programs in examples.js, by name."""
+    text = (PLAYGROUND_DIR / "src" / "examples.js").read_text(encoding="utf-8")
+    found = re.findall(r'name: "([^"]+)",\s*code: `(.*?)`', text, re.DOTALL)
+    return {name: code.replace("\\${", "${") for name, code in found}
+
+
+EXAMPLE_PROGRAMS = _read_examples()
 
 
 # ---------------------------------------------------------------------------
-# Helper: compile + run a Mapanare program (same pipeline as playground worker)
+# Compiling — the code that the worker runs in Pyodide
 # ---------------------------------------------------------------------------
 
 
+@pytest.fixture
+def compile_program(monkeypatch: pytest.MonkeyPatch) -> Callable[[str], dict[str, str]]:
+    # Loading the module sets this variable; put it back afterwards.
+    monkeypatch.setenv("MAPANARE_NO_BRACE_WARNING", "1")
+    compiler = _load_script(PLAYGROUND_DIR / "compiler" / "playground.py")
+    return cast("Callable[[str], dict[str, str]]", compiler.compile_program)
+
+
+@pytest.mark.parametrize("name", EXAMPLE_PROGRAMS)
+def test_example_compiles(compile_program: Callable[[str], dict[str, str]], name: str) -> None:
+    """What the examples print is checked by playground/tests/check-page.mjs."""
+    assert compile_program(EXAMPLE_PROGRAMS[name]).keys() == {"wat"}
+
+
+@pytest.mark.parametrize(
+    ("source", "message"),
+    [
+        ("fn main( { broken", "playground.mn:1:"),
+        ('fn main() {\n    let x: Int = "text"\n}', "playground.mn:2:"),
+        ('fn main() {\n    print(#{"a": 1}["a"])\n}', "not supported"),
+        ("fn one() -> Int {\n    return 1\n}", "no main function"),
+        ("", "no main function"),
+    ],
+)
+def test_wrong_program_gives_an_error(
+    compile_program: Callable[[str], dict[str, str]], source: str, message: str
+) -> None:
+    result = compile_program(source)
+    assert result.keys() == {"error"}
+    assert message in result["error"]
+
+
 # ---------------------------------------------------------------------------
-# Example programs — each must compile and run without error
+# Bundling
 # ---------------------------------------------------------------------------
 
-EXAMPLE_PROGRAMS = {
-    "Hello World": textwrap.dedent("""\
-        fn main() {
-            print("Hello, Mapanare!")
-        }
-    """),
-    "String Interpolation": textwrap.dedent("""\
-        fn greet(name: String) -> String {
-            return "Hello, ${name}! Welcome to Mapanare."
-        }
 
-        fn main() {
-            let name = "World"
-            print(greet(name))
-            print("2 + 3 = ${2 + 3}")
-        }
-    """),
-    "Fibonacci": textwrap.dedent("""\
-        fn fib(n: Int) -> Int {
-            if n <= 1 {
-                return n
-            }
-            return fib(n - 1) + fib(n - 2)
-        }
+@pytest.fixture
+def bundler() -> ModuleType:
+    return _load_script(PLAYGROUND_DIR / "scripts" / "bundle_compiler.py")
 
-        fn main() {
-            let mut i = 0
-            while i < 10 {
-                print("fib(${i}) = ${fib(i)}")
-                i = i + 1
-            }
-        }
-    """),
-    "Structs & Enums": textwrap.dedent("""\
-        struct Point { x: Float, y: Float }
 
-        enum Shape {
-            Circle(Float),
-            Rect(Float, Float)
-        }
+def test_bundled_compiler_works_on_its_own(bundler: ModuleType, tmp_path: Path) -> None:
+    """The archive has every module that compiling the examples needs."""
+    archive = tmp_path / "compiler.zip"
+    bundler.write_archive(bundler.find_files(bundler.REPO, bundler.ENTRY), archive)
+    unpacked = tmp_path / "compiler"
+    with zipfile.ZipFile(archive) as bundle:
+        bundle.extractall(unpacked)
 
-        fn describe(s: Shape) -> String {
-            match s {
-                Shape_Circle(r) => { return "Circle area: " + str(3.14159 * r * r) },
-                Shape_Rect(w, h) => { return "Rect area: " + str(w * h) },
-                _ => { return "unknown" }
-            }
-            return "unreachable"
-        }
+    script = textwrap.dedent("""\
+        import json, sys
+        folder, programs = sys.argv[1], json.loads(sys.stdin.read())
+        # Only the archive may provide the compiler, not this repository.
+        sys.path.insert(0, folder)
+        import playground
+        for name, code in programs.items():
+            assert "wat" in playground.compile_program(code), name
+        for name, module in sys.modules.items():
+            if name.split(".")[0] == "mapanare":
+                assert module.__file__.startswith(folder), module.__file__
+    """)
+    subprocess.run(
+        [sys.executable, "-c", script, str(unpacked)],
+        input=json.dumps(EXAMPLE_PROGRAMS),
+        encoding="utf-8",
+        cwd=tmp_path,
+        check=True,
+        timeout=60,
+    )
 
-        fn main() {
-            let c = Shape_Circle(5.0)
-            let r = Shape_Rect(4.0, 6.0)
-            print(describe(c))
-            print(describe(r))
-        }
-    """),
-    "Option & Result": textwrap.dedent("""\
-        fn divide(a: Float, b: Float) -> Result<Float, String> {
-            if b == 0.0 {
-                return Err("division by zero")
-            }
-            return Ok(a / b)
-        }
 
-        fn find_first(items: List<Int>, target: Int) -> Option<Int> {
-            let mut i = 0
-            while i < len(items) {
-                if items[i] == target {
-                    return Some(i)
-                }
-                i = i + 1
-            }
-            return none
-        }
+@pytest.fixture
+def small_repo(bundler: ModuleType, tmp_path: Path) -> Path:
+    files = {
+        "playground.py": "from mapanare.first import run\n",
+        "mapanare/__init__.py": "",
+        "mapanare/first.py": "def run():\n    from mapanare import second\n",
+        "mapanare/second.py": "import lark\n",
+        "mapanare/unused.py": "",
+        "mapanare/mapanare.lark": "",
+    }
+    for name, text in files.items():
+        path = tmp_path / name
+        path.parent.mkdir(exist_ok=True)
+        path.write_text(text, encoding="utf-8")
+    return tmp_path
 
-        fn main() {
-            let result = divide(10.0, 3.0)
-            print("10 / 3 = ${result}")
 
-            let err = divide(1.0, 0.0)
-            print("1 / 0 = ${err}")
+def test_bundler_follows_imports(bundler: ModuleType, small_repo: Path) -> None:
+    files = bundler.find_files(small_repo, small_repo / "playground.py")
+    assert sorted(files) == [
+        "mapanare/__init__.py",
+        "mapanare/first.py",
+        "mapanare/mapanare.lark",
+        "mapanare/second.py",
+        "playground.py",
+    ]
 
-            let nums = [1, 2, 3, 4, 5]
-            print("find 3: ${find_first(nums, 3)}")
-            print("find 9: ${find_first(nums, 9)}")
-        }
-    """),
-    "Higher-Order Functions": textwrap.dedent("""\
-        fn apply(f: fn(Int) -> Int, x: Int) -> Int {
-            return f(x)
-        }
 
-        fn main() {
-            let double = (x) => x * 2
-            let square = (x) => x * x
+@pytest.mark.parametrize(
+    ("missing", "message"),
+    [
+        ("first.py", "playground.py imports mapanare.first"),
+        ("second.py", "mapanare/first.py imports second from mapanare"),
+    ],
+)
+def test_bundler_fails_when_a_module_is_missing(
+    bundler: ModuleType, small_repo: Path, missing: str, message: str
+) -> None:
+    (small_repo / "mapanare" / missing).unlink()
+    with pytest.raises(bundler.BundleError, match=message):
+        bundler.find_files(small_repo, small_repo / "playground.py")
 
-            print("double(5) = ${apply(double, 5)}")
-            print("square(5) = ${apply(square, 5)}")
-        }
-    """),
-    "Pipe Operator": textwrap.dedent("""\
-        fn double(x: Int) -> Int {
-            return x * 2
-        }
 
-        fn add_one(x: Int) -> Int {
-            return x + 1
-        }
-
-        fn main() {
-            let result = 5 |> double |> add_one
-            print("5 |> double |> add_one = ${result}")
-        }
-    """),
-}
+def test_bundler_fails_when_the_grammar_is_missing(bundler: ModuleType, small_repo: Path) -> None:
+    (small_repo / "mapanare" / "mapanare.lark").unlink()
+    with pytest.raises(bundler.BundleError, match="mapanare.lark"):
+        bundler.find_files(small_repo, small_repo / "playground.py")
 
 
 # ---------------------------------------------------------------------------
@@ -193,53 +218,6 @@ def test_share_roundtrip_large_program() -> None:
 
 
 # ---------------------------------------------------------------------------
-# Compiler bundling — required modules exist
-# ---------------------------------------------------------------------------
-
-
-REQUIRED_COMPILER_FILES = [
-    "ast_nodes.py",
-    "types.py",
-    "parser.py",
-    "semantic.py",
-    "emit_python.py",
-    "diagnostics.py",
-    "mapanare.lark",
-    "__init__.py",
-]
-
-REQUIRED_RUNTIME_FILES = [
-    "__init__.py",
-    "agent.py",
-    "signal.py",
-    "stream.py",
-    "result.py",
-]
-
-
-@pytest.mark.parametrize("filename", REQUIRED_COMPILER_FILES)
-@pytest.mark.skipif(
-    not COMPILER_DIR.exists(), reason="Bundle not built (run playground/scripts/bundle-compiler.sh)"
-)
-def test_compiler_module_bundled(filename: str) -> None:
-    """Each required compiler module must exist in public/compiler/."""
-    path = COMPILER_DIR / filename
-    assert path.exists(), f"Missing bundled compiler module: {filename}"
-    assert path.stat().st_size > 0, f"Bundled module is empty: {filename}"
-
-
-@pytest.mark.parametrize("filename", REQUIRED_RUNTIME_FILES)
-@pytest.mark.skipif(
-    not COMPILER_DIR.exists(), reason="Bundle not built (run playground/scripts/bundle-compiler.sh)"
-)
-def test_runtime_module_bundled(filename: str) -> None:
-    """Each required runtime module must exist in public/compiler/runtime/."""
-    path = COMPILER_DIR / "runtime" / filename
-    assert path.exists(), f"Missing bundled runtime module: {filename}"
-    assert path.stat().st_size > 0, f"Bundled runtime module is empty: {filename}"
-
-
-# ---------------------------------------------------------------------------
 # Playground project structure
 # ---------------------------------------------------------------------------
 
@@ -288,12 +266,6 @@ def test_deploy_workflow_exists() -> None:
     """GitHub Actions deploy workflow must exist."""
     workflow = REPO_ROOT / ".github" / "workflows" / "playground.yml"
     assert workflow.exists()
-
-
-def test_bundle_script_exists() -> None:
-    """Bundle script must exist."""
-    script = PLAYGROUND_DIR / "scripts" / "bundle-compiler.sh"
-    assert script.exists()
 
 
 # ---------------------------------------------------------------------------

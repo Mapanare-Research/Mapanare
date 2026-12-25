@@ -28,8 +28,12 @@ jobs:
         with:
           node-version: 20
 
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
       - name: Bundle compiler modules
-        run: bash playground/scripts/bundle-compiler.sh
+        run: python playground/scripts/bundle_compiler.py
 
       - name: Install dependencies
         working-directory: playground
@@ -38,6 +42,10 @@ jobs:
       - name: Build
         working-directory: playground
         run: npm run build
+
+      - name: Run the examples in a browser
+        working-directory: playground
+        run: npm run check
 
       - name: Upload artifact
         uses: actions/upload-pages-artifact@v3
