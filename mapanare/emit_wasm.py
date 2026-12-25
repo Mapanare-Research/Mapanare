@@ -70,7 +70,9 @@ from mapanare.mir import (
     MapInit,
     MIRFunction,
     MIRModule,
+    MIRParam,
     MIRType,
+    Move,
     Phi,
     Return,
     SignalComputed,
@@ -91,8 +93,11 @@ from mapanare.mir import (
     WrapOk,
     WrapSome,
     is_defined_value,
+    operands,
+    successors,
 )
-from mapanare.types import TypeKind
+from mapanare.param_writes import BY_REF, settle_parameter_writes
+from mapanare.types import TypeInfo, TypeKind
 
 _logger = logging.getLogger(__name__)
 
@@ -116,8 +121,11 @@ _STRING_HEADER_SIZE = 8  # len (4) + cap (4)
 # List layout: [i32 len][i32 cap][i32 elem_size][i32 data_ptr]
 _LIST_HEADER_SIZE = 16
 
+# Every list element has this much room, whatever its type
+_LIST_SLOT_SIZE = 8
+
 # Option/Result layout: [i32 tag][i64 payload]
-_TAGGED_UNION_SIZE = 12  # tag (4) + payload (8)
+_WRAPPER_TAGS = {"Some": 1, "None": 0, "Ok": 1, "Err": 0}
 
 # Signal layout: [i64 value][i32 subscriber_count][i32 subscribers_ptr]
 _SIGNAL_SIZE = 16
@@ -135,6 +143,58 @@ _MAX_MEMORY_PAGES = 256  # 16 MiB max
 # Bump allocator globals
 _HEAP_BASE_GLOBAL = "__heap_base"
 _HEAP_PTR_GLOBAL = "__heap_ptr"
+
+# Kinds that say nothing about a value yet
+_OPEN_KINDS = (
+    TypeKind.UNKNOWN,
+    TypeKind.UNRESOLVED,
+    TypeKind.ERROR,
+    TypeKind.ANY,
+    TypeKind.TYPE_VAR,
+)
+
+# Kinds that can be changed in place, so that two holders need care
+_MUTABLE_KINDS = (TypeKind.LIST, TypeKind.STRUCT)
+
+_BUILTIN_RESULTS = {
+    "print": TypeKind.VOID,
+    "println": TypeKind.VOID,
+    "len": TypeKind.INT,
+    "str": TypeKind.STRING,
+    "int": TypeKind.INT,
+    "float": TypeKind.FLOAT,
+    "__iter_has_next": TypeKind.BOOL,
+}
+
+# WASM names of the operators on Int. Float has the same ones without "_s".
+_BINARY_OPS = {
+    BinOpKind.ADD: "add",
+    BinOpKind.SUB: "sub",
+    BinOpKind.MUL: "mul",
+    BinOpKind.DIV: "div_s",
+    BinOpKind.MOD: "rem_s",
+    BinOpKind.EQ: "eq",
+    BinOpKind.NE: "ne",
+    BinOpKind.LT: "lt_s",
+    BinOpKind.GT: "gt_s",
+    BinOpKind.LE: "le_s",
+    BinOpKind.GE: "ge_s",
+}
+_COMPARISONS = (
+    BinOpKind.EQ,
+    BinOpKind.NE,
+    BinOpKind.LT,
+    BinOpKind.GT,
+    BinOpKind.LE,
+    BinOpKind.GE,
+)
+
+# What a program did to get an instruction that this backend does not know
+_INSTRUCTION_NAMES = {
+    "TensorInit": "the type Tensor",
+    "AwaitSuspend": "await",
+    "BlockOn": "await",
+}
 
 
 # ---------------------------------------------------------------------------
@@ -223,20 +283,20 @@ class WasmEmitter:
         self._struct_layouts: dict[str, StructLayout] = {}
         self._enum_variants: dict[str, dict[str, int]] = {}  # enum -> {variant: tag}
         self._func_types: dict[str, tuple[list[str], str | None]] = {}  # fn -> (params, ret)
-        self._func_indices: dict[str, int] = {}
-        self._import_count: int = 0
+        self._func_indices: dict[str, int] = {}  # fn -> place in the function table
+        self._struct_types: dict[str, dict[str, MIRType]] = {}  # struct -> {field: type}
+        self._enum_payloads: dict[str, dict[str, list[MIRType]]] = {}
+        self._returns: dict[str, MIRType] = {}  # fn -> result type
+        self._types: dict[str, dict[str, MIRType]] = {}  # fn -> {value: inferred type}
+        self._formats_floats: bool = False  # the host has to give the text of a Float
 
         # Per-function state
         self._locals: dict[str, str] = {}  # local name -> wasm type
-        self._local_indices: dict[str, int] = {}
-        self._param_count: int = 0
-        self._body_lines: list[str] = []
-        self._indent_level: int = 0
         self._block_map: dict[str, BasicBlock] = {}
-        self._block_indices: dict[str, int] = {}
-        self._phi_locals: dict[str, str] = {}  # phi dest -> wasm type
         self._current_fn: MIRFunction | None = None
-        self._visited_blocks: set[str] = set()
+        self._by_ref: set[str] = set()  # parameters that name the caller's storage
+        self._fresh: set[str] = set()  # new objects that nothing else holds
+        self._tag_types: dict[str, MIRType] = {}  # tag value -> type it was read from
 
         # Instruction dispatch table
         self._dispatch: dict[type, Any] = {}
@@ -257,9 +317,6 @@ class WasmEmitter:
         d[Call] = self._emit_call
         d[ExternCall] = self._emit_extern_call
         d[Return] = self._emit_return
-        d[Jump] = self._emit_jump
-        d[Branch] = self._emit_branch
-        d[Switch] = self._emit_switch
         d[StructInit] = self._emit_struct_init
         d[FieldGet] = self._emit_field_get
         d[FieldSet] = self._emit_field_set
@@ -300,45 +357,35 @@ class WasmEmitter:
     def emit(self, module: MIRModule) -> str:
         """Emit a complete WAT module from a MIR module.
 
-        Returns the WebAssembly text format as a string.
+        Returns the WebAssembly text format as a string. Raises ValueError for
+        a program that uses something this backend does not support.
         """
         self._reset_module_state()
         _refuse_agents_and_streams(module)
+        settle_parameter_writes(module)
         self._register_types(module)
         self._collect_strings(module)
+        self._infer_types(module)
         self._collect_function_signatures(module)
 
-        lines: list[str] = []
-        lines.append(f"(module ${self._options.module_name}")
+        # Bodies come first: they decide which strings and imports are needed.
+        functions: list[str] = []
+        for mir_fn in module.functions:
+            functions.extend(self._emit_function(mir_fn))
+        helpers = self._emit_bump_alloc()
+        helpers.extend(self._emit_builtin_stubs())
+        helpers.extend(self._emit_value_helpers())
 
+        lines: list[str] = [f"(module ${self._options.module_name}"]
         # Imports (JS bridge) — must come before all non-import definitions
         lines.extend(self._emit_import_section())
-
-        # Memory declaration
         lines.extend(self._emit_memory_section())
-
-        # Global variables (heap pointer)
         lines.extend(self._emit_globals_section())
-
-        # Function type declarations
         lines.extend(self._emit_type_section(module))
-
-        # Function bodies
-        for mir_fn in module.functions:
-            lines.extend(self._emit_function(mir_fn))
-
-        # Bump allocator helper
-        lines.extend(self._emit_bump_alloc())
-
-        # Builtin function stubs
-        lines.extend(self._emit_builtin_stubs())
-
-        # Data section (string constants)
+        lines.extend(functions)
+        lines.extend(helpers)
         lines.extend(self._emit_data_section())
-
-        # Exports
         lines.extend(self._emit_export_section(module))
-
         lines.append(")")
         return "\n".join(lines) + "\n"
 
@@ -352,10 +399,14 @@ class WasmEmitter:
         self._string_cache = {}
         self._data_offset = _STRING_HEADER_SIZE  # Reserve space for data section header
         self._struct_layouts = {}
+        self._struct_types = {}
         self._enum_variants = {}
+        self._enum_payloads = {}
         self._func_types = {}
         self._func_indices = {}
-        self._import_count = 0
+        self._types = {}
+        self._returns = {}
+        self._formats_floats = False
 
     # ------------------------------------------------------------------
     # Type registration
@@ -371,6 +422,7 @@ class WasmEmitter:
     def _register_struct(self, name: str, fields: list[tuple[str, MIRType]]) -> None:
         """Compute memory layout for a struct type."""
         layout = StructLayout(name=name, fields=[])
+        self._struct_types[name] = dict(fields)
         offset = 0
         for field_name, field_type in fields:
             wasm_ty = self._mir_type_to_wasm(field_type)
@@ -389,10 +441,12 @@ class WasmEmitter:
         self._struct_layouts[name] = layout
 
     def _register_enum(self, name: str, variants: list[tuple[str, list[MIRType]]]) -> None:
-        """Register enum variant tags."""
+        """Register enum variant tags and payload types."""
         self._enum_variants[name] = {}
-        for tag, (variant_name, _payload_types) in enumerate(variants):
+        self._enum_payloads[name] = {}
+        for tag, (variant_name, payload_types) in enumerate(variants):
             self._enum_variants[name][variant_name] = tag
+            self._enum_payloads[name][variant_name] = payload_types
 
     # ------------------------------------------------------------------
     # String collection
@@ -438,14 +492,115 @@ class WasmEmitter:
     # ------------------------------------------------------------------
 
     def _collect_function_signatures(self, module: MIRModule) -> None:
-        """Build function type maps from MIR function signatures."""
-        idx = self._import_count
-        for mir_fn in module.functions:
-            param_types = [self._mir_type_to_wasm(p.ty) for p in mir_fn.params]
-            ret_type = self._mir_type_to_wasm_ret(mir_fn.return_type)
+        """Build function type maps from MIR function signatures.
+
+        A function's index is its place in the table for indirect calls.
+        """
+        for idx, mir_fn in enumerate(module.functions):
+            param_types = [self._param_type(p) for p in mir_fn.params]
+            ret_type = self._mir_type_to_wasm_ret(self._returns[mir_fn.name])
             self._func_types[mir_fn.name] = (param_types, ret_type)
             self._func_indices[mir_fn.name] = idx
-            idx += 1
+        for mod_import in self._options.module_imports:
+            # Namespace by module to avoid collisions when importing same-named
+            # functions from different modules
+            namespaced = f"{mod_import.module}__{mod_import.name}"
+            self._func_types[namespaced] = (list(mod_import.params), mod_import.result)
+
+    def _param_type(self, param: MIRParam) -> str:
+        """The WASM type of a parameter. Closures get their environment as a pointer."""
+        if param.name.lstrip("%") == "__env_ptr":
+            return _WASM_I32
+        return self._mir_type_to_wasm(param.ty)
+
+    # ------------------------------------------------------------------
+    # Types that the lowerer left open
+    # ------------------------------------------------------------------
+
+    def _infer_types(self, module: MIRModule) -> None:
+        """Find the type of each value and result that MIR leaves unknown.
+
+        A piped call, for example, has no result type, and a lambda that
+        nothing gives a type to is marked as returning nothing.
+        """
+        self._returns = {fn.name: fn.return_type for fn in module.functions}
+        self._types = {fn.name: {} for fn in module.functions}
+        changed = True
+        while changed:
+            changed = False
+            for fn in module.functions:
+                self._current_fn = fn
+                known = self._types[fn.name]
+                for bb in fn.blocks:
+                    for inst in bb.instructions:
+                        if isinstance(inst, Return):
+                            if inst.val is None or not is_defined_value(inst.val):
+                                continue
+                            if self._returns[fn.name].kind != TypeKind.VOID:
+                                continue
+                            found = self._type_of(inst.val)
+                            if found.kind != TypeKind.VOID:
+                                self._returns[fn.name] = found
+                                changed = True
+                            continue
+                        dest = getattr(inst, "dest", None)
+                        if not isinstance(dest, Value) or not dest.name:
+                            continue
+                        if dest.ty.kind not in _OPEN_KINDS or dest.name in known:
+                            continue
+                        result = self._result_type(inst)
+                        if result is not None and result.kind not in _OPEN_KINDS:
+                            known[dest.name] = result
+                            changed = True
+
+    def _type_of(self, value: Value) -> MIRType:
+        """The type of a value, from MIR or from ``_infer_types``."""
+        if value.ty.kind not in _OPEN_KINDS or self._current_fn is None:
+            return value.ty
+        return self._types.get(self._current_fn.name, {}).get(value.name, value.ty)
+
+    def _result_type(self, inst: Instruction) -> MIRType | None:
+        """The type that an instruction gives, or None if it is not known yet."""
+        if isinstance(inst, Copy):
+            return self._type_of(inst.src)
+        if isinstance(inst, Call):
+            if inst.fn_name in self._returns:
+                return self._returns[inst.fn_name]
+            kind = _BUILTIN_RESULTS.get(inst.fn_name)
+            return MIRType(TypeInfo(kind=kind)) if kind else None
+        if isinstance(inst, ClosureCall):
+            info = self._type_of(inst.closure).type_info
+            if info.return_type is not None:
+                return MIRType(info.return_type)
+            return MIRType(info.args[-1]) if info.args else None
+        if isinstance(inst, BinOp):
+            if inst.op in _COMPARISONS or inst.op in (BinOpKind.AND, BinOpKind.OR):
+                return MIRType(TypeInfo(kind=TypeKind.BOOL))
+            left = self._type_of(inst.lhs)
+            return left if left.kind not in _OPEN_KINDS else self._type_of(inst.rhs)
+        if isinstance(inst, UnaryOp):
+            return self._type_of(inst.operand)
+        if isinstance(inst, FieldGet):
+            owner = self._type_of(inst.obj).type_info.name
+            return self._struct_types.get(owner, {}).get(inst.field_name)
+        if isinstance(inst, IndexGet):
+            args = self._type_of(inst.obj).type_info.args
+            return MIRType(args[0]) if args else None
+        if isinstance(inst, EnumPayload):
+            info = self._type_of(inst.enum_val).type_info
+            payload = self._enum_payloads.get(info.name, {}).get(inst.variant)
+            if payload is not None and inst.payload_idx < len(payload):
+                return payload[inst.payload_idx]
+            position = 1 if inst.variant == "Err" else 0
+            return MIRType(info.args[position]) if position < len(info.args) else None
+        if isinstance(inst, Unwrap):
+            args = self._type_of(inst.val).type_info.args
+            return MIRType(args[0]) if args else None
+        if isinstance(inst, Phi):
+            for _label, value in inst.incoming:
+                if is_defined_value(value) and self._type_of(value).kind not in _OPEN_KINDS:
+                    return self._type_of(value)
+        return None
 
     # ------------------------------------------------------------------
     # Type mapping
@@ -540,58 +695,45 @@ class WasmEmitter:
                 ("env", "console_log_bool", [_WASM_I32], None),
                 ("env", "abort", [_WASM_I32, _WASM_I32], None),
             ]
+            if self._formats_floats:
+                # Writes the text of a Float at a pointer and returns its length
+                imports.append(("env", "format_f64", [_WASM_F64, _WASM_I32], _WASM_I32))
         for mod, name, params, ret in imports:
             param_str = " ".join(f"(param {p})" for p in params)
             result_str = f" (result {ret})" if ret else ""
             lines.append(f'  (import "{mod}" "{name}" (func ${name} {param_str}{result_str}))')
-            self._func_indices[name] = self._import_count
-            self._import_count += 1
 
         # Cross-module imports (functions from other WASM modules)
         for mod_import in self._options.module_imports:
             param_str = " ".join(f"(param {p})" for p in mod_import.params)
             result_str = f" (result {mod_import.result})" if mod_import.result else ""
-            # Namespace by module to avoid collisions when importing same-named
-            # functions from different modules
-            namespaced = f"{mod_import.module}__{mod_import.name}"
-            safe_name = _sanitize_name(namespaced)
+            safe_name = _sanitize_name(f"{mod_import.module}__{mod_import.name}")
             lines.append(
                 f'  (import "{mod_import.module}" "{mod_import.name}"'
                 f" (func ${safe_name} {param_str}{result_str}))"
             )
-            self._func_indices[namespaced] = self._import_count
-            self._import_count += 1
 
         return lines
 
     def _emit_globals_section(self) -> list[str]:
-        """Emit global variables for the bump allocator."""
-        # Heap pointer starts after the data section
-        # We'll patch this value once we know data section size
-        return [
-            f"  (global ${_HEAP_PTR_GLOBAL} (mut i32) (i32.const 0))",
-        ]
+        """Emit the bump allocator's heap pointer. The heap starts after the data."""
+        return [f"  (global ${_HEAP_PTR_GLOBAL} (mut i32) (i32.const {self._data_offset}))"]
 
     def _emit_type_section(self, module: MIRModule) -> list[str]:
-        """Emit function type declarations and table for indirect calls."""
-        lines: list[str] = []
-        # Check if we need indirect call support (closures or stream ops with callbacks)
+        """Emit the function table for indirect calls."""
         needs_table = any(
             isinstance(inst, (ClosureCreate, ClosureCall, StreamOp))
             for fn in module.functions
             for bb in fn.blocks
             for inst in bb.instructions
         )
-        if needs_table and self._func_indices:
-            # Build function table with all known functions for call_indirect.
-            # Table size = total number of functions (imports + user-defined).
-            total_funcs = len(self._func_indices)
-            # Collect function names sorted by their index
-            sorted_fns = sorted(self._func_indices.items(), key=lambda x: x[1])
-            func_refs = " ".join(f"${_sanitize_name(name)}" for name, _idx in sorted_fns)
-            lines.append(f"  (table {total_funcs} funcref)")
-            lines.append(f"  (elem (i32.const 0) func {func_refs})")
-        return lines
+        if not needs_table:
+            return []
+        func_refs = " ".join(f"${_sanitize_name(fn.name)}" for fn in module.functions)
+        return [
+            f"  (table {len(module.functions)} funcref)",
+            f"  (elem (i32.const 0) func {func_refs})",
+        ]
 
     def _emit_data_section(self) -> list[str]:
         """Emit the data section with string constants."""
@@ -663,6 +805,7 @@ class WasmEmitter:
         return [
             "  (func $__alloc (param $size i32) (param $align i32) (result i32)",
             "    (local $ptr i32)",
+            "    (local $missing i32)",
             "    ;; Align the current heap pointer",
             "    (local.set $ptr",
             "      (i32.and",
@@ -677,19 +820,346 @@ class WasmEmitter:
             f"    (global.set ${_HEAP_PTR_GLOBAL}",
             "      (i32.add (local.get $ptr) (local.get $size))",
             "    )",
-            "    ;; Check for OOM (heap exceeds memory size)",
-            f"    (if (i32.gt_u (global.get ${_HEAP_PTR_GLOBAL})"
-            f" (i32.mul (memory.size) (i32.const 65536)))",
+            "    ;; Grow memory by the pages the heap now needs",
+            "    (local.set $missing",
+            "      (i32.sub",
+            f"        (i32.shr_u (i32.add (global.get ${_HEAP_PTR_GLOBAL}) (i32.const 65535))"
+            " (i32.const 16))",
+            "        (memory.size)",
+            "      )",
+            "    )",
+            "    (if (i32.gt_s (local.get $missing) (i32.const 0))",
             "      (then",
-            "        ;; Try to grow memory",
-            "        (if (i32.eq (memory.grow (i32.const 1)) (i32.const -1))",
-            "          (then (unreachable))",
+            "        (if (i32.eq (memory.grow (local.get $missing)) (i32.const -1))",
+            f"          (then {self._panic('out of memory')})",
             "        )",
             "      )",
             "    )",
             "    (local.get $ptr)",
             "  )",
         ]
+
+    # ------------------------------------------------------------------
+    # Lists, structs and strings
+    # ------------------------------------------------------------------
+
+    def _emit_value_helpers(self) -> list[str]:
+        """Emit the functions that work on strings, lists and structs.
+
+        Lists and structs are values: a change through one name must not show
+        through another. An object has two words in front of it, a "shared"
+        mark and its size. Whoever stores an object that something else also
+        holds marks it, and a change to a marked object is made on a copy.
+        """
+        wat = """
+  (func $__panic (param $ptr i32)
+    @ABORT@
+    (unreachable)
+  )
+  (func $__new (param $size i32) (result i32)
+    (local $ptr i32)
+    (local.set $ptr (i32.add (call $__alloc (i32.add (local.get $size) (i32.const 8))
+      (i32.const 8)) (i32.const 8)))
+    (i32.store (i32.sub (local.get $ptr) (i32.const 8)) (i32.const 0))
+    (i32.store (i32.sub (local.get $ptr) (i32.const 4)) (local.get $size))
+    (local.get $ptr)
+  )
+  (func $__is_shared (param $ptr i32) (result i32)
+    (if (result i32) (local.get $ptr)
+      (then (i32.load (i32.sub (local.get $ptr) (i32.const 8))))
+      (else (i32.const 0))
+    )
+  )
+  (func $__share (param $ptr i32) (result i32)
+    (if (local.get $ptr)
+      (then (i32.store (i32.sub (local.get $ptr) (i32.const 8)) (i32.const 1)))
+    )
+    (local.get $ptr)
+  )
+  ;; A part of a shared object is shared too
+  (func $__share_part (param $owner i32) (param $part i32) (result i32)
+    (if (result i32) (call $__is_shared (local.get $owner))
+      (then (call $__share (local.get $part)))
+      (else (local.get $part))
+    )
+  )
+  (func $__clone (param $ptr i32) (result i32)
+    (local $size i32)
+    (local $copy i32)
+    (local.set $size (i32.load (i32.sub (local.get $ptr) (i32.const 4))))
+    (local.set $copy (call $__new (local.get $size)))
+    (memory.copy (local.get $copy) (local.get $ptr) (local.get $size))
+    (local.get $copy)
+  )
+  ;; $nested: the elements are lists or structs
+  (func $__clone_list (param $ptr i32) (param $nested i32) (result i32)
+    (local $copy i32)
+    (local $data i32)
+    (local $end i32)
+    (local $bytes i32)
+    (if (i32.eqz (local.get $ptr)) (then (return (call $__new_list (i32.const 0)))))
+    (local.set $copy (call $__new_list (i32.load (local.get $ptr))))
+    (i32.store (local.get $copy) (i32.load (local.get $ptr)))
+    (local.set $data (i32.load offset=12 (local.get $copy)))
+    (local.set $bytes (i32.mul (i32.load (local.get $ptr)) (i32.const 8)))
+    (memory.copy (local.get $data) (i32.load offset=12 (local.get $ptr)) (local.get $bytes))
+    (if (local.get $nested)
+      (then
+        (local.set $end (i32.add (local.get $data) (local.get $bytes)))
+        (block $done
+          (loop $each
+            (br_if $done (i32.ge_u (local.get $data) (local.get $end)))
+            (drop (call $__share (i32.load (local.get $data))))
+            (local.set $data (i32.add (local.get $data) (i32.const 8)))
+            (br $each)
+          )
+        )
+      )
+    )
+    (local.get $copy)
+  )
+  (func $__own_list (param $ptr i32) (param $nested i32) (result i32)
+    (if (result i32) (i32.or (i32.eqz (local.get $ptr)) (call $__is_shared (local.get $ptr)))
+      (then (call $__clone_list (local.get $ptr) (local.get $nested)))
+      (else (local.get $ptr))
+    )
+  )
+  ;; Header: [len][capacity][element size][data pointer]
+  (func $__new_list (param $cap i32) (result i32)
+    (local $ptr i32)
+    (local.set $ptr (call $__new (i32.const @HEADER@)))
+    (i32.store (local.get $ptr) (i32.const 0))
+    (i32.store offset=4 (local.get $ptr) (local.get $cap))
+    (i32.store offset=8 (local.get $ptr) (i32.const 8))
+    (i32.store offset=12 (local.get $ptr)
+      (call $__alloc (i32.mul (local.get $cap) (i32.const 8)) (i32.const 8)))
+    (local.get $ptr)
+  )
+  ;; Make room for one more element and return its address
+  (func $__list_push (param $ptr i32) (result i32)
+    (local $len i32)
+    (local $data i32)
+    (local $cap i32)
+    (local.set $len (i32.load (local.get $ptr)))
+    (if (i32.ge_u (local.get $len) (i32.load offset=4 (local.get $ptr)))
+      (then
+        (local.set $cap (i32.add (i32.mul (local.get $len) (i32.const 2)) (i32.const 4)))
+        (local.set $data
+          (call $__alloc (i32.mul (local.get $cap) (i32.const 8)) (i32.const 8)))
+        (memory.copy (local.get $data) (i32.load offset=12 (local.get $ptr))
+          (i32.mul (local.get $len) (i32.const 8)))
+        (i32.store offset=4 (local.get $ptr) (local.get $cap))
+        (i32.store offset=12 (local.get $ptr) (local.get $data))
+      )
+    )
+    (i32.store (local.get $ptr) (i32.add (local.get $len) (i32.const 1)))
+    (i32.add (i32.load offset=12 (local.get $ptr)) (i32.mul (local.get $len) (i32.const 8)))
+  )
+  (func $__list_at (param $ptr i32) (param $index i64) (result i32)
+    (if (i64.ge_u (local.get $index) (i64.load32_u (local.get $ptr)))
+      (then @RANGE@)
+    )
+    (i32.add (i32.load offset=12 (local.get $ptr))
+      (i32.mul (i32.wrap_i64 (local.get $index)) (i32.const 8)))
+  )
+  (func $__str_concat (param $a i32) (param $b i32) (result i32)
+    (local $ptr i32)
+    (local $len i32)
+    (local.set $len (i32.load (local.get $a)))
+    (local.set $ptr
+      (call $__alloc
+        (i32.add (i32.const 4) (i32.add (local.get $len) (i32.load (local.get $b))))
+        (i32.const 4)))
+    (i32.store (local.get $ptr) (i32.add (local.get $len) (i32.load (local.get $b))))
+    (memory.copy (i32.add (local.get $ptr) (i32.const 4))
+      (i32.add (local.get $a) (i32.const 4)) (local.get $len))
+    (memory.copy (i32.add (i32.add (local.get $ptr) (i32.const 4)) (local.get $len))
+      (i32.add (local.get $b) (i32.const 4)) (i32.load (local.get $b)))
+    (local.get $ptr)
+  )
+  ;; A string builder is [string pointer][capacity]. The string is its result.
+  (func $__sb_new (result i32)
+    (local $sb i32)
+    (local.set $sb (call $__alloc (i32.const 8) (i32.const 4)))
+    (i32.store (local.get $sb) (call $__alloc (i32.const 68) (i32.const 4)))
+    (i32.store (i32.load (local.get $sb)) (i32.const 0))
+    (i32.store offset=4 (local.get $sb) (i32.const 64))
+    (local.get $sb)
+  )
+  (func $__sb_append (param $sb i32) (param $text i32)
+    (local $str i32)
+    (local $new i32)
+    (local $len i32)
+    (local $total i32)
+    (local.set $str (i32.load (local.get $sb)))
+    (local.set $len (i32.load (local.get $str)))
+    (local.set $total (i32.add (local.get $len) (i32.load (local.get $text))))
+    (if (i32.gt_u (local.get $total) (i32.load offset=4 (local.get $sb)))
+      (then
+        (i32.store offset=4 (local.get $sb) (i32.mul (local.get $total) (i32.const 2)))
+        (local.set $new
+          (call $__alloc
+            (i32.add (i32.load offset=4 (local.get $sb)) (i32.const 4)) (i32.const 4)))
+        (memory.copy (local.get $new) (local.get $str)
+          (i32.add (local.get $len) (i32.const 4)))
+        (i32.store (local.get $sb) (local.get $new))
+        (local.set $str (local.get $new))
+      )
+    )
+    (memory.copy (i32.add (i32.add (local.get $str) (i32.const 4)) (local.get $len))
+      (i32.add (local.get $text) (i32.const 4)) (i32.load (local.get $text)))
+    (i32.store (local.get $str) (local.get $total))
+  )
+  ;; Negative, zero or positive, by bytes
+  (func $__str_cmp (param $a i32) (param $b i32) (result i32)
+    (local $i i32)
+    (local $diff i32)
+    (block $end
+      (loop $each
+        (br_if $end (i32.ge_u (local.get $i) (i32.load (local.get $a))))
+        (br_if $end (i32.ge_u (local.get $i) (i32.load (local.get $b))))
+        (local.set $diff
+          (i32.sub
+            (i32.load8_u offset=4 (i32.add (local.get $a) (local.get $i)))
+            (i32.load8_u offset=4 (i32.add (local.get $b) (local.get $i)))))
+        (if (local.get $diff) (then (return (local.get $diff))))
+        (local.set $i (i32.add (local.get $i) (i32.const 1)))
+        (br $each)
+      )
+    )
+    (i32.sub (i32.load (local.get $a)) (i32.load (local.get $b)))
+  )
+"""
+        if self._options.wasi:
+            abort = "(call $__builtin_println_str (local.get $ptr))"
+        else:
+            abort = (
+                "(call $abort (i32.add (local.get $ptr) (i32.const 4))"
+                " (i32.load (local.get $ptr)))"
+            )
+        wat = wat.replace("@ABORT@", abort)
+        wat = wat.replace("@HEADER@", str(_LIST_HEADER_SIZE))
+        wat = wat.replace("@RANGE@", self._panic("index out of range"))
+        lines = wat.strip("\n").split("\n")
+
+        for name, field_types in self._struct_types.items():
+            safe = _sanitize_name(name)
+            offsets = self._struct_layouts[name].field_offsets
+            lines.append(f"  (func $__clone_struct_{safe} (param $ptr i32) (result i32)")
+            for field_name, field_ty in field_types.items():
+                if field_ty.kind in _MUTABLE_KINDS:
+                    lines.append(
+                        f"    (drop (call $__share"
+                        f" (i32.load offset={offsets[field_name]} (local.get $ptr))))"
+                    )
+            lines.append("    (call $__clone (local.get $ptr))")
+            lines.append("  )")
+            lines.append(f"  (func $__own_struct_{safe} (param $ptr i32) (result i32)")
+            lines.append("    (if (result i32) (call $__is_shared (local.get $ptr))")
+            lines.append(f"      (then (call $__clone_struct_{safe} (local.get $ptr)))")
+            lines.append("      (else (local.get $ptr))")
+            lines.append("    )")
+            lines.append("  )")
+
+        if self._formats_floats:
+            lines.extend(
+                [
+                    "  (func $__builtin_str_f64 (param $v f64) (result i32)",
+                    "    (local $ptr i32)",
+                    f"    (local.set $ptr (call $__alloc (i32.const {_I32_SIZE + 32})"
+                    " (i32.const 4)))",
+                    "    (i32.store (local.get $ptr)",
+                    "      (call $format_f64 (local.get $v)"
+                    " (i32.add (local.get $ptr) (i32.const 4))))",
+                    "    (local.get $ptr)",
+                    "  )",
+                ]
+            )
+        return lines
+
+    def _panic(self, message: str) -> str:
+        """An expression that stops the program with a message."""
+        return f"(call $__panic (i32.const {self._intern_string(message)}))"
+
+    def _get(self, value: Value) -> str:
+        """An expression that reads a value."""
+        return f"(local.get ${_sanitize_name(value.name)})"
+
+    def _wasm_of(self, value: Value) -> str:
+        """The WASM type of the local that holds a value."""
+        return self._locals.get(value.name, _WASM_I64)
+
+    def _get_as(self, value: Value, wasm_ty: str) -> str:
+        """An expression that reads a value as another WASM type."""
+        return _convert(self._get(value), self._wasm_of(value), wasm_ty)
+
+    def _set(self, dest: Value, expr: str, wasm_ty: str) -> list[str]:
+        """Store an expression of a WASM type in the local of a value."""
+        converted = _convert(expr, wasm_ty, self._wasm_of(dest))
+        return [f"      (local.set ${_sanitize_name(dest.name)} {converted})"]
+
+    def _nested(self, ty: MIRType) -> int:
+        """1 for a list whose elements are lists or structs."""
+        args = ty.type_info.args
+        return int(bool(args) and args[0].kind in _MUTABLE_KINDS)
+
+    def _own(self, value: Value) -> list[str]:
+        """Make a list or struct safe to change through the name that holds it."""
+        ty = self._type_of(value)
+        get = self._get(value)
+        if value.name in self._by_ref or ty.kind not in _MUTABLE_KINDS:
+            return []  # Names the caller's storage, which the caller made its own
+        if ty.kind == TypeKind.STRUCT:
+            own = f"(call $__own_struct_{_sanitize_name(self._layout_of(value).name)} {get})"
+        else:
+            own = f"(call $__own_list {get} (i32.const {self._nested(ty)}))"
+        return [f"      (local.set ${_sanitize_name(value.name)} {own})"]
+
+    def _held(self, value: Value, separate: bool = False) -> str:
+        """An expression for a value that gets one more holder.
+
+        ``separate`` asks for a copy now, for a source that can change while
+        the new holder is in use.
+        """
+        get = self._get(value)
+        ty = self._type_of(value)
+        if ty.kind not in _MUTABLE_KINDS or value.name in self._fresh:
+            return get
+        if not separate and value.name not in self._by_ref:
+            return f"(call $__share {get})"
+        if ty.kind == TypeKind.STRUCT:
+            return f"(call $__clone_struct_{_sanitize_name(self._layout_of(value).name)} {get})"
+        return f"(call $__clone_list {get} (i32.const {self._nested(ty)}))"
+
+    def _store(self, address: str, value: Value, wasm_ty: str | None = None) -> str:
+        """Store a value, which gets one more holder, at an address."""
+        source = self._wasm_of(value)
+        target = wasm_ty or source
+        held = _convert(self._held(value), source, target)
+        return f"      ({self._store_op_for_type(target)} {address} {held})"
+
+    def _text_of(self, value: Value) -> str:
+        """An expression for the text of a value, as ``str`` gives it."""
+        kind = self._type_of(value).kind
+        get = self._get(value)
+        if kind == TypeKind.STRING:
+            return get
+        if kind == TypeKind.BOOL:
+            yes, no = self._intern_string("true"), self._intern_string("false")
+            return f"(select (i32.const {yes}) (i32.const {no}) {self._get_as(value, _WASM_I32)})"
+        if kind == TypeKind.FLOAT:
+            if self._options.wasi:
+                raise self._unsupported("turning a Float into text", "for WASI")
+            self._formats_floats = True
+            return f"(call $__builtin_str_f64 {get})"
+        if kind == TypeKind.INT or kind in _OPEN_KINDS and self._wasm_of(value) == _WASM_I64:
+            return f"(call $__builtin_str_i64 {get})"
+        raise self._unsupported(f"turning {self._type_of(value).name} into text")
+
+    def _unsupported(self, what: str, where: str = "by the WebAssembly backend") -> ValueError:
+        """The error for a program that this backend cannot compile correctly."""
+        name = self._current_fn.name if self._current_fn else "?"
+        return _unsupported(f"{what} is", name, where)
 
     # ------------------------------------------------------------------
     # Builtin stubs
@@ -921,83 +1391,52 @@ class WasmEmitter:
     # ------------------------------------------------------------------
 
     def _emit_function(self, mir_fn: MIRFunction) -> list[str]:
-        """Emit a single WASM function from its MIR representation.
-
-        Steps:
-        1. Build block map and assign block indices
-        2. Collect all SSA values as locals
-        3. Lower phi nodes to local assignments
-        4. Emit structured control flow
-        """
+        """Emit a single WASM function from its MIR representation."""
         self._reset_function_state(mir_fn)
-        safe_name = _sanitize_name(mir_fn.name)
+        param_types, ret_type = self._func_types[mir_fn.name]
 
-        # Build param and result type strings
         param_parts: list[str] = []
-        for p in mir_fn.params:
-            wasm_ty = self._mir_type_to_wasm(p.ty)
+        for p, wasm_ty in zip(mir_fn.params, param_types):
             if wasm_ty:
-                local_name = _sanitize_name(p.name)
-                param_parts.append(f"(param ${local_name} {wasm_ty})")
-                self._locals[p.name] = wasm_ty
-                self._local_indices[p.name] = len(self._local_indices)
-                # Also register with % prefix so MIR instruction references resolve
-                pct_name = p.name if p.name.startswith("%") else f"%{p.name}"
-                self._locals[pct_name] = wasm_ty
+                param_parts.append(f" (param ${_sanitize_name(p.name)} {wasm_ty})")
+                # Instructions refer to a parameter with a % in front
+                name = p.name if p.name.startswith("%") else f"%{p.name}"
+                self._locals[name] = wasm_ty
+                if BY_REF in p.attrs:
+                    self._by_ref.add(name)
+        param_names = set(self._locals)
 
-        ret_type = self._mir_type_to_wasm_ret(mir_fn.return_type)
-        result_part = f" (result {ret_type})" if ret_type else ""
-
-        # Collect all locals from instructions
         self._collect_locals(mir_fn)
-
-        # Build local declarations (excluding params)
-        local_decls: list[str] = []
-        param_names = {p.name for p in mir_fn.params} | {
-            f"%{p.name}" for p in mir_fn.params if not p.name.startswith("%")
-        }
-        for local_name, wasm_ty in self._locals.items():
-            if local_name not in param_names and wasm_ty:
-                safe_local = _sanitize_name(local_name)
-                local_decls.append(f"    (local ${safe_local} {wasm_ty})")
-
-        # Header
-        param_str = " ".join(param_parts)
-        if param_str:
-            param_str = " " + param_str
-        lines: list[str] = [f"  (func ${safe_name}{param_str}{result_part}"]
-        lines.extend(local_decls)
-
-        # Emit body from basic blocks using structured control flow
+        self._find_fresh_values(mir_fn)
+        # The body can add locals of its own, so it comes before the list of them.
         body = self._emit_function_body(mir_fn)
-        lines.extend(body)
 
-        # Functions with a return type need (unreachable) after the block
-        # structure, since WASM requires the function body to produce a value
-        # on the stack.  All real paths end with (return), so this is dead code.
+        result_part = f" (result {ret_type})" if ret_type else ""
+        lines = [f"  (func ${_sanitize_name(mir_fn.name)}{''.join(param_parts)}{result_part}"]
+        for local_name, wasm_ty in self._locals.items():
+            if local_name not in param_names:
+                lines.append(f"    (local ${_sanitize_name(local_name)} {wasm_ty})")
+        lines.extend(body)
+        # Every path ends with a branch or a return, so this is never reached.
+        # WASM needs it to accept the end of a function that has a result.
         if ret_type:
             lines.append("    (unreachable)")
-
         lines.append("  )")
         return lines
 
     def _reset_function_state(self, mir_fn: MIRFunction) -> None:
         """Reset per-function state before emitting a new function."""
         self._locals = {}
-        self._local_indices = {}
-        self._param_count = len(mir_fn.params)
-        self._body_lines = []
-        self._indent_level = 2
         self._current_fn = mir_fn
-        self._visited_blocks = set()
-        self._phi_locals = {}
-
-        # Build block map
-        self._block_map = {}
-        self._block_indices = {}
-        for i, bb in enumerate(mir_fn.blocks):
-            self._block_map[bb.label] = bb
-            self._block_indices[bb.label] = i
+        self._by_ref = set()
+        self._fresh = set()
+        self._block_map = {bb.label: bb for bb in mir_fn.blocks}
+        self._tag_types = {
+            inst.dest.name: self._type_of(inst.enum_val)
+            for bb in mir_fn.blocks
+            for inst in bb.instructions
+            if isinstance(inst, EnumTag)
+        }
 
     def _collect_locals(self, mir_fn: MIRFunction) -> None:
         """Scan all instructions and register every dest Value as a local.
@@ -1008,174 +1447,202 @@ class WasmEmitter:
         for bb in mir_fn.blocks:
             for inst in bb.instructions:
                 dest = getattr(inst, "dest", None)
-                if dest is not None and isinstance(dest, Value) and dest.name:
-                    if dest.name not in self._locals:
-                        wasm_ty = self._mir_type_to_wasm(dest.ty)
-                        if not wasm_ty:
-                            wasm_ty = _WASM_I64  # Fallback for void-typed dests
-                        self._locals[dest.name] = wasm_ty
+                if isinstance(dest, Value) and dest.name and dest.name not in self._locals:
+                    # Values without a type of their own still need a local
+                    self._locals[dest.name] = (
+                        self._mir_type_to_wasm(self._type_of(dest)) or _WASM_I64
+                    )
+
+    def _fresh_local(self, prefix: str, wasm_ty: str = _WASM_I32) -> str:
+        """Add a local for the emitter's own use and return its WAT name."""
+        name = f"_{prefix}{len(self._locals)}"
+        self._locals[name] = wasm_ty
+        return f"${name}"
+
+    def _find_fresh_values(self, mir_fn: MIRFunction) -> None:
+        """Find new objects that move into their one use and so are never shared."""
+        made: dict[str, set[str]] = {}
+        used: dict[str, list[str]] = {}
+        for bb in mir_fn.blocks:
+            for inst in bb.instructions:
+                dest = getattr(inst, "dest", None)
+                if isinstance(dest, Value):
+                    new = isinstance(inst, (ListInit, StructInit, Call, ClosureCall))
+                    made.setdefault(dest.name, set()).add(bb.label if new else "")
+                if not isinstance(inst, Move):
+                    for value in operands(inst):
+                        used.setdefault(value.name, []).append(bb.label)
+        self._fresh = {name for name, blocks in made.items() if used.get(name) == list(blocks)}
 
     # ------------------------------------------------------------------
     # Function body: linearized block emission
     # ------------------------------------------------------------------
 
     def _emit_function_body(self, mir_fn: MIRFunction) -> list[str]:
-        """Emit the function body using a Stackifier approach.
+        """Turn the control-flow graph into WASM's nested blocks.
 
-        For each forward branch target, a ``(block $B_target ...)`` wrapper is
-        opened before the earliest branch source and closed right before the
-        target's code — so ``br $B_target`` exits the wrapper and lands at the
-        target.
-
-        For each loop header, a ``(loop $L_header ...)`` wrapper is opened at
-        the header and closed after the last loop-body block — so
-        ``br $L_header`` re-enters the loop.
+        Works from the dominator tree (Ramsey, "Beyond Relooper", ICFP 2022).
+        A block with several forward edges into it goes right behind a
+        ``(block $B_<label> ...)`` that holds everything able to reach it, so
+        ``br $B_<label>`` lands on it. A block that a later one jumps back to
+        opens a ``(loop $L_<label> ...)``. Any other block has one way in and
+        is written where that branch is.
         """
-        lines: list[str] = []
         if not mir_fn.blocks:
-            return lines
+            return []
+        entry = mir_fn.blocks[0].label
+        order = self._reverse_postorder(entry)
+        rank = {label: i for i, label in enumerate(order)}
 
-        block_order = {bb.label: i for i, bb in enumerate(mir_fn.blocks)}
-        num_blocks = len(mir_fn.blocks)
+        preds: dict[str, list[str]] = {label: [] for label in order}
+        for label in order:
+            for target in self._get_terminator_targets(self._block_map[label]):
+                preds[target].append(label)
 
-        # Detect loop headers and their body blocks
-        loop_headers = self._find_loop_headers(mir_fn)
-        loop_bodies = self._compute_loop_bodies(mir_fn)
+        idom = {entry: entry}
+        changed = True
+        while changed:
+            changed = False
+            for label in order[1:]:
+                new = ""
+                for pred in preds[label]:
+                    if pred in idom:
+                        new = pred if not new else _common_dominator(pred, new, idom, rank)
+                if idom.get(label) != new:
+                    idom[label] = new
+                    changed = True
 
-        # Store metadata for br target resolution
-        self._fn_block_order = block_order
-        self._fn_block_labels = [bb.label for bb in mir_fn.blocks]
-        self._fn_loop_headers = loop_headers
+        loops = {t for t in order if any(rank[p] >= rank[t] for p in preds[t])}
+        merges = {t for t in order if sum(rank[p] < rank[t] for p in preds[t]) > 1}
+        behind: dict[str, list[str]] = {}
+        for label in order[1:]:
+            if label in merges:
+                behind.setdefault(idom[label], []).append(label)
 
-        # ---- Collect forward-branch targets ----
-        # Exclude blocks that are inside a loop body — they are reached
-        # by fall-through inside the loop, not by forward br.
-        loop_body_blocks: set[str] = set()
-        for body_set in loop_bodies.values():
-            loop_body_blocks.update(body_set)
-        # Also track which headers each block belongs to
-        self._fn_loop_body_blocks = loop_body_blocks
-
-        fwd_targets: set[str] = set()
-        for i, bb in enumerate(mir_fn.blocks):
-            for t in self._get_terminator_targets(bb):
-                t_idx = block_order.get(t, -1)
-                if t_idx > i and t not in loop_body_blocks:
-                    fwd_targets.add(t)
-
-        # ---- Build open/close event lists ----
-        # All forward-target (block) wrappers open at position 0 to avoid
-        # overlapping nesting. Sorted by close position so the longest span
-        # is outermost.
-        opens_before: dict[int, list[tuple[int, str, str]]] = {}
-        closes_before: dict[int, int] = {}
-
-        for target_label in fwd_targets:
-            target_idx = block_order[target_label]
-            lbl = _sanitize_name(target_label)
-            opens_before.setdefault(0, []).append((target_idx, "block", f"$B_{lbl}"))
-            closes_before[target_idx] = closes_before.get(target_idx, 0) + 1
-
-        for header_label in loop_headers:
-            header_idx = block_order[header_label]
-            body = loop_bodies.get(header_label, {header_label})
-            last_body_idx = max(block_order[b] for b in body)
-            lbl = _sanitize_name(header_label)
-            opens_before.setdefault(header_idx, []).append((last_body_idx + 1, "loop", f"$L_{lbl}"))
-            closes_before[last_body_idx + 1] = closes_before.get(last_body_idx + 1, 0) + 1
-
-        # Sort opens: longer span (later close) outermost
-        for idx in opens_before:
-            opens_before[idx].sort(key=lambda x: -x[0])
-
-        # ---- Emit ----
-        for i, bb in enumerate(mir_fn.blocks):
-            # Close wrappers that end before this block
-            for _ in range(closes_before.get(i, 0)):
-                lines.append("    )")
-
-            # Open new wrappers
-            for _close_idx, wtype, wlabel in opens_before.get(i, []):
-                lines.append(f"    ({wtype} {wlabel}")
-
-            # Emit block instructions
-            lines.append(f"      ;; -- {bb.label} --")
-            for inst in bb.instructions:
-                inst_lines = self._emit_instruction(inst, bb.label, mir_fn)
-                lines.extend(inst_lines)
-
-        # Close any remaining wrappers (those that close after the last block)
-        for _ in range(closes_before.get(num_blocks, 0)):
-            lines.append("    )")
-
+        lines: list[str] = []
+        # Text to write as it is, or (kind, block, target) to expand first
+        todo: list[str | tuple[str, str, str]] = [("tree", entry, "")]
+        while todo:
+            item = todo.pop()
+            if isinstance(item, str):
+                lines.append(item)
+                continue
+            kind, label, target = item
+            steps: list[str | tuple[str, str, str]] = []
+            safe = _sanitize_name(label)
+            if kind == "tree":
+                followers = behind.get(label, [])
+                if label in loops:
+                    steps.append(f"    (loop $L_{safe}")
+                steps.extend(f"    (block $B_{_sanitize_name(f)}" for f in reversed(followers))
+                steps.append(("body", label, ""))
+                for follower in followers:
+                    steps.extend(["    )", ("tree", follower, "")])
+                if label in loops:
+                    steps.append("    )")
+            elif kind == "body":
+                steps.append(f"      ;; -- {label} --")
+                instructions = self._block_map[label].instructions
+                for inst in instructions:
+                    if not isinstance(inst, (Jump, Branch, Switch)):
+                        steps.extend(self._emit_instruction(inst, label, mir_fn))
+                steps.extend(self._emit_terminator(label, instructions[-1:]))
+            else:  # "edge"
+                steps.extend(self._emit_phi_assignments(target, label, mir_fn))
+                safe = _sanitize_name(target)
+                if rank[target] <= rank[label]:
+                    if _common_dominator(target, label, idom, rank) != target:
+                        raise self._unsupported("a jump into the middle of a loop")
+                    steps.append(f"      (br $L_{safe})")
+                elif target in merges:
+                    steps.append(f"      (br $B_{safe})")
+                else:
+                    steps.append(("tree", target, ""))
+            todo.extend(reversed(steps))
         return lines
 
-    def _get_terminator_targets(self, bb: BasicBlock) -> list[str]:
-        """Extract branch target labels from a block's terminator instruction."""
-        if not bb.instructions:
+    def _emit_terminator(
+        self, label: str, last: list[Instruction]
+    ) -> list[str | tuple[str, str, str]]:
+        """The branches at the end of a block, as steps for ``_emit_function_body``."""
+        inst = last[0] if last else None
+        if isinstance(inst, Jump):
+            return [("edge", label, inst.target)]
+        if isinstance(inst, Branch):
+            return [
+                f"      (if {self._condition(inst.cond)}",
+                "        (then",
+                ("edge", label, inst.true_block),
+                "        )",
+                "        (else",
+                ("edge", label, inst.false_block),
+                "        )",
+                "      )",
+            ]
+        if isinstance(inst, Switch):
+            steps: list[str | tuple[str, str, str]] = []
+            wasm_ty = self._wasm_of(inst.tag)
+            for case, target in inst.cases:
+                tag = f"({wasm_ty}.const {self._case_tag(inst.tag, case)})"
+                steps.append(f"      (if ({wasm_ty}.eq {self._get(inst.tag)} {tag})")
+                steps.extend(["        (then", ("edge", label, target), "        )", "      )"])
+            if inst.default_block:
+                steps.append(("edge", label, inst.default_block))
+            else:
+                steps.append("      (unreachable)")
+            return steps
+        if isinstance(inst, Return):
             return []
-        term = bb.instructions[-1]
-        if isinstance(term, Jump):
-            return [term.target]
-        if isinstance(term, Branch):
-            return [term.true_block, term.false_block]
-        if isinstance(term, Switch):
-            targets = [lbl for _, lbl in term.cases]
-            if term.default_block:
-                targets.append(term.default_block)
-            return targets
-        return []
+        return ["      (unreachable)" if self._func_types[self._fn_name()][1] else "      (return)"]
 
-    def _compute_loop_bodies(self, mir_fn: MIRFunction) -> dict[str, set[str]]:
-        """For each loop header, find the set of blocks in its body."""
-        block_order = {bb.label: i for i, bb in enumerate(mir_fn.blocks)}
-        loop_bodies: dict[str, set[str]] = {}
-        for i, bb in enumerate(mir_fn.blocks):
-            for target in self._get_terminator_targets(bb):
-                if target in block_order and block_order[target] <= i:
-                    header = target
-                    header_idx = block_order[header]
-                    if header not in loop_bodies:
-                        loop_bodies[header] = set()
-                    for j in range(header_idx, i + 1):
-                        loop_bodies[header].add(mir_fn.blocks[j].label)
-        return loop_bodies
+    def _fn_name(self) -> str:
+        return self._current_fn.name if self._current_fn else ""
 
-    def _resolve_br_target(self, target_label: str, from_label: str) -> str:
-        """Get the correct WAT label for ``br`` to reach *target_label*.
+    def _condition(self, cond: Value) -> str:
+        """An i32 that is not zero when ``cond`` is true."""
+        if self._wasm_of(cond) == _WASM_I64:
+            return f"(i64.ne {self._get(cond)} (i64.const 0))"
+        return self._get_as(cond, _WASM_I32)
 
-        Forward jumps use ``$B_<target>`` (exits the block wrapper).
-        Backward jumps use ``$L_<loop_header>`` (re-enters the loop).
-        """
-        target_idx = self._fn_block_order.get(target_label, -1)
-        from_idx = self._fn_block_order.get(from_label, -1)
+    def _case_tag(self, tag: Value, case: Any) -> int:
+        """The number that a ``match`` case stands for."""
+        ty = self._tag_types.get(tag.name)
+        if ty is not None and ty.kind in (TypeKind.OPTION, TypeKind.RESULT):
+            if case in _WRAPPER_TAGS:
+                return _WRAPPER_TAGS[case]
+        elif ty is not None and case in self._enum_variants.get(ty.type_info.name, {}):
+            return self._enum_variants[ty.type_info.name][case]
+        if case in (True, "true"):
+            return 1
+        if case in (False, "false"):
+            return 0
+        try:
+            return int(case)
+        except ValueError:
+            raise self._unsupported(f"the pattern '{case}'") from None
 
-        if target_idx <= from_idx and target_label in self._fn_loop_headers:
-            return f"$L_{_sanitize_name(target_label)}"
-        else:
-            return f"$B_{_sanitize_name(target_label)}"
-
-    def _find_loop_headers(self, mir_fn: MIRFunction) -> set[str]:
-        """Identify basic blocks that are targets of backward edges (loop headers)."""
-        headers: set[str] = set()
-        block_order = {bb.label: i for i, bb in enumerate(mir_fn.blocks)}
-        for i, bb in enumerate(mir_fn.blocks):
-            term = bb.instructions[-1] if bb.instructions else None
-            if term is None:
-                continue
-            targets: list[str] = []
-            if isinstance(term, Jump):
-                targets.append(term.target)
-            elif isinstance(term, Branch):
-                targets.extend([term.true_block, term.false_block])
-            elif isinstance(term, Switch):
-                targets.extend(lbl for _, lbl in term.cases)
-                if term.default_block:
-                    targets.append(term.default_block)
+    def _reverse_postorder(self, entry: str) -> list[str]:
+        """The blocks that ``entry`` reaches, each before the blocks after it."""
+        seen = {entry}
+        done: list[str] = []
+        stack = [(entry, iter(self._get_terminator_targets(self._block_map[entry])))]
+        while stack:
+            label, targets = stack[-1]
             for target in targets:
-                if target in block_order and block_order[target] <= i:
-                    headers.add(target)
-        return headers
+                if target not in seen:
+                    seen.add(target)
+                    stack.append(
+                        (target, iter(self._get_terminator_targets(self._block_map[target])))
+                    )
+                    break
+            else:
+                done.append(label)
+                stack.pop()
+        return done[::-1]
+
+    def _get_terminator_targets(self, bb: BasicBlock) -> list[str]:
+        """Branch target labels of a block's terminator, once for each edge."""
+        return successors(bb.instructions[-1]) if bb.instructions else []
 
     # ------------------------------------------------------------------
     # Instruction dispatch
@@ -1183,11 +1650,12 @@ class WasmEmitter:
 
     def _emit_instruction(self, inst: Instruction, block_label: str, fn: MIRFunction) -> list[str]:
         """Dispatch a single MIR instruction to its handler."""
+        if isinstance(inst, Move):
+            return []  # Ownership marker for backends that free memory
         handler = self._dispatch.get(type(inst))
-        if handler is not None:
-            return list(handler(inst, block_label, fn))
-        _logger.warning("Unhandled MIR instruction: %s", type(inst).__name__)
-        return [f"      ;; TODO: {type(inst).__name__}", "      (unreachable)"]
+        if handler is None:
+            raise self._unsupported(_INSTRUCTION_NAMES.get(type(inst).__name__, "this operation"))
+        return list(handler(inst, block_label, fn))
 
     # ------------------------------------------------------------------
     # Instruction emitters
@@ -1196,418 +1664,214 @@ class WasmEmitter:
     def _emit_const(self, inst: Const, _bl: str, _fn: MIRFunction) -> list[str]:
         """Emit a constant load."""
         dest = _sanitize_name(inst.dest.name)
-        wasm_ty = self._locals.get(inst.dest.name, _WASM_I64)
+        wasm_ty = self._wasm_of(inst.dest)
+        value = inst.value
 
-        if isinstance(inst.value, bool):
-            val = 1 if inst.value else 0
-            return [f"      (local.set ${dest} (i32.const {val}))"]
-
-        if isinstance(inst.value, int):
-            if wasm_ty == _WASM_I32:
-                return [f"      (local.set ${dest} (i32.const {inst.value}))"]
-            return [f"      (local.set ${dest} (i64.const {inst.value}))"]
-
-        if isinstance(inst.value, float):
-            return [f"      (local.set ${dest} (f64.const {inst.value}))"]
-
-        if isinstance(inst.value, str):
-            offset = self._string_cache.get(inst.value, 0)
-            return [f"      (local.set ${dest} (i32.const {offset}))"]
-
-        if inst.value is None:
-            if wasm_ty == _WASM_F64:
-                return [f"      (local.set ${dest} (f64.const 0))"]
-            if wasm_ty == _WASM_I32:
-                return [f"      (local.set ${dest} (i32.const 0))"]
-            return [f"      (local.set ${dest} (i64.const 0))"]
-
-        # Fallback
-        return [f"      ;; const {dest} = {inst.value!r} (unsupported type)"]
+        if isinstance(value, str) and self._type_of(inst.dest).kind != TypeKind.CHAR:
+            return [f"      (local.set ${dest} (i32.const {self._intern_string(value)}))"]
+        if isinstance(value, str):
+            value = ord(value) if len(value) == 1 else None
+        if value is None:
+            value = 0
+        if not isinstance(value, (bool, int, float)):
+            raise self._unsupported(f"the constant {value!r}")
+        number = float(value) if wasm_ty == _WASM_F64 else int(value)
+        return [f"      (local.set ${dest} ({wasm_ty}.const {number}))"]
 
     def _emit_copy(self, inst: Copy, _bl: str, _fn: MIRFunction) -> list[str]:
         """Emit a value copy (local.set from local.get)."""
-        dest = _sanitize_name(inst.dest.name)
-        src = _sanitize_name(inst.src.name)
-        src_ty = self._locals.get(inst.src.name, _WASM_I64)
-        dest_ty = self._locals.get(inst.dest.name, _WASM_I64)
-        lines: list[str] = []
-        if src_ty == dest_ty:
-            lines.append(f"      (local.set ${dest} (local.get ${src}))")
-        else:
-            lines.extend(self._emit_type_coerce(src, src_ty, dest, dest_ty))
-        return lines
+        if inst.level:
+            # One level of a place, which is written back after it changes
+            return self._set(inst.dest, self._get(inst.src), self._wasm_of(inst.src))
+        held = self._held(inst.src, separate=inst.share)
+        return self._set(inst.dest, held, self._wasm_of(inst.src))
 
     def _emit_cast(self, inst: Cast, _bl: str, _fn: MIRFunction) -> list[str]:
         """Emit a type cast."""
-        dest = _sanitize_name(inst.dest.name)
-        src = _sanitize_name(inst.src.name)
-        src_ty = self._locals.get(inst.src.name, _WASM_I64)
-        target_wasm = self._mir_type_to_wasm(inst.target_type)
-        if not target_wasm:
-            target_wasm = _WASM_I64
-        return self._emit_type_coerce(src, src_ty, dest, target_wasm)
-
-    def _emit_type_coerce(self, src: str, src_ty: str, dest: str, dest_ty: str) -> list[str]:
-        """Emit instructions to coerce a value from one WASM type to another."""
-        if src_ty == dest_ty:
-            return [f"      (local.set ${dest} (local.get ${src}))"]
-
-        # i64 -> i32
-        if src_ty == _WASM_I64 and dest_ty == _WASM_I32:
-            return [f"      (local.set ${dest} (i32.wrap_i64 (local.get ${src})))"]
-
-        # i32 -> i64
-        if src_ty == _WASM_I32 and dest_ty == _WASM_I64:
-            return [f"      (local.set ${dest} (i64.extend_i32_s (local.get ${src})))"]
-
-        # i64 -> f64
-        if src_ty == _WASM_I64 and dest_ty == _WASM_F64:
-            return [f"      (local.set ${dest} (f64.convert_i64_s (local.get ${src})))"]
-
-        # f64 -> i64
-        if src_ty == _WASM_F64 and dest_ty == _WASM_I64:
-            return [f"      (local.set ${dest} (i64.trunc_f64_s (local.get ${src})))"]
-
-        # i32 -> f64
-        if src_ty == _WASM_I32 and dest_ty == _WASM_F64:
-            return [f"      (local.set ${dest} (f64.convert_i32_s (local.get ${src})))"]
-
-        # f64 -> i32
-        if src_ty == _WASM_F64 and dest_ty == _WASM_I32:
-            return [f"      (local.set ${dest} (i32.trunc_f64_s (local.get ${src})))"]
-
-        # Fallback: reinterpret bits
-        return [
-            f"      ;; coerce {src_ty} -> {dest_ty}",
-            f"      (local.set ${dest} (local.get ${src}))  ;; WARNING: type mismatch",
-        ]
+        source = self._type_of(inst.src).kind
+        target = inst.target_type.kind
+        if target == TypeKind.STRING:
+            return self._set(inst.dest, self._text_of(inst.src), _WASM_I32)
+        if target == TypeKind.BOOL and source == TypeKind.INT:
+            return self._set(inst.dest, self._condition(inst.src), _WASM_I32)
+        if source in (TypeKind.STRING, *_MUTABLE_KINDS) and source != target:
+            raise self._unsupported(
+                f"converting {self._type_of(inst.src).name} to {inst.target_type.name}"
+            )
+        if source == TypeKind.FLOAT and target == TypeKind.INT:
+            whole = f"(call $__builtin_int_f64 {self._get(inst.src)})"
+            return self._set(inst.dest, whole, _WASM_I64)
+        return self._set(inst.dest, self._get(inst.src), self._wasm_of(inst.src))
 
     def _emit_binop(self, inst: BinOp, _bl: str, _fn: MIRFunction) -> list[str]:
         """Emit a binary operation."""
-        dest = _sanitize_name(inst.dest.name)
-        lhs = _sanitize_name(inst.lhs.name)
-        rhs = _sanitize_name(inst.rhs.name)
-        lhs_ty = self._locals.get(inst.lhs.name, _WASM_I64)
+        left = self._type_of(inst.lhs)
+        kind = left.kind if left.kind not in _OPEN_KINDS else self._type_of(inst.rhs).kind
+        lhs, rhs = self._get(inst.lhs), self._get(inst.rhs)
+        name = _BINARY_OPS.get(inst.op)
 
-        # Determine if this is float or integer arithmetic
-        is_float = lhs_ty == _WASM_F64
-
-        op_map_i64: dict[BinOpKind, str] = {
-            BinOpKind.ADD: "i64.add",
-            BinOpKind.SUB: "i64.sub",
-            BinOpKind.MUL: "i64.mul",
-            BinOpKind.DIV: "i64.div_s",
-            BinOpKind.MOD: "i64.rem_s",
-            BinOpKind.EQ: "i64.eq",
-            BinOpKind.NE: "i64.ne",
-            BinOpKind.LT: "i64.lt_s",
-            BinOpKind.GT: "i64.gt_s",
-            BinOpKind.LE: "i64.le_s",
-            BinOpKind.GE: "i64.ge_s",
-        }
-
-        op_map_f64: dict[BinOpKind, str] = {
-            BinOpKind.ADD: "f64.add",
-            BinOpKind.SUB: "f64.sub",
-            BinOpKind.MUL: "f64.mul",
-            BinOpKind.DIV: "f64.div",
-            BinOpKind.EQ: "f64.eq",
-            BinOpKind.NE: "f64.ne",
-            BinOpKind.LT: "f64.lt",
-            BinOpKind.GT: "f64.gt",
-            BinOpKind.LE: "f64.le",
-            BinOpKind.GE: "f64.ge",
-        }
-
-        op_map_i32: dict[BinOpKind, str] = {
-            BinOpKind.AND: "i32.and",
-            BinOpKind.OR: "i32.or",
-            BinOpKind.EQ: "i32.eq",
-            BinOpKind.NE: "i32.ne",
-        }
-
-        # Boolean operations (AND/OR) use i32
         if inst.op in (BinOpKind.AND, BinOpKind.OR):
-            wasm_op = op_map_i32.get(inst.op)
-            if wasm_op:
-                return [
-                    f"      (local.set ${dest} ({wasm_op}"
-                    f" (local.get ${lhs}) (local.get ${rhs})))"
-                ]
+            word = "and" if inst.op == BinOpKind.AND else "or"
+            expr = f"(i32.{word} {self._condition(inst.lhs)} {self._condition(inst.rhs)})"
+            return self._set(inst.dest, expr, _WASM_I32)
 
-        if is_float:
-            wasm_op = op_map_f64.get(inst.op)
-            if wasm_op:
-                # Comparison ops return i32 in WASM
-                dest_ty = self._locals.get(inst.dest.name, _WASM_I64)
-                if inst.op in (
-                    BinOpKind.EQ,
-                    BinOpKind.NE,
-                    BinOpKind.LT,
-                    BinOpKind.GT,
-                    BinOpKind.LE,
-                    BinOpKind.GE,
-                ):
-                    return [
-                        f"      (local.set ${dest} ({wasm_op}"
-                        f" (local.get ${lhs}) (local.get ${rhs})))"
-                    ]
-                return [
-                    f"      (local.set ${dest} ({wasm_op}"
-                    f" (local.get ${lhs}) (local.get ${rhs})))"
-                ]
-        else:
-            wasm_op = op_map_i64.get(inst.op)
-            if wasm_op:
-                # Comparison ops return i32, but we might need i64 or i32
-                dest_ty = self._locals.get(inst.dest.name, _WASM_I64)
-                if inst.op in (
-                    BinOpKind.EQ,
-                    BinOpKind.NE,
-                    BinOpKind.LT,
-                    BinOpKind.GT,
-                    BinOpKind.LE,
-                    BinOpKind.GE,
-                ):
-                    # WASM comparison returns i32
-                    if dest_ty == _WASM_I32:
-                        return [
-                            f"      (local.set ${dest} ({wasm_op}"
-                            f" (local.get ${lhs}) (local.get ${rhs})))"
-                        ]
-                    # Need to extend to i64 if dest is i64
-                    return [
-                        f"      (local.set ${dest} (i64.extend_i32_u ({wasm_op}"
-                        f" (local.get ${lhs}) (local.get ${rhs}))))"
-                    ]
-                return [
-                    f"      (local.set ${dest} ({wasm_op}"
-                    f" (local.get ${lhs}) (local.get ${rhs})))"
-                ]
+        if name is not None and kind == TypeKind.STRING:
+            if inst.op == BinOpKind.ADD:
+                return self._set(inst.dest, f"(call $__str_concat {lhs} {rhs})", _WASM_I32)
+            if inst.op in _COMPARISONS:
+                compared = f"(call $__str_cmp {lhs} {rhs})"
+                return self._set(inst.dest, f"(i32.{name} {compared} (i32.const 0))", _WASM_I32)
 
-        return [f"      ;; TODO: binop {inst.op.value} for {lhs_ty}", "      (unreachable)"]
+        if name is not None and kind in (TypeKind.BOOL, TypeKind.CHAR):
+            if inst.op in _COMPARISONS:
+                right = self._get_as(inst.rhs, _WASM_I32)
+                expr = f"(i32.{name} {self._get_as(inst.lhs, _WASM_I32)} {right})"
+                return self._set(inst.dest, expr, _WASM_I32)
+
+        if name is not None and (kind in (TypeKind.INT, TypeKind.FLOAT) or kind in _OPEN_KINDS):
+            wasm_ty = self._wasm_of(inst.lhs)
+            right_ty = self._wasm_of(inst.rhs)
+            if _WASM_F64 in (wasm_ty, right_ty):
+                wasm_ty = _WASM_F64
+                name = name.removesuffix("_s")
+            if wasm_ty != _WASM_F64 or name != "rem":
+                left_get = self._get_as(inst.lhs, wasm_ty)
+                expr = f"({wasm_ty}.{name} {left_get} {self._get_as(inst.rhs, wasm_ty)})"
+                result = _WASM_I32 if inst.op in _COMPARISONS else wasm_ty
+                return self._set(inst.dest, expr, result)
+
+        raise self._unsupported(f"'{inst.op.value}' on {left.name}")
 
     def _emit_unaryop(self, inst: UnaryOp, _bl: str, _fn: MIRFunction) -> list[str]:
         """Emit a unary operation."""
-        dest = _sanitize_name(inst.dest.name)
-        operand = _sanitize_name(inst.operand.name)
-        op_ty = self._locals.get(inst.operand.name, _WASM_I64)
-
+        wasm_ty = self._wasm_of(inst.operand)
         if inst.op == UnaryOpKind.NEG:
-            if op_ty == _WASM_F64:
-                return [f"      (local.set ${dest} (f64.neg (local.get ${operand})))"]
-            if op_ty == _WASM_I64:
-                return [
-                    f"      (local.set ${dest} (i64.sub" f" (i64.const 0) (local.get ${operand})))"
-                ]
-            return [f"      (local.set ${dest} (i32.sub" f" (i32.const 0) (local.get ${operand})))"]
-
+            get = self._get(inst.operand)
+            if wasm_ty == _WASM_F64:
+                return self._set(inst.dest, f"(f64.neg {get})", wasm_ty)
+            return self._set(inst.dest, f"({wasm_ty}.sub ({wasm_ty}.const 0) {get})", wasm_ty)
         if inst.op == UnaryOpKind.NOT:
-            if op_ty == _WASM_I32:
-                return [
-                    f"      (local.set ${dest} (i32.xor" f" (local.get ${operand}) (i32.const 1)))"
-                ]
-            return [
-                f"      (local.set ${dest} (i64.extend_i32_u (i32.xor"
-                f" (i32.wrap_i64 (local.get ${operand})) (i32.const 1))))"
-            ]
-
-        return [f"      ;; TODO: unary {inst.op.value}", "      (unreachable)"]
+            return self._set(inst.dest, f"(i32.eqz {self._condition(inst.operand)})", _WASM_I32)
+        raise self._unsupported(f"the operator '{inst.op.value}'")
 
     def _emit_call(self, inst: Call, _bl: str, _fn: MIRFunction) -> list[str]:
         """Emit a function call."""
-        dest = _sanitize_name(inst.dest.name)
-        fn_name = inst.fn_name
-        args = [_sanitize_name(a.name) for a in inst.args]
+        if inst.fn_name not in self._func_types:
+            return self._emit_builtin_call(inst)
 
-        # Handle builtins
-        builtin_lines = self._try_emit_builtin_call(inst, dest, args)
-        if builtin_lines is not None:
-            return builtin_lines
+        param_types, ret_type = self._func_types[inst.fn_name]
+        lines, args = self._call_args(inst.args, inst.writes, param_types)
+        call_expr = f"(call ${_sanitize_name(inst.fn_name)}{args})"
+        if not ret_type:
+            return [*lines, f"      {call_expr}"]
+        return [*lines, *self._set(inst.dest, call_expr, ret_type)]
 
-        # Regular function call
-        safe_fn = _sanitize_name(fn_name)
-        arg_gets = " ".join(f"(local.get ${a})" for a in args)
-        call_expr = f"(call ${safe_fn} {arg_gets})" if arg_gets else f"(call ${safe_fn})"
+    def _call_args(
+        self, args: list[Value], writes: tuple[int, ...], param_types: list[str]
+    ) -> tuple[list[str], str]:
+        """The arguments of a call, and what to do before it.
 
-        ret_type = self._func_types.get(fn_name, ([], None))[1]
-        if ret_type:
-            return [f"      (local.set ${dest} {call_expr})"]
-        else:
-            return [f"      {call_expr}"]
+        The callee changes the arguments in ``writes`` in place, so the caller
+        makes them its own first.
+        """
+        before = [line for index in writes for line in self._own(args[index])]
+        gets = [self._get_as(arg, ty) for arg, ty in zip(args, param_types) if ty]
+        return before, "".join(f" {get}" for get in gets)
 
-    def _try_emit_builtin_call(self, inst: Call, dest: str, args: list[str]) -> list[str] | None:
-        """Try to emit a builtin function call. Returns None if not a builtin."""
+    def _emit_builtin_call(self, inst: Call) -> list[str]:
+        """Emit a call to a function that the program does not define."""
         fn = inst.fn_name
+        arg = inst.args[0] if inst.args else None
+        kind = self._type_of(arg).kind if arg is not None else TypeKind.UNKNOWN
 
-        if fn == "print" or fn == "println":
+        if fn in ("print", "println"):
             return self._emit_print_call(inst, True)
 
-        if fn == "len":
-            if inst.args:
-                arg = _sanitize_name(inst.args[0].name)
-                arg_ty = self._locals.get(inst.args[0].name, _WASM_I32)
-                if arg_ty == _WASM_I32:
-                    # Pointer type: could be string or list
-                    return [
-                        f"      (local.set ${dest} (call $__builtin_len_str (local.get ${arg})))"
-                    ]
-            return [f"      (local.set ${dest} (i64.const 0))"]
+        if arg is None:
+            raise self._unsupported(f"the function '{fn}'")
+        get = self._get(arg)
+        wasm_ty = self._wasm_of(arg)
+
+        if fn == "len" and kind in (TypeKind.STRING, TypeKind.LIST):
+            name = "str" if kind == TypeKind.STRING else "list"
+            return self._set(inst.dest, f"(call $__builtin_len_{name} {get})", _WASM_I64)
 
         if fn == "str":
-            if inst.args:
-                arg = _sanitize_name(inst.args[0].name)
-                arg_ty = self._locals.get(inst.args[0].name, _WASM_I64)
-                if arg_ty == _WASM_I64:
-                    return [
-                        f"      (local.set ${dest}"
-                        f" (call $__builtin_str_i64 (local.get ${arg})))"
-                    ]
-            return [f"      (local.set ${dest} (i32.const 0))"]
+            return self._set(inst.dest, self._text_of(arg), _WASM_I32)
 
-        if fn == "int":
-            if inst.args:
-                arg = _sanitize_name(inst.args[0].name)
-                arg_ty = self._locals.get(inst.args[0].name, _WASM_F64)
-                if arg_ty == _WASM_F64:
-                    return [
-                        f"      (local.set ${dest}"
-                        f" (call $__builtin_int_f64 (local.get ${arg})))"
-                    ]
-            return [f"      (local.set ${dest} (i64.const 0))"]
+        if fn == "int" and kind in (TypeKind.INT, TypeKind.FLOAT, TypeKind.BOOL):
+            if wasm_ty == _WASM_F64:
+                return self._set(inst.dest, f"(call $__builtin_int_f64 {get})", _WASM_I64)
+            return self._set(inst.dest, get, wasm_ty)
 
-        if fn == "float":
-            if inst.args:
-                arg = _sanitize_name(inst.args[0].name)
-                arg_ty = self._locals.get(inst.args[0].name, _WASM_I64)
-                if arg_ty == _WASM_I64:
-                    return [
-                        f"      (local.set ${dest}"
-                        f" (call $__builtin_float_i64 (local.get ${arg})))"
-                    ]
-            return [f"      (local.set ${dest} (f64.const 0))"]
+        if fn == "float" and kind in (TypeKind.INT, TypeKind.FLOAT):
+            if wasm_ty == _WASM_I64:
+                return self._set(inst.dest, f"(call $__builtin_float_i64 {get})", _WASM_F64)
+            return self._set(inst.dest, get, wasm_ty)
 
-        if fn == "Some":
-            # Wrapper: allocate tagged union with tag=1
-            if inst.args:
-                return self._emit_wrap_some_call(dest, inst.args[0])
-            return None
-
-        if fn == "Ok":
-            if inst.args:
-                return self._emit_wrap_ok_call(dest, inst.args[0])
-            return None
-
-        if fn == "Err":
-            if inst.args:
-                return self._emit_wrap_err_call(dest, inst.args[0])
-            return None
+        if fn in _WRAPPER_TAGS:
+            return self._emit_wrap(inst.dest, fn, arg)
 
         if fn == "signal":
-            if inst.args:
-                arg = _sanitize_name(inst.args[0].name)
+            return self._emit_new_signal(inst.dest, arg)
+
+        # Range iterator: {current, end} in linear memory
+        if fn in ("__mn_range", "__mn_range_inclusive") and len(inst.args) >= 2:
+            ptr = self._fresh_local("range")
+            end = self._get(inst.args[1])
+            if fn == "__mn_range_inclusive":
+                end = f"(i64.add {end} (i64.const 1))"
+            return [
+                f"      (local.set {ptr} (call $__alloc (i32.const 16) (i32.const 8)))",
+                f"      (i64.store (local.get {ptr}) {get})",
+                f"      (i64.store offset=8 (local.get {ptr}) {end})",
+                *self._set(inst.dest, f"(local.get {ptr})", _WASM_I32),
+            ]
+
+        if kind == TypeKind.RANGE or kind in _OPEN_KINDS:
+            ptr = self._get_as(arg, _WASM_I32)
+            # Range iterators live in linear memory, which is never freed.
+            if fn == "__mn_range_free":
+                return ["      ;; __mn_range_free"]
+            if fn == "__iter_has_next":
+                expr = f"(i64.lt_s (i64.load {ptr}) (i64.load offset=8 {ptr}))"
+                return self._set(inst.dest, expr, _WASM_I32)
+            if fn == "__iter_next":
                 return [
-                    "      ;; signal init",
-                    f"      (local.set ${dest}"
-                    f" (call $__alloc (i32.const {_SIGNAL_SIZE}) (i32.const 4)))",
-                    f"      (i64.store (local.get ${dest}) (local.get ${arg}))",
+                    *self._set(inst.dest, f"(i64.load {ptr})", _WASM_I64),
+                    f"      (i64.store {ptr} (i64.add (i64.load {ptr}) (i64.const 1)))",
                 ]
-            return None
 
-        if fn == "stream":
-            if inst.args:
-                arg = _sanitize_name(inst.args[0].name)
-                return [
-                    "      ;; stream init",
-                    f"      (local.set ${dest}"
-                    f" (call $__alloc (i32.const {_STREAM_SIZE}) (i32.const 4)))",
-                    f"      (i32.store (local.get ${dest}) (local.get ${arg}))",
-                ]
-            return None
+        # The optimizer turns a loop that extends a string into these
+        if fn == "__mn_sb_new":
+            return self._set(inst.dest, "(call $__sb_new)", _WASM_I32)
+        if fn == "__mn_sb_append" and len(inst.args) == 2:
+            builder = self._get_as(arg, _WASM_I32)
+            return [f"      (call $__sb_append {builder} {self._text_of(inst.args[1])})"]
+        if fn == "__mn_sb_finish":
+            return self._set(inst.dest, f"(i32.load {self._get_as(arg, _WASM_I32)})", _WASM_I32)
 
-        # Range iterator: __mn_range(start, end) → allocate {current, end} in linear memory
-        # All values stay i64; use i32.wrap_i64 for memory addresses.
-        if fn == "__mn_range" and len(args) >= 2:
-            _ = f"${dest}.ptr"  # temp i32 for address (reserved)
-            return [
-                f"      ;; __mn_range({args[0]}, {args[1]})",
-                f"      (local.set ${dest}"
-                f" (i64.extend_i32_u (call $__alloc (i32.const 16) (i32.const 8))))",
-                f"      (i64.store (i32.wrap_i64 (local.get ${dest}))" f" (local.get ${args[0]}))",
-                f"      (i64.store offset=8 (i32.wrap_i64 (local.get ${dest}))"
-                f" (local.get ${args[1]}))",
-            ]
-
-        # Range iterators live in linear memory, which is never freed.
-        if fn == "__mn_range_free":
-            return ["      ;; __mn_range_free"]
-
-        # __iter_has_next(iter) → current < end (returns i32 bool)
-        if fn == "__iter_has_next" and args:
-            return [
-                "      ;; __iter_has_next",
-                f"      (local.set ${dest}"
-                f" (i64.lt_s"
-                f" (i64.load (i32.wrap_i64 (local.get ${args[0]})))"
-                f" (i64.load offset=8 (i32.wrap_i64 (local.get ${args[0]})))))",
-            ]
-
-        # __iter_next(iter) → read current, then current++
-        if fn == "__iter_next" and args:
-            return [
-                "      ;; __iter_next",
-                f"      (local.set ${dest}" f" (i64.load (i32.wrap_i64 (local.get ${args[0]}))))",
-                f"      (i64.store (i32.wrap_i64 (local.get ${args[0]}))"
-                f" (i64.add"
-                f" (i64.load (i32.wrap_i64 (local.get ${args[0]})))"
-                f" (i64.const 1)))",
-            ]
-
-        return None
+        name = fn.removeprefix("__mn_").removeprefix("__")
+        raise self._unsupported(f"the function '{name}'")
 
     def _emit_print_call(self, inst: Call, with_newline: bool) -> list[str]:
         """Emit a print/println call, dispatching by argument type and target."""
         lines: list[str] = []
-        for arg_val in inst.args:
-            arg = _sanitize_name(arg_val.name)
-            arg_ty = self._locals.get(arg_val.name, _WASM_I64)
-
-            if self._options.wasi:
-                # WASI: all output goes through fd_write. Strings use __builtin_print_str.
-                # Non-string types should already be converted via str() in MIR.
-                mir_kind = arg_val.ty.kind if arg_val.ty else TypeKind.UNKNOWN
-                if arg_ty == _WASM_I32 and mir_kind == TypeKind.STRING:
-                    lines.append(f"      (call $__builtin_print_str (local.get ${arg}))")
-                elif arg_ty == _WASM_I32:
-                    # i32 as string pointer (generic fallback)
-                    lines.append(f"      (call $__builtin_print_str (local.get ${arg}))")
-                else:
-                    # i64/f64 — convert to string first via __mn_str_from_int/float
-                    # These return i32 string pointers in WASM
-                    if arg_ty == _WASM_I64:
-                        lines.append(
-                            f"      (call $__builtin_print_str"
-                            f" (call $__mn_str_from_int (local.get ${arg})))"
-                        )
-                    elif arg_ty == _WASM_F64:
-                        lines.append(
-                            f"      (call $__builtin_print_str"
-                            f" (call $__mn_str_from_float (local.get ${arg})))"
-                        )
+        for value in inst.args:
+            kind = self._type_of(value).kind
+            get = self._get(value)
+            wasm_ty = self._wasm_of(value)
+            if kind == TypeKind.STRING or self._options.wasi:
+                # WASI has no way to print anything but text
+                lines.append(f"      (call $__builtin_print_str {self._text_of(value)})")
+            elif kind == TypeKind.BOOL:
+                lines.append(f"      (call $console_log_bool {self._get_as(value, _WASM_I32)})")
+            elif kind == TypeKind.FLOAT:
+                lines.append(f"      (call $console_log_f64 {get})")
+            elif kind == TypeKind.INT or kind in _OPEN_KINDS and wasm_ty == _WASM_I64:
+                lines.append(f"      (call $console_log_i64 {get})")
             else:
-                # Browser: use console_log_* host imports
-                if arg_ty == _WASM_I64:
-                    lines.append(f"      (call $console_log_i64 (local.get ${arg}))")
-                elif arg_ty == _WASM_F64:
-                    lines.append(f"      (call $console_log_f64 (local.get ${arg}))")
-                elif arg_ty == _WASM_I32:
-                    mir_kind = arg_val.ty.kind if arg_val.ty else TypeKind.UNKNOWN
-                    if mir_kind == TypeKind.BOOL:
-                        lines.append(f"      (call $console_log_bool (local.get ${arg}))")
-                    elif mir_kind == TypeKind.STRING:
-                        lines.append(f"      (call $__builtin_print_str (local.get ${arg}))")
-                    else:
-                        lines.append(f"      (call $console_log_i32 (local.get ${arg}))")
+                raise self._unsupported(f"printing {self._type_of(value).name}")
 
         if with_newline:
             if self._options.wasi:
@@ -1618,168 +1882,57 @@ class WasmEmitter:
 
     def _emit_extern_call(self, inst: ExternCall, _bl: str, _fn: MIRFunction) -> list[str]:
         """Emit an external function call (FFI)."""
-        dest = _sanitize_name(inst.dest.name)
-        safe_fn = _sanitize_name(inst.fn_name)
-        args = " ".join(f"(local.get ${_sanitize_name(a.name)})" for a in inst.args)
-        call_expr = f"(call ${safe_fn} {args})" if args else f"(call ${safe_fn})"
-        dest_ty = self._locals.get(inst.dest.name)
-        if dest_ty:
-            return [f"      (local.set ${dest} {call_expr})"]
-        return [f"      {call_expr}"]
+        if inst.fn_name not in self._func_types:
+            raise self._unsupported(f"the external function '{inst.fn_name}'")
+        param_types, ret_type = self._func_types[inst.fn_name]
+        lines, args = self._call_args(inst.args, (), param_types)
+        call_expr = f"(call ${_sanitize_name(inst.fn_name)}{args})"
+        if not ret_type:
+            return [*lines, f"      {call_expr}"]
+        return [*lines, *self._set(inst.dest, call_expr, ret_type)]
 
     def _emit_return(self, inst: Return, _bl: str, _fn: MIRFunction) -> list[str]:
         """Emit a return instruction."""
-        if inst.val is not None:
-            val = _sanitize_name(inst.val.name)
-            return [f"      (return (local.get ${val}))"]
-        return ["      (return)"]
-
-    def _emit_jump(self, inst: Jump, _bl: str, _fn: MIRFunction) -> list[str]:
-        """Emit an unconditional jump as a br to the target block."""
-        # Emit phi assignments for the target block before branching
-        lines = self._emit_phi_assignments(inst.target, _bl, _fn)
-
-        # If the target is a loop body block that's the next block,
-        # we fall through — no br needed.
-        if self._is_loop_body_block(inst.target):
-            from_idx = self._fn_block_order.get(_bl, -1)
-            target_idx = self._fn_block_order.get(inst.target, -1)
-            if target_idx == from_idx + 1:
-                # Fall-through to next block in loop
-                return lines
-
-        br_label = self._resolve_br_target(inst.target, _bl)
-        lines.append(f"      (br {br_label})")
-        return lines
-
-    def _is_loop_body_block(self, label: str) -> bool:
-        """Check if a block is inside a loop body (reached by fall-through)."""
-        return label in getattr(self, "_fn_loop_body_blocks", set())
-
-    def _emit_branch(self, inst: Branch, _bl: str, _fn: MIRFunction) -> list[str]:
-        """Emit a conditional branch as br_if / br."""
-        cond = _sanitize_name(inst.cond.name)
-        cond_ty = self._locals.get(inst.cond.name, _WASM_I32)
-
-        lines: list[str] = []
-
-        # For loop conditions: true=body (fall-through), false=exit (br)
-        # When the true target is a loop body block, use fall-through.
-        true_is_fallthrough = self._is_loop_body_block(inst.true_block)
-        false_is_fallthrough = self._is_loop_body_block(inst.false_block)
-
-        if true_is_fallthrough and not false_is_fallthrough:
-            # Loop pattern: if !cond, exit; else fall through to body
-            false_br = self._resolve_br_target(inst.false_block, _bl)
-            false_phis = self._emit_phi_assignments(inst.false_block, _bl, _fn)
-            true_phis = self._emit_phi_assignments(inst.true_block, _bl, _fn)
-
-            # Emit: if (cond) { phis } else { phis; br exit }
-            if cond_ty == _WASM_I64:
-                lines.append(f"      (if (i32.wrap_i64 (local.get ${cond}))")
-            elif cond_ty == _WASM_I32:
-                lines.append(f"      (if (local.get ${cond})")
-            else:
-                lines.append(f"      (if (i32.trunc_f64_s (local.get ${cond}))")
-            lines.append("        (then")
-            for phi_line in true_phis:
-                lines.append(f"    {phi_line}")
-            if not true_phis:
-                lines.append("          (nop)")
-            lines.append("        )")
-            lines.append("        (else")
-            for phi_line in false_phis:
-                lines.append(f"    {phi_line}")
-            lines.append(f"          (br {false_br})")
-            lines.append("        )")
-            lines.append("      )")
-            return lines
-
-        # Default: standard if/then/else with explicit branches
-        true_br = self._resolve_br_target(inst.true_block, _bl)
-        false_br = self._resolve_br_target(inst.false_block, _bl)
-
-        if cond_ty == _WASM_I64:
-            lines.append(f"      (if (i32.wrap_i64 (local.get ${cond}))")
-        elif cond_ty == _WASM_I32:
-            lines.append(f"      (if (local.get ${cond})")
-        else:
-            lines.append(f"      (if (i32.trunc_f64_s (local.get ${cond}))")
-
-        true_phis = self._emit_phi_assignments(inst.true_block, _bl, _fn)
-        lines.append("        (then")
-        for phi_line in true_phis:
-            lines.append(f"    {phi_line}")
-        lines.append(f"          (br {true_br})")
-        lines.append("        )")
-
-        false_phis = self._emit_phi_assignments(inst.false_block, _bl, _fn)
-        lines.append("        (else")
-        for phi_line in false_phis:
-            lines.append(f"    {phi_line}")
-        lines.append(f"          (br {false_br})")
-        lines.append("        )")
-        lines.append("      )")
-
-        return lines
-
-    def _emit_switch(self, inst: Switch, _bl: str, _fn: MIRFunction) -> list[str]:
-        """Emit a multi-way branch (match/switch)."""
-        tag = _sanitize_name(inst.tag.name)
-        tag_ty = self._locals.get(inst.tag.name, _WASM_I32)
-        lines: list[str] = []
-
-        # Use nested if-else for small case counts
-        for case_val, case_label in inst.cases:
-            br_label = self._resolve_br_target(case_label, _bl)
-            if tag_ty == _WASM_I64:
-                cmp = f"(i64.eq (local.get ${tag}) (i64.const {case_val}))"
-                lines.append(f"      (if (i32.wrap_i64 {cmp})")
-            else:
-                cmp = f"(i32.eq (local.get ${tag}) (i32.const {case_val}))"
-                lines.append(f"      (if {cmp}")
-
-            phi_lines = self._emit_phi_assignments(case_label, _bl, _fn)
-            lines.append("        (then")
-            for pl in phi_lines:
-                lines.append(f"    {pl}")
-            lines.append(f"          (br {br_label})")
-            lines.append("        )")
-            lines.append("      )")
-
-        # Default case
-        if inst.default_block:
-            default_br = self._resolve_br_target(inst.default_block, _bl)
-            default_phis = self._emit_phi_assignments(inst.default_block, _bl, _fn)
-            for pl in default_phis:
-                lines.append(f"      {pl}")
-            lines.append(f"      (br {default_br})")
-
-        return lines
+        ret_type = self._func_types[_fn.name][1]
+        if not ret_type:
+            return ["      (return)"]
+        if inst.val is None or not is_defined_value(inst.val):
+            return ["      (unreachable)"]
+        return [
+            f"      (return {_convert(self._held(inst.val), self._wasm_of(inst.val), ret_type)})"
+        ]
 
     def _emit_phi_assignments(
         self, target_label: str, from_label: str, fn: MIRFunction
     ) -> list[str]:
-        """Emit local.set assignments for phi nodes in the target block.
+        """Emit the assignments for the phi nodes of a block, in front of a jump to it.
 
-        Phi nodes are lowered by inserting assignments in the predecessor
-        block. For each phi in the target, we find the incoming value from
-        from_label and emit the assignment.
+        They happen at the same time: every value is read before any is set.
         """
-        target_bb = self._block_map.get(target_label)
-        if target_bb is None:
-            return []
-        lines: list[str] = []
-        for inst in target_bb.instructions:
+        reads: list[str] = []
+        writes: list[str] = []
+        for inst in self._block_map[target_label].instructions:
             if not isinstance(inst, Phi):
                 break
             for lbl, val in inst.incoming:
                 if lbl == from_label and is_defined_value(val):
-                    dest = _sanitize_name(inst.dest.name)
-                    src = _sanitize_name(val.name)
-                    lines.append(f"      (local.set ${dest} (local.get ${src}))")
+                    dest_ty = self._wasm_of(inst.dest)
+                    reads.append(f"      {_convert(self._held(val), self._wasm_of(val), dest_ty)}")
+                    writes.append(f"      (local.set ${_sanitize_name(inst.dest.name)})")
                     break
-        return lines
+        return reads + writes[::-1]
+
+    # ------------------------------------------------------------------
+    # Memory / Aggregate instructions
+    # ------------------------------------------------------------------
+
+    def _layout_of(self, value: Value) -> StructLayout:
+        """The memory layout of a struct value."""
+        ty = self._type_of(value)
+        layout = self._struct_layouts.get(ty.type_info.name)
+        if layout is None:
+            raise self._unsupported(f"the type {ty.name}")
+        return layout
 
     def _emit_phi(self, inst: Phi, _bl: str, _fn: MIRFunction) -> list[str]:
         """Phi nodes are handled by _emit_phi_assignments. No-op here."""
@@ -1791,266 +1944,90 @@ class WasmEmitter:
 
     def _emit_struct_init(self, inst: StructInit, _bl: str, _fn: MIRFunction) -> list[str]:
         """Emit struct construction: allocate and initialize fields."""
-        dest = _sanitize_name(inst.dest.name)
-        type_name = inst.struct_type.type_info.name if inst.struct_type.type_info.name else ""
-        layout = self._struct_layouts.get(type_name)
-
-        lines: list[str] = []
-        if layout:
-            # Allocate struct on heap
-            lines.append(
-                f"      (local.set ${dest}"
-                f" (call $__alloc (i32.const {layout.total_size}) (i32.const 8)))"
-            )
-            # Initialize fields
-            for field_name, field_val in inst.fields:
-                offset = layout.field_offsets.get(field_name, 0)
-                val = _sanitize_name(field_val.name)
-                val_ty = self._locals.get(field_val.name, _WASM_I32)
-                store_op = self._store_op_for_type(val_ty)
-                lines.append(
-                    f"      ({store_op}"
-                    f" (i32.add (local.get ${dest}) (i32.const {offset}))"
-                    f" (local.get ${val}))"
-                )
-        else:
-            # Unknown struct: allocate generic block
-            size = max(len(inst.fields) * 8, _PTR_SIZE)
-            lines.append(
-                f"      (local.set ${dest}" f" (call $__alloc (i32.const {size}) (i32.const 8)))"
-            )
-            for i, (field_name, field_val) in enumerate(inst.fields):
-                val = _sanitize_name(field_val.name)
-                val_ty = self._locals.get(field_val.name, _WASM_I64)
-                store_op = self._store_op_for_type(val_ty)
-                lines.append(
-                    f"      ({store_op}"
-                    f" (i32.add (local.get ${dest}) (i32.const {i * 8}))"
-                    f" (local.get ${val}))"
-                )
-        return lines
+        layout = self._struct_layouts.get(inst.struct_type.type_info.name)
+        if layout is None:
+            raise self._unsupported(f"the type {inst.struct_type.name}")
+        new = self._fresh_local("struct")
+        field_types = dict(layout.fields)
+        lines = [f"      (local.set {new} (call $__new (i32.const {layout.total_size})))"]
+        for field_name, field_val in inst.fields:
+            address = f"(i32.add (local.get {new}) (i32.const {layout.field_offsets[field_name]}))"
+            lines.append(self._store(address, field_val, field_types[field_name]))
+        return lines + self._set(inst.dest, f"(local.get {new})", _WASM_I32)
 
     def _emit_field_get(self, inst: FieldGet, _bl: str, _fn: MIRFunction) -> list[str]:
         """Emit struct field read."""
-        dest = _sanitize_name(inst.dest.name)
-        obj = _sanitize_name(inst.obj.name)
-        dest_ty = self._locals.get(inst.dest.name, _WASM_I64)
-        load_op = self._load_op_for_type(dest_ty)
+        layout = self._layout_of(inst.obj)
+        field_ty = dict(layout.fields)[inst.field_name]
+        obj = self._get(inst.obj)
+        offset = layout.field_offsets[inst.field_name]
+        expr = f"({self._load_op_for_type(field_ty)} (i32.add {obj} (i32.const {offset})))"
+        return self._set(inst.dest, self._part(inst.obj, inst.dest, expr), field_ty)
 
-        # Find field offset from struct layout
-        offset = self._resolve_field_offset(inst.obj, inst.field_name)
-
-        return [
-            f"      (local.set ${dest} ({load_op}"
-            f" (i32.add (local.get ${obj}) (i32.const {offset}))))"
-        ]
+    def _part(self, owner: Value, dest: Value, expr: str) -> str:
+        """A list or struct that was read from ``owner`` is shared if the owner is."""
+        if self._type_of(dest).kind in _MUTABLE_KINDS:
+            return f"(call $__share_part {self._get(owner)} {expr})"
+        return expr
 
     def _emit_field_set(self, inst: FieldSet, _bl: str, _fn: MIRFunction) -> list[str]:
         """Emit struct field write."""
-        obj = _sanitize_name(inst.obj.name)
-        val = _sanitize_name(inst.val.name)
-        val_ty = self._locals.get(inst.val.name, _WASM_I64)
-        store_op = self._store_op_for_type(val_ty)
+        layout = self._layout_of(inst.obj)
+        field_ty = dict(layout.fields)[inst.field_name]
+        offset = layout.field_offsets[inst.field_name]
+        address = f"(i32.add {self._get(inst.obj)} (i32.const {offset}))"
+        written = self._write_back if inst.level or inst.writeback else self._store
+        return [*self._own(inst.obj), written(address, inst.val, field_ty)]
 
-        offset = self._resolve_field_offset(inst.obj, inst.field_name)
-
-        return [
-            f"      ({store_op}"
-            f" (i32.add (local.get ${obj}) (i32.const {offset}))"
-            f" (local.get ${val}))"
-        ]
-
-    def _resolve_field_offset(self, obj: Value, field_name: str) -> int:
-        """Resolve the byte offset of a struct field."""
-        type_name = obj.ty.type_info.name if obj.ty and obj.ty.type_info.name else ""
-        layout = self._struct_layouts.get(type_name)
-        if layout and field_name in layout.field_offsets:
-            return layout.field_offsets[field_name]
-        # Fallback: estimate by field position
-        _logger.warning(
-            "Unknown struct layout for %s.%s, using generic offset", type_name, field_name
-        )
-        return 0
+    def _write_back(self, address: str, value: Value, wasm_ty: str | None = None) -> str:
+        """Store a changed part back into the place it was read from."""
+        target = wasm_ty or self._wasm_of(value)
+        return f"      ({self._store_op_for_type(target)} {address} {self._get_as(value, target)})"
 
     def _emit_list_init(self, inst: ListInit, _bl: str, _fn: MIRFunction) -> list[str]:
         """Emit list construction: allocate header + data, store elements."""
-        dest = _sanitize_name(inst.dest.name)
-        elem_ty = self._mir_type_to_wasm(inst.elem_type)
-        elem_size = self._wasm_type_size(elem_ty)
         count = len(inst.elements)
-        cap = max(count, 4)  # Minimum capacity of 4
-
-        lines: list[str] = []
-        # Allocate header: [len: i32, cap: i32, elem_size: i32, data_ptr: i32]
-        lines.append(
-            f"      (local.set ${dest}"
-            f" (call $__alloc (i32.const {_LIST_HEADER_SIZE}) (i32.const 4)))"
-        )
-        # Write header fields
-        lines.append(f"      (i32.store (local.get ${dest}) (i32.const {count}))")
-        lines.append(
-            f"      (i32.store (i32.add (local.get ${dest}) (i32.const 4))" f" (i32.const {cap}))"
-        )
-        lines.append(
-            f"      (i32.store (i32.add (local.get ${dest}) (i32.const 8))"
-            f" (i32.const {elem_size}))"
-        )
-
-        if count > 0:
-            # Allocate data array
-            data_size = cap * elem_size
-            # We need a temp local for data_ptr
-            data_local = f"_list_data_{id(inst) & 0xFFFF}"
-            if data_local not in self._locals:
-                self._locals[data_local] = _WASM_I32
-            safe_data = _sanitize_name(data_local)
-            lines.append(
-                f"      (local.set ${safe_data}"
-                f" (call $__alloc (i32.const {data_size}) (i32.const {elem_size})))"
-            )
-            # Store data pointer in header
-            lines.append(
-                f"      (i32.store (i32.add (local.get ${dest}) (i32.const 12))"
-                f" (local.get ${safe_data}))"
-            )
-            # Store each element
-            store_op = self._store_op_for_type(elem_ty)
-            for i, elem_val in enumerate(inst.elements):
-                elem_name = _sanitize_name(elem_val.name)
-                offset = i * elem_size
-                lines.append(
-                    f"      ({store_op}"
-                    f" (i32.add (local.get ${safe_data}) (i32.const {offset}))"
-                    f" (local.get ${elem_name}))"
-                )
-        else:
-            # Null data pointer for empty list
-            lines.append(
-                f"      (i32.store (i32.add (local.get ${dest}) (i32.const 12))" f" (i32.const 0))"
-            )
-
-        return lines
+        new = self._fresh_local("list")
+        lines = [f"      (local.set {new} (call $__new_list (i32.const {count})))"]
+        if count:
+            lines.append(f"      (i32.store (local.get {new}) (i32.const {count}))")
+        for i, elem_val in enumerate(inst.elements):
+            data = f"(i32.load offset=12 (local.get {new}))"
+            address = f"(i32.add {data} (i32.const {i * _LIST_SLOT_SIZE}))"
+            lines.append(self._store(address, elem_val))
+        return lines + self._set(inst.dest, f"(local.get {new})", _WASM_I32)
 
     def _emit_list_push(self, inst: ListPush, _bl: str, _fn: MIRFunction) -> list[str]:
-        """Emit list push: append an element, potentially reallocating."""
-        dest = _sanitize_name(inst.dest.name)
-        list_val = _sanitize_name(inst.list_val.name)
-        elem = _sanitize_name(inst.element.name)
-        elem_ty = self._locals.get(inst.element.name, _WASM_I64)
-        store_op = self._store_op_for_type(elem_ty)
-        elem_size = self._wasm_type_size(elem_ty)
+        """Emit list push: append an element, with room for more when it is full."""
+        lines = self._own(inst.list_val)
+        address = f"(call $__list_push {self._get(inst.list_val)})"
+        lines.append(self._store(address, inst.element))
+        if inst.dest.name != inst.list_val.name:
+            lines.extend(self._set(inst.dest, self._get(inst.list_val), _WASM_I32))
+        return lines
 
-        # Simplified push: assume capacity is sufficient (no realloc)
-        # A production implementation would check cap and grow if needed.
-        return [
-            "      ;; list push (simplified, no realloc)",
-            f"      (local.set ${dest} (local.get ${list_val}))",
-            "      ;; Store element at data[len]",
-            f"      ({store_op}",
-            "        (i32.add",
-            f"          (i32.load (i32.add (local.get ${list_val}) (i32.const 12)))",
-            f"          (i32.mul (i32.load (local.get ${list_val}))" f" (i32.const {elem_size}))",
-            "        )",
-            f"        (local.get ${elem})",
-            "      )",
-            "      ;; Increment length",
-            f"      (i32.store (local.get ${list_val})",
-            f"        (i32.add (i32.load (local.get ${list_val})) (i32.const 1))",
-            "      )",
-        ]
+    def _element_address(self, obj: Value, index: Value) -> str:
+        """The address of ``obj[index]``, or a stop if there is no such element."""
+        if self._type_of(obj).kind != TypeKind.LIST:
+            raise self._unsupported(f"indexing {self._type_of(obj).name}")
+        return f"(call $__list_at {self._get(obj)} {self._get_as(index, _WASM_I64)})"
 
     def _emit_index_get(self, inst: IndexGet, _bl: str, _fn: MIRFunction) -> list[str]:
         """Emit list[i] read."""
-        dest = _sanitize_name(inst.dest.name)
-        obj = _sanitize_name(inst.obj.name)
-        index = _sanitize_name(inst.index.name)
-        dest_ty = self._locals.get(inst.dest.name, _WASM_I64)
-        load_op = self._load_op_for_type(dest_ty)
-        elem_size = self._wasm_type_size(dest_ty)
-
-        return [
-            f"      (local.set ${dest} ({load_op}",
-            "        (i32.add",
-            f"          (i32.load (i32.add (local.get ${obj}) (i32.const 12)))",
-            f"          (i32.mul (i32.wrap_i64 (local.get ${index}))" f" (i32.const {elem_size}))",
-            "        )",
-            "      ))",
-        ]
+        wasm_ty = self._wasm_of(inst.dest)
+        address = self._element_address(inst.obj, inst.index)
+        expr = f"({self._load_op_for_type(wasm_ty)} {address})"
+        return self._set(inst.dest, self._part(inst.obj, inst.dest, expr), wasm_ty)
 
     def _emit_index_set(self, inst: IndexSet, _bl: str, _fn: MIRFunction) -> list[str]:
         """Emit list[i] write."""
-        obj = _sanitize_name(inst.obj.name)
-        index = _sanitize_name(inst.index.name)
-        val = _sanitize_name(inst.val.name)
-        val_ty = self._locals.get(inst.val.name, _WASM_I64)
-        store_op = self._store_op_for_type(val_ty)
-        elem_size = self._wasm_type_size(val_ty)
-
-        return [
-            f"      ({store_op}",
-            "        (i32.add",
-            f"          (i32.load (i32.add (local.get ${obj}) (i32.const 12)))",
-            f"          (i32.mul (i32.wrap_i64 (local.get ${index}))" f" (i32.const {elem_size}))",
-            "        )",
-            f"        (local.get ${val})",
-            "      )",
-        ]
+        address = self._element_address(inst.obj, inst.index)
+        written = self._write_back if inst.level else self._store
+        return [*self._own(inst.obj), written(address, inst.val)]
 
     def _emit_map_init(self, inst: MapInit, _bl: str, _fn: MIRFunction) -> list[str]:
-        """Emit map construction.
-
-        Maps use a simple open-addressing hash table:
-        Header: [i32 count, i32 capacity, i32 key_size, i32 val_size, i32 data_ptr]
-        """
-        dest = _sanitize_name(inst.dest.name)
-        count = len(inst.pairs)
-        cap = max(count * 2, 8)  # Load factor ~0.5
-        header_size = 20  # 5 * i32
-
-        lines: list[str] = []
-        lines.append(
-            f"      (local.set ${dest}" f" (call $__alloc (i32.const {header_size}) (i32.const 4)))"
-        )
-        lines.append(f"      (i32.store (local.get ${dest}) (i32.const {count}))")
-        lines.append(
-            f"      (i32.store (i32.add (local.get ${dest}) (i32.const 4))" f" (i32.const {cap}))"
-        )
-        # Simplified: store pairs linearly (key, value) in data section
-        if count > 0:
-            entry_size = 16  # key(8) + value(8)
-            data_size = cap * entry_size
-            data_local = f"_map_data_{id(inst) & 0xFFFF}"
-            if data_local not in self._locals:
-                self._locals[data_local] = _WASM_I32
-            safe_data = _sanitize_name(data_local)
-            lines.append(
-                f"      (local.set ${safe_data}"
-                f" (call $__alloc (i32.const {data_size}) (i32.const 8)))"
-            )
-            lines.append(
-                f"      (i32.store (i32.add (local.get ${dest}) (i32.const 16))"
-                f" (local.get ${safe_data}))"
-            )
-            for i, (key_val, val_val) in enumerate(inst.pairs):
-                key_name = _sanitize_name(key_val.name)
-                val_name = _sanitize_name(val_val.name)
-                key_ty = self._locals.get(key_val.name, _WASM_I64)
-                val_ty = self._locals.get(val_val.name, _WASM_I64)
-                key_store = self._store_op_for_type(key_ty)
-                val_store = self._store_op_for_type(val_ty)
-                base = i * entry_size
-                lines.append(
-                    f"      ({key_store}"
-                    f" (i32.add (local.get ${safe_data}) (i32.const {base}))"
-                    f" (local.get ${key_name}))"
-                )
-                lines.append(
-                    f"      ({val_store}"
-                    f" (i32.add (local.get ${safe_data}) (i32.const {base + 8}))"
-                    f" (local.get ${val_name}))"
-                )
-
-        return lines
+        """Maps need a hash table, which this backend does not have."""
+        raise self._unsupported("the type Map")
 
     # ------------------------------------------------------------------
     # Enum / Tagged Union instructions
@@ -2058,168 +2035,107 @@ class WasmEmitter:
 
     def _emit_enum_init(self, inst: EnumInit, _bl: str, _fn: MIRFunction) -> list[str]:
         """Emit enum variant construction."""
-        dest = _sanitize_name(inst.dest.name)
-        enum_name = inst.enum_type.type_info.name if inst.enum_type.type_info.name else ""
-        variants = self._enum_variants.get(enum_name, {})
-        tag = variants.get(inst.variant, 0)
+        enum_name = inst.enum_type.type_info.name
+        tag = self._enum_variants.get(enum_name, {}).get(inst.variant)
+        if tag is None:
+            raise self._unsupported(f"the type {inst.enum_type.name}")
+        types = self._enum_payloads[enum_name][inst.variant]
+        return self._emit_tagged(inst.dest, tag, inst.payload, types)
 
-        lines: list[str] = []
-        # Allocate tagged union: [i32 tag][payload bytes...]
-        payload_size = max(len(inst.payload) * 8, 8)
-        total = _I32_SIZE + payload_size
-        lines.append(
-            f"      (local.set ${dest}" f" (call $__alloc (i32.const {total}) (i32.const 4)))"
-        )
-        # Write tag
-        lines.append(f"      (i32.store (local.get ${dest}) (i32.const {tag}))")
-        # Write payload
-        for i, payload_val in enumerate(inst.payload):
-            pname = _sanitize_name(payload_val.name)
-            pty = self._locals.get(payload_val.name, _WASM_I64)
-            store_op = self._store_op_for_type(pty)
-            offset = _I32_SIZE + i * 8
-            lines.append(
-                f"      ({store_op}"
-                f" (i32.add (local.get ${dest}) (i32.const {offset}))"
-                f" (local.get ${pname}))"
-            )
-        return lines
+    def _emit_tagged(
+        self, dest: Value, tag: int, payload: list[Value], types: list[MIRType] | None = None
+    ) -> list[str]:
+        """Emit a tagged union: [i32 tag][8 bytes for each payload value]."""
+        new = self._fresh_local("enum")
+        size = _I32_SIZE + max(len(payload), 1) * 8
+        lines = [
+            f"      (local.set {new} (call $__alloc (i32.const {size}) (i32.const 4)))",
+            f"      (i32.store (local.get {new}) (i32.const {tag}))",
+        ]
+        for i, value in enumerate(payload):
+            address = f"(i32.add (local.get {new}) (i32.const {_I32_SIZE + i * 8}))"
+            declared = None
+            if types and types[i].kind not in _OPEN_KINDS:
+                declared = self._mir_type_to_wasm(types[i])
+            lines.append(self._store(address, value, declared))
+        return lines + self._set(dest, f"(local.get {new})", _WASM_I32)
 
     def _emit_enum_tag(self, inst: EnumTag, _bl: str, _fn: MIRFunction) -> list[str]:
-        """Emit enum tag extraction."""
-        dest = _sanitize_name(inst.dest.name)
-        enum_val = _sanitize_name(inst.enum_val.name)
-        dest_ty = self._locals.get(inst.dest.name, _WASM_I32)
-        if dest_ty == _WASM_I64:
-            return [
-                f"      (local.set ${dest}"
-                f" (i64.extend_i32_u (i32.load (local.get ${enum_val}))))"
-            ]
-        return [f"      (local.set ${dest} (i32.load (local.get ${enum_val})))"]
+        """Emit enum tag extraction. A plain value is its own tag."""
+        kind = self._type_of(inst.enum_val).kind
+        get = self._get(inst.enum_val)
+        if kind in (TypeKind.INT, TypeKind.BOOL, TypeKind.CHAR):
+            return self._set(inst.dest, get, self._wasm_of(inst.enum_val))
+        if kind not in (TypeKind.ENUM, TypeKind.OPTION, TypeKind.RESULT):
+            raise self._unsupported(f"matching on {self._type_of(inst.enum_val).name}")
+        return self._set(inst.dest, f"(i32.load {get})", _WASM_I32)
 
     def _emit_enum_payload(self, inst: EnumPayload, _bl: str, _fn: MIRFunction) -> list[str]:
         """Emit enum payload extraction."""
-        dest = _sanitize_name(inst.dest.name)
-        enum_val = _sanitize_name(inst.enum_val.name)
-        dest_ty = self._locals.get(inst.dest.name, _WASM_I64)
-        load_op = self._load_op_for_type(dest_ty)
-        offset = _I32_SIZE + inst.payload_idx * 8
-        return [
-            f"      (local.set ${dest} ({load_op}"
-            f" (i32.add (local.get ${enum_val}) (i32.const {offset}))))"
-        ]
+        return self._emit_payload(inst.dest, inst.enum_val, inst.payload_idx)
+
+    def _emit_payload(self, dest: Value, owner: Value, index: int) -> list[str]:
+        """Read a payload value. The union still holds it, so it is shared."""
+        wasm_ty = self._wasm_of(dest)
+        address = f"(i32.add {self._get(owner)} (i32.const {_I32_SIZE + index * 8}))"
+        expr = f"({self._load_op_for_type(wasm_ty)} {address})"
+        if self._type_of(dest).kind in _MUTABLE_KINDS:
+            expr = f"(call $__share {expr})"
+        return self._set(dest, expr, wasm_ty)
+
+    # ------------------------------------------------------------------
+    # Option / Result instructions
+    # ------------------------------------------------------------------
+
+    def _emit_wrap(self, dest: Value, variant: str, val: Value) -> list[str]:
+        """Emit Some, Ok or Err around a value."""
+        return self._emit_tagged(dest, _WRAPPER_TAGS[variant], [val])
 
     # ------------------------------------------------------------------
     # Option / Result instructions
     # ------------------------------------------------------------------
 
     def _emit_wrap_some(self, inst: WrapSome, _bl: str, _fn: MIRFunction) -> list[str]:
-        """Emit Some(val): allocate tagged union with tag=1."""
-        return self._emit_wrap_some_call(_sanitize_name(inst.dest.name), inst.val)
-
-    def _emit_wrap_some_call(self, dest: str, val: Value) -> list[str]:
-        """Helper for Some() wrapping."""
-        val_name = _sanitize_name(val.name)
-        val_ty = self._locals.get(val.name, _WASM_I64)
-        store_op = self._store_op_for_type(val_ty)
-        return [
-            f"      (local.set ${dest}"
-            f" (call $__alloc (i32.const {_TAGGED_UNION_SIZE}) (i32.const 4)))",
-            f"      (i32.store (local.get ${dest}) (i32.const 1))  ;; tag = Some",
-            f"      ({store_op}"
-            f" (i32.add (local.get ${dest}) (i32.const {_I32_SIZE}))"
-            f" (local.get ${val_name}))",
-        ]
+        """Emit Some(val)."""
+        return self._emit_wrap(inst.dest, "Some", inst.val)
 
     def _emit_wrap_none(self, inst: WrapNone, _bl: str, _fn: MIRFunction) -> list[str]:
-        """Emit None: allocate tagged union with tag=0."""
-        dest = _sanitize_name(inst.dest.name)
-        return [
-            f"      (local.set ${dest}"
-            f" (call $__alloc (i32.const {_TAGGED_UNION_SIZE}) (i32.const 4)))",
-            f"      (i32.store (local.get ${dest}) (i32.const 0))  ;; tag = None",
-        ]
+        """Emit None."""
+        return self._emit_tagged(inst.dest, _WRAPPER_TAGS["None"], [])
 
     def _emit_wrap_ok(self, inst: WrapOk, _bl: str, _fn: MIRFunction) -> list[str]:
-        """Emit Ok(val): tag=1."""
-        return self._emit_wrap_ok_call(_sanitize_name(inst.dest.name), inst.val)
-
-    def _emit_wrap_ok_call(self, dest: str, val: Value) -> list[str]:
-        """Helper for Ok() wrapping."""
-        val_name = _sanitize_name(val.name)
-        val_ty = self._locals.get(val.name, _WASM_I64)
-        store_op = self._store_op_for_type(val_ty)
-        return [
-            f"      (local.set ${dest}"
-            f" (call $__alloc (i32.const {_TAGGED_UNION_SIZE}) (i32.const 4)))",
-            f"      (i32.store (local.get ${dest}) (i32.const 1))  ;; tag = Ok",
-            f"      ({store_op}"
-            f" (i32.add (local.get ${dest}) (i32.const {_I32_SIZE}))"
-            f" (local.get ${val_name}))",
-        ]
+        """Emit Ok(val)."""
+        return self._emit_wrap(inst.dest, "Ok", inst.val)
 
     def _emit_wrap_err(self, inst: WrapErr, _bl: str, _fn: MIRFunction) -> list[str]:
-        """Emit Err(val): tag=0."""
-        return self._emit_wrap_err_call(_sanitize_name(inst.dest.name), inst.val)
-
-    def _emit_wrap_err_call(self, dest: str, val: Value) -> list[str]:
-        """Helper for Err() wrapping."""
-        val_name = _sanitize_name(val.name)
-        val_ty = self._locals.get(val.name, _WASM_I64)
-        store_op = self._store_op_for_type(val_ty)
-        return [
-            f"      (local.set ${dest}"
-            f" (call $__alloc (i32.const {_TAGGED_UNION_SIZE}) (i32.const 4)))",
-            f"      (i32.store (local.get ${dest}) (i32.const 0))  ;; tag = Err",
-            f"      ({store_op}"
-            f" (i32.add (local.get ${dest}) (i32.const {_I32_SIZE}))"
-            f" (local.get ${val_name}))",
-        ]
+        """Emit Err(val)."""
+        return self._emit_wrap(inst.dest, "Err", inst.val)
 
     def _emit_unwrap(self, inst: Unwrap, _bl: str, _fn: MIRFunction) -> list[str]:
         """Emit unwrap: extract payload from Option/Result."""
-        dest = _sanitize_name(inst.dest.name)
-        val = _sanitize_name(inst.val.name)
-        dest_ty = self._locals.get(inst.dest.name, _WASM_I64)
-        load_op = self._load_op_for_type(dest_ty)
-        return [
-            f"      (local.set ${dest} ({load_op}"
-            f" (i32.add (local.get ${val}) (i32.const {_I32_SIZE}))))"
-        ]
+        return self._emit_payload(inst.dest, inst.val, 0)
 
     # ------------------------------------------------------------------
     # String interpolation
     # ------------------------------------------------------------------
 
     def _emit_interp_concat(self, inst: InterpConcat, _bl: str, _fn: MIRFunction) -> list[str]:
-        """Emit string interpolation concatenation.
+        """Emit string interpolation: join the text of all parts."""
+        text = f"(i32.const {self._intern_string('')})" if not inst.parts else ""
+        for part in inst.parts:
+            piece = self._text_of(part)
+            text = f"(call $__str_concat {text} {piece})" if text else piece
+        return self._set(inst.dest, text, _WASM_I32)
 
-        Simplified: concatenate string parts by copying bytes into a new
-        heap-allocated buffer. Non-string parts should already be converted
-        to strings by the lowering pass.
-        """
-        dest = _sanitize_name(inst.dest.name)
-        if not inst.parts:
-            # Empty string
-            return [
-                f"      (local.set ${dest}" f" (call $__alloc (i32.const 4) (i32.const 4)))",
-                f"      (i32.store (local.get ${dest}) (i32.const 0))",
-            ]
-
-        # For a single part, just copy the pointer
-        if len(inst.parts) == 1:
-            part = _sanitize_name(inst.parts[0].name)
-            return [f"      (local.set ${dest} (local.get ${part}))"]
-
-        # Multi-part: simplified stub (full impl would compute total length,
-        # allocate, and memcpy each part)
-        lines: list[str] = [
-            f"      ;; interp_concat with {len(inst.parts)} parts (simplified)",
+    def _emit_new_signal(self, dest: Value, value: Value) -> list[str]:
+        """Emit a signal that holds a value."""
+        new = self._fresh_local("signal")
+        return [
+            "      ;; signal_init",
+            f"      (local.set {new} (call $__alloc (i32.const {_SIGNAL_SIZE}) (i32.const 8)))",
+            self._store(f"(local.get {new})", value),
+            *self._set(dest, f"(local.get {new})", _WASM_I32),
         ]
-        # Use first part as result for now
-        first = _sanitize_name(inst.parts[0].name)
-        lines.append(f"      (local.set ${dest} (local.get ${first}))")
-        return lines
 
     # ------------------------------------------------------------------
     # Agent instructions
@@ -2267,35 +2183,19 @@ class WasmEmitter:
 
     def _emit_signal_init(self, inst: SignalInit, _bl: str, _fn: MIRFunction) -> list[str]:
         """Emit signal initialization."""
-        dest = _sanitize_name(inst.dest.name)
-        init_val = _sanitize_name(inst.initial_val.name)
-        val_ty = self._locals.get(inst.initial_val.name, _WASM_I64)
-        store_op = self._store_op_for_type(val_ty)
-        return [
-            "      ;; signal_init",
-            f"      (local.set ${dest}"
-            f" (call $__alloc (i32.const {_SIGNAL_SIZE}) (i32.const 8)))",
-            f"      ({store_op} (local.get ${dest}) (local.get ${init_val}))",
-        ]
+        return self._emit_new_signal(inst.dest, inst.initial_val)
 
     def _emit_signal_get(self, inst: SignalGet, _bl: str, _fn: MIRFunction) -> list[str]:
         """Emit signal value read."""
-        dest = _sanitize_name(inst.dest.name)
-        signal = _sanitize_name(inst.signal.name)
-        dest_ty = self._locals.get(inst.dest.name, _WASM_I64)
-        load_op = self._load_op_for_type(dest_ty)
-        return [f"      (local.set ${dest} ({load_op} (local.get ${signal})))"]
+        wasm_ty = self._wasm_of(inst.dest)
+        expr = f"({self._load_op_for_type(wasm_ty)} {self._get(inst.signal)})"
+        if self._type_of(inst.dest).kind in _MUTABLE_KINDS:
+            expr = f"(call $__share {expr})"
+        return self._set(inst.dest, expr, wasm_ty)
 
     def _emit_signal_set(self, inst: SignalSet, _bl: str, _fn: MIRFunction) -> list[str]:
         """Emit signal value write."""
-        signal = _sanitize_name(inst.signal.name)
-        val = _sanitize_name(inst.val.name)
-        val_ty = self._locals.get(inst.val.name, _WASM_I64)
-        store_op = self._store_op_for_type(val_ty)
-        return [
-            "      ;; signal_set",
-            f"      ({store_op} (local.get ${signal}) (local.get ${val}))",
-        ]
+        return ["      ;; signal_set", self._store(self._get(inst.signal), inst.val)]
 
     def _emit_signal_computed(self, inst: SignalComputed, _bl: str, _fn: MIRFunction) -> list[str]:
         """Emit computed signal creation.
@@ -2836,124 +2736,55 @@ class WasmEmitter:
     # ------------------------------------------------------------------
 
     def _emit_closure_create(self, inst: ClosureCreate, _bl: str, _fn: MIRFunction) -> list[str]:
-        """Emit closure creation: allocate env struct and store captures."""
-        dest = _sanitize_name(inst.dest.name)
-        captures = inst.captures
-        env_size = max(len(captures) * 8, 8)
-        # Closure layout: [i32 fn_index, i32 env_ptr]
-        closure_size = 8
-
-        lines: list[str] = []
-        lines.append(
+        """Emit closure creation: [i32 fn_index, i32 env_ptr] and the captures."""
+        new = self._fresh_local("closure")
+        lines = [
             f"      ;; closure_create {inst.fn_name}",
-        )
-        # Allocate closure struct
-        lines.append(
-            f"      (local.set ${dest}"
-            f" (call $__alloc (i32.const {closure_size}) (i32.const 4)))"
-        )
-        # Store function index
-        fn_idx = self._func_indices.get(inst.fn_name, 0)
-        lines.append(f"      (i32.store (local.get ${dest}) (i32.const {fn_idx}))")
-
-        if captures:
-            # Allocate and fill environment
-            env_local = f"_env_{id(inst) & 0xFFFF}"
-            if env_local not in self._locals:
-                self._locals[env_local] = _WASM_I32
-            safe_env = _sanitize_name(env_local)
+            f"      (local.set {new} (call $__alloc (i32.const 8) (i32.const 4)))",
+            f"      (i32.store (local.get {new}) (i32.const {self._func_indices[inst.fn_name]}))",
+        ]
+        if inst.captures:
+            env = self._fresh_local("env")
+            size = len(inst.captures) * 8
             lines.append(
-                f"      (local.set ${safe_env}"
-                f" (call $__alloc (i32.const {env_size}) (i32.const 8)))"
+                f"      (local.set {env} (call $__alloc (i32.const {size}) (i32.const 8)))"
             )
-            lines.append(
-                f"      (i32.store (i32.add (local.get ${dest}) (i32.const 4))"
-                f" (local.get ${safe_env}))"
-            )
-            for i, cap_val in enumerate(captures):
-                cap_name = _sanitize_name(cap_val.name)
-                cap_ty = self._locals.get(cap_val.name, _WASM_I64)
-                store_op = self._store_op_for_type(cap_ty)
-                lines.append(
-                    f"      ({store_op}"
-                    f" (i32.add (local.get ${safe_env}) (i32.const {i * 8}))"
-                    f" (local.get ${cap_name}))"
-                )
+            lines.append(f"      (i32.store offset=4 (local.get {new}) (local.get {env}))")
+            for i, capture in enumerate(inst.captures):
+                address = f"(i32.add (local.get {env}) (i32.const {i * 8}))"
+                lines.append(self._store(address, capture))
         else:
-            lines.append(
-                f"      (i32.store (i32.add (local.get ${dest}) (i32.const 4))" f" (i32.const 0))"
-            )
-
-        return lines
+            lines.append(f"      (i32.store offset=4 (local.get {new}) (i32.const 0))")
+        return lines + self._set(inst.dest, f"(local.get {new})", _WASM_I32)
 
     def _emit_closure_call(self, inst: ClosureCall, _bl: str, _fn: MIRFunction) -> list[str]:
         """Emit closure call via call_indirect through the function table.
 
-        Closure layout: [i32 fn_index (offset 0), i32 env_ptr (offset 4)]
-        The function is invoked with env_ptr as first argument, followed by
-        any additional arguments from inst.args.
+        The function gets env_ptr as its first argument, then the others.
         """
-        dest = _sanitize_name(inst.dest.name)
-        closure = _sanitize_name(inst.closure.name)
-
-        # Temp locals for fn_index and env_ptr extraction
-        fn_idx_local = f"_cls_fi_{id(inst) & 0xFFFF}"
-        env_ptr_local = f"_cls_ep_{id(inst) & 0xFFFF}"
-        for loc_name in (fn_idx_local, env_ptr_local):
-            if loc_name not in self._locals:
-                self._locals[loc_name] = _WASM_I32
-        safe_fi = _sanitize_name(fn_idx_local)
-        safe_ep = _sanitize_name(env_ptr_local)
-
-        # Build the type signature for call_indirect
-        # Closure functions take (env_ptr: i32, args...) -> result
-        param_types = [_WASM_I32]  # env_ptr
-        for arg in inst.args:
-            arg_ty = self._locals.get(arg.name, _WASM_I64)
-            param_types.append(arg_ty)
-        dest_ty = self._locals.get(inst.dest.name, _WASM_I64)
-        param_str = " ".join(f"(param {p})" for p in param_types)
-        result_str = f" (result {dest_ty})" if dest_ty else ""
-        type_sig = f"(type ({param_str}{result_str}))"
-
-        # Build argument push sequence
-        arg_pushes: list[str] = [f"        (local.get ${safe_ep})"]
-        for arg in inst.args:
-            arg_name = _sanitize_name(arg.name)
-            arg_pushes.append(f"        (local.get ${arg_name})")
-
-        lines: list[str] = [
-            "      ;; closure_call (call_indirect)",
-            # Extract fn_index from closure offset 0
-            f"      (local.set ${safe_fi} (i32.load (local.get ${closure})))",
-            # Extract env_ptr from closure offset 4
-            f"      (local.set ${safe_ep}"
-            f" (i32.load (i32.add (local.get ${closure}) (i32.const 4))))",
-            # Call indirect: push args, then fn_index for table lookup
-            f"      (local.set ${dest}",
-            f"        (call_indirect {type_sig}",
-        ]
-        lines.extend(arg_pushes)
-        lines.extend(
-            [
-                f"          (local.get ${safe_fi})",
-                "        )",
-                "      )",
-            ]
+        closure = self._get(inst.closure)
+        ret = self._result_type(inst)
+        ret_type = self._mir_type_to_wasm(ret if ret is not None else self._type_of(inst.dest))
+        param_types = [self._wasm_of(arg) for arg in inst.args]
+        lines, args = self._call_args(inst.args, inst.writes, param_types)
+        signature = "".join(f" (param {ty})" for ty in [_WASM_I32, *param_types])
+        if ret_type:
+            signature += f" (result {ret_type})"
+        call_expr = (
+            f"(call_indirect{signature} (i32.load offset=4 {closure}){args} (i32.load {closure}))"
         )
-        return lines
+        if not ret_type:
+            return [*lines, f"      {call_expr}"]
+        return [*lines, *self._set(inst.dest, call_expr, ret_type)]
 
     def _emit_env_load(self, inst: EnvLoad, _bl: str, _fn: MIRFunction) -> list[str]:
-        """Emit loading a captured variable from the closure environment."""
-        dest = _sanitize_name(inst.dest.name)
-        env = _sanitize_name(inst.env.name)
-        dest_ty = self._locals.get(inst.dest.name, _WASM_I64)
-        load_op = self._load_op_for_type(dest_ty)
-        offset = inst.index * 8
-        return [
-            f"      (local.set ${dest} ({load_op}"
-            f" (i32.add (local.get ${env}) (i32.const {offset}))))"
-        ]
+        """Emit loading a captured variable, which the closure still holds."""
+        wasm_ty = self._wasm_of(inst.dest)
+        address = f"(i32.add {self._get(inst.env)} (i32.const {inst.index * 8}))"
+        expr = f"({self._load_op_for_type(wasm_ty)} {address})"
+        if self._type_of(inst.dest).kind in _MUTABLE_KINDS:
+            expr = f"(call $__share {expr})"
+        return self._set(inst.dest, expr, wasm_ty)
 
     # ------------------------------------------------------------------
     # Assert instruction
@@ -2961,44 +2792,11 @@ class WasmEmitter:
 
     def _emit_assert(self, inst: Assert, _bl: str, _fn: MIRFunction) -> list[str]:
         """Emit a runtime assertion."""
-        cond = _sanitize_name(inst.cond.name)
-        cond_ty = self._locals.get(inst.cond.name, _WASM_I32)
-
-        lines: list[str] = []
-        # Convert condition to i32 if needed
-        if cond_ty == _WASM_I64:
-            cond_expr = f"(i32.wrap_i64 (local.get ${cond}))"
-        elif cond_ty == _WASM_I32:
-            cond_expr = f"(local.get ${cond})"
-        else:
-            cond_expr = f"(i32.trunc_f64_s (local.get ${cond}))"
-
-        # If condition is false, abort
-        lines.append(f"      (if (i32.eqz {cond_expr})")
-        lines.append("        (then")
-
         if inst.message is not None:
-            msg = _sanitize_name(inst.message.name)
-            lines.append(
-                f"          (call $abort"
-                f" (i32.add (local.get ${msg}) (i32.const 4))"
-                f" (i32.load (local.get ${msg})))"
-            )
+            stop = f"(call $__panic {self._text_of(inst.message)})"
         else:
-            # Use a default message from the string table
-            msg_str = f"assertion failed at {inst.filename}:{inst.line}"
-            offset = self._string_cache.get(msg_str, 0)
-            encoded_len = len(msg_str.encode("utf-8"))
-            lines.append(
-                f"          (call $abort"
-                f" (i32.const {offset + _I32_SIZE})"
-                f" (i32.const {encoded_len}))"
-            )
-
-        lines.append("        )")
-        lines.append("      )")
-
-        return lines
+            stop = self._panic(f"assertion failed at {inst.filename}:{inst.line}")
+        return [f"      (if (i32.eqz {self._condition(inst.cond)}) (then {stop}))"]
 
     # ------------------------------------------------------------------
     # Memory operation helpers
@@ -3023,6 +2821,13 @@ class WasmEmitter:
         return "i32.load"
 
 
+def _unsupported(what: str, fn_name: str, where: str = "by the WebAssembly backend") -> ValueError:
+    return ValueError(
+        f"{what} not supported {where} (in '{fn_name}'); "
+        "build a native program with mnc or `mapanare build`"
+    )
+
+
 def _refuse_agents_and_streams(module: MIRModule) -> None:
     """This backend has no thread or queue for agents, and its stream code was
     never run against the stream engine, so it refuses both rather than emit a
@@ -3031,15 +2836,38 @@ def _refuse_agents_and_streams(module: MIRModule) -> None:
         for block in fn.blocks:
             for inst in block.instructions:
                 if isinstance(inst, (AgentSpawn, AgentSend, AgentSync)):
-                    what = "agents"
-                elif isinstance(inst, (StreamInit, StreamOp)):
-                    what = "streams"
-                else:
-                    continue
-                raise ValueError(
-                    f"{what} are not supported by the WebAssembly backend (in '{fn.name}'); "
-                    "build a native program with mnc or `mapanare build`"
-                )
+                    raise _unsupported("agents are", fn.name)
+                if isinstance(inst, (StreamInit, StreamOp)):
+                    raise _unsupported("streams are", fn.name)
+
+
+# ---------------------------------------------------------------------------
+# Helpers without state
+# ---------------------------------------------------------------------------
+
+
+def _convert(expr: str, source: str, target: str) -> str:
+    """Change an expression from one WASM type to another."""
+    if source == target:
+        return expr
+    if target == _WASM_F64:
+        return f"(f64.convert_{source}_s {expr})"
+    if source == _WASM_I64 and target == _WASM_I32:
+        return f"(i32.wrap_i64 {expr})"
+    if source == _WASM_I32 and target == _WASM_I64:
+        return f"(i64.extend_i32_s {expr})"
+    # Only a program with a type error gets here, and a guess would hide it.
+    raise ValueError(f"cannot use a value of WASM type {source} as {target}")
+
+
+def _common_dominator(a: str, b: str, idom: dict[str, str], rank: dict[str, int]) -> str:
+    """The last block that every path to ``a`` and every path to ``b`` goes through."""
+    while a != b:
+        if rank[a] > rank[b]:
+            a = idom[a]
+        else:
+            b = idom[b]
+    return a
 
 
 # ---------------------------------------------------------------------------

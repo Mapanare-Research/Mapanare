@@ -7,7 +7,7 @@ export default defineConfig({
     target: "es2020",
   },
   worker: {
-    format: "iife", // Classic worker — required for importScripts (Pyodide)
+    format: "es",
   },
   server: {
     headers: {
