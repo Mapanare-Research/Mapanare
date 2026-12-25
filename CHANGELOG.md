@@ -15,6 +15,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `mnc run` and `mnc build` link programs in an installed copy. The Linux and
   macOS downloads now contain the runtime library, the Windows library contains
   the program entry point, and the native `mnc` finds the standard library.
+- `mapanare login`, `install`, `search` and `publish` can reach the registry.
+  Cloudflare refused them because they sent Python's default program name.
 
 ## [5.63.0] - 2026-12-24
 
