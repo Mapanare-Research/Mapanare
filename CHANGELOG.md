@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [5.63.1] - 2026-12-25
+
 ### Added
 
 - CI builds the playground and runs all its examples in Chrome, for every pull
@@ -13631,7 +13633,8 @@ The v4.0.0 release marks Mapanare as production-ready. All v3.x milestones are c
 - **Tensor operations** (`tensor.py`) — experimental
 - `CONTRIBUTING.md`, `LICENSE` (MIT), and project scaffolding
 
-[Unreleased]: https://github.com/Mapanare-Research/Mapanare/compare/v5.63.0...HEAD
+[Unreleased]: https://github.com/Mapanare-Research/Mapanare/compare/v5.63.1...HEAD
+[5.63.1]: https://github.com/Mapanare-Research/Mapanare/compare/v5.63.0...v5.63.1
 [5.63.0]: https://github.com/Mapanare-Research/Mapanare/compare/v5.54.1...v5.63.0
 [5.56.0]: https://github.com/Mapanare-Research/Mapanare/compare/v5.55.0...v5.56.0
 [5.55.0]: https://github.com/Mapanare-Research/Mapanare/compare/v5.54.2...v5.55.0
