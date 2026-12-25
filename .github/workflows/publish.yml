@@ -447,6 +447,18 @@ jobs:
           "$BINARY" --help
           echo "CLI smoke test passed"
 
+      - name: Stage the runtime library and stdlib for the native mnc
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "$RUNNER_OS" == "Windows" ]]; then
+            # The library is built with the SDK below, after the minimal ZIP.
+            bash packaging/native-bundle.sh stage dist/mapanare
+          else
+            make build-rt
+            bash packaging/native-bundle.sh stage dist/mapanare runtime/native/libmapanare_rt.a
+          fi
+
       # v5.33.0 Nu.4: in-job smoke for the staged native mnc on
       # Linux + macOS. Mirrors the load-bearing checks from the
       # Windows "Clean Windows SDK smoke before archiving" step:
@@ -486,6 +498,7 @@ jobs:
             exit 1
           fi
           echo "OK: native mnc --version is $out (no Python spawned)"
+          bash packaging/native-bundle.sh check dist/mapanare
 
       # -------------------------------------------------------------------
       # v5.12.0 Wk.* - archive the true minimal Windows ZIP before any SDK
@@ -552,13 +565,12 @@ jobs:
           mkdir -p dist/mapanare/sdk/lib/mapanare
           VERSION_FLAG="-DMAPANARE_VERSION=\"$(cat VERSION | tr -d '[:space:]')\""
           cd runtime/native
-          "$SDK_BIN/clang.exe" -c -O2 -I. $VERSION_FLAG mapanare_core.c   -o mapanare_rt_mapanare_core.o
-          "$SDK_BIN/clang.exe" -c -O2 -I. $VERSION_FLAG mapanare_db.c     -o mapanare_rt_mapanare_db.o
-          "$SDK_BIN/clang.exe" -c -O2 -I. $VERSION_FLAG mapanare_io.c     -o mapanare_rt_mapanare_io.o
-          "$SDK_BIN/clang.exe" -c -O2 -I. $VERSION_FLAG mapanare_html.c   -o mapanare_rt_mapanare_html.o
-          "$SDK_BIN/clang.exe" -c -O2 -I. $VERSION_FLAG mapanare_runtime.c -o mapanare_rt_mapanare_runtime.o
-          "$SDK_BIN/clang.exe" -c -O2 -I. $VERSION_FLAG mapanare_gpu.c    -o mapanare_rt_mapanare_gpu.o
-          "$SDK_BIN/clang.exe" -c -O2 -I. $VERSION_FLAG mapanare_gpu_builtins.c -o mapanare_rt_mapanare_gpu_builtins.o
+          # Same modules as `make build-rt`. mn_user_main.c holds main().
+          sources=$(tr -d '\r' < ../../Makefile | sed -n '/^RUNTIME_SOURCES :=/,/[^\\]$/p' | grep -o '[a-z_]*\.c')
+          grep -qx mn_user_main.c <<< "$sources"
+          for src in $sources; do
+            "$SDK_BIN/clang.exe" -c -O2 -I. $VERSION_FLAG "$src" -o "mapanare_rt_${src%.c}.o"
+          done
           "$SDK_BIN/llvm-ar.exe" rcs "$GITHUB_WORKSPACE/dist/mapanare/sdk/lib/mapanare/libmapanare_rt.a" \
             mapanare_rt_*.o
           rm -f mapanare_rt_*.o
@@ -576,7 +588,14 @@ jobs:
           Remove-Item Env:INCLUDE -ErrorAction SilentlyContinue
           Remove-Item Env:CC -ErrorAction SilentlyContinue
           Remove-Item Env:CXX -ErrorAction SilentlyContinue
+          # In the checkout, mnc falls back to runtime/native and hides
+          # a library that is missing from the bundle.
+          $mnc = (Resolve-Path ./dist/mapanare/mnc.exe).Path
+          $away = Join-Path $env:RUNNER_TEMP "mnc-smoke"
+          New-Item -ItemType Directory -Force $away | Out-Null
+          Set-Location $away
           @"
+          import math
           fn main() {
               print("hello from clean Windows SDK smoke")
           }
@@ -589,7 +608,7 @@ jobs:
           # unrelated reasons — but we CAN assert ``mnc.exe --version``
           # didn't add to the count.)
           $pyBefore = (Get-Process | Where-Object { $_.Name -match '^python' }).Count
-          & ./dist/mapanare/mnc.exe --version
+          & $mnc --version
           if ($LASTEXITCODE -ne 0) { throw "--version failed" }
           $pyAfter = (Get-Process | Where-Object { $_.Name -match '^python' }).Count
           if ($pyAfter -gt $pyBefore) {
@@ -604,7 +623,7 @@ jobs:
           # call) the action log surfaces the call site instead of just
           # an OOM number, so we don't have to re-trigger CI to diagnose.
           # ``gdb 16.2`` is preinstalled on the windows-latest runner image.
-          & ./dist/mapanare/mnc.exe run hello.mn
+          & $mnc run hello.mn
           $rc_run = $LASTEXITCODE
           if ($rc_run -ne 0) {
               Write-Host "=== Wn.3 (paid forward from Wb.1.dx): mnc.exe run exited $rc_run; capturing diagnostics ==="
@@ -613,13 +632,13 @@ jobs:
                   & gdb -batch -ex 'set pagination off' -ex 'set print elements 0' `
                       -ex 'break __mn_alloc if size > 1073741824' `
                       -ex 'run' -ex 'echo === BACKTRACE ===\n' -ex 'bt 80' `
-                      --args ./dist/mapanare/mnc.exe run hello.mn
+                      --args $mnc run hello.mn
               } else {
                   Write-Host "gdb not on PATH — skipping backtrace capture"
               }
               throw "run failed (rc=$rc_run)"
           }
-          & ./dist/mapanare/mnc.exe build hello.mn -o hello.exe
+          & $mnc build hello.mn -o hello.exe
           $rc_build = $LASTEXITCODE
           if ($rc_build -ne 0) {
               Write-Host "=== Wn.3: mnc.exe build exited $rc_build; capturing diagnostics ==="
@@ -628,7 +647,7 @@ jobs:
                   & gdb -batch -ex 'set pagination off' -ex 'set print elements 0' `
                       -ex 'break __mn_alloc if size > 1073741824' `
                       -ex 'run' -ex 'echo === BACKTRACE ===\n' -ex 'bt 80' `
-                      --args ./dist/mapanare/mnc.exe build hello.mn -o hello.exe
+                      --args $mnc build hello.mn -o hello.exe
               }
               throw "build failed (rc=$rc_build)"
           }
@@ -1173,6 +1192,7 @@ jobs:
             exit 1
           fi
           echo "OK: published Linux tarball ships native mnc ($out, no Python spawned)"
+          bash packaging/native-bundle.sh check /tmp/mapanare-extracted/mapanare
 
   # =========================================================================
   # 5b. Smoke-test the published macOS versioned tarball end-to-end on
@@ -1265,6 +1285,7 @@ jobs:
             exit 1
           fi
           echo "OK: published macOS tarball ships native mnc ($out, no Python spawned)"
+          bash packaging/native-bundle.sh check /tmp/mapanare-extracted/mapanare
 
   # =========================================================================
   # 5. Smoke-test the published Windows SDK ZIP end-to-end with PATH,
@@ -1356,14 +1377,21 @@ jobs:
           }
           Write-Host "OK: mnc.exe --version is native ($($versionOutput.Trim()))"
 
+          # In the checkout, mnc falls back to runtime/native and hides
+          # a library that is missing from the bundle.
+          $mnc = (Resolve-Path ./out/mapanare/mnc.exe).Path
+          $away = Join-Path $env:RUNNER_TEMP "mnc-smoke"
+          New-Item -ItemType Directory -Force $away | Out-Null
+          Set-Location $away
           @"
+          import math
           fn main() {
               print("hello from clean Windows smoke")
           }
           "@ | Out-File hello.mn -Encoding ASCII
-          & ./out/mapanare/mnc.exe run hello.mn
+          & $mnc run hello.mn
           if ($LASTEXITCODE -ne 0) { throw "run failed" }
-          & ./out/mapanare/mnc.exe build hello.mn -o hello.exe
+          & $mnc build hello.mn -o hello.exe
           if ($LASTEXITCODE -ne 0) { throw "build failed" }
           & ./hello.exe
           if ($LASTEXITCODE -ne 0) { throw "built exe failed" }
