@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- CI builds the playground and runs all its examples in Chrome, for every pull
+  request to `dev` and before each deployment. `npm run check` does the same
+  locally.
+
+### Changed
+
+- The WebAssembly backend refuses maps, tensors, `await`, string methods and
+  calls to C functions with an error that names the feature. It used to write a
+  module that did not assemble or that printed wrong results.
+- Copies of lists and structs are independent in the WebAssembly backend, as in
+  the native compiler.
+
 ### Fixed
 
 - `packaging/install.sh` keeps the program and its libraries in one folder, so
@@ -15,6 +29,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `mnc run` and `mnc build` link programs in an installed copy. The Linux and
   macOS downloads now contain the runtime library, the Windows library contains
   the program entry point, and the native `mnc` finds the standard library.
+- The web playground runs programs again. It stopped at "Init failed: undefined"
+  because it looked for the compiler at the wrong address and still used the
+  Python backend, which was removed in April. It now compiles to WebAssembly.
+- Programs with `match`, closures, nested loops, struct and list updates, string
+  comparison or `Float` output work in the WebAssembly backend. Many of them did
+  not assemble or printed wrong results.
+- The playground's struct and `Option` examples use current syntax.
+- The script that bundles the compiler for the playground fails when a file is
+  missing, instead of publishing an empty one.
 
 ## [5.63.0] - 2026-12-24
 
