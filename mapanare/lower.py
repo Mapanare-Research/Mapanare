@@ -4945,22 +4945,12 @@ class MIRLowerer:
         return dest
 
     def _lower_pipe(self, expr: PipeExpr) -> Value:
-        """Lower pipe expression: `a |> f`."""
-        arg = self._lower_expr(expr.left)
-        if isinstance(expr.right, Identifier):
-            dest = self._make_value()
-            self._emit(Call(dest=dest, fn_name=self._called(expr.right.name), args=[arg]))
-            return dest
-        if isinstance(expr.right, CallExpr) and isinstance(expr.right.callee, Identifier):
-            extra_args = [self._lower_expr(a) for a in expr.right.args]
-            dest = self._make_value()
-            callee = self._called(expr.right.callee.name)
-            self._emit(Call(dest=dest, fn_name=callee, args=[arg] + extra_args))
-            return dest
-        fn_val = self._lower_expr(expr.right)
-        dest = self._make_value()
-        self._emit(Call(dest=dest, fn_name=fn_val.name, args=[arg]))
-        return dest
+        """Lower pipe expression: `a |> f(b)` is the call `f(a, b)`."""
+        if isinstance(expr.right, CallExpr):
+            call = replace(expr.right, args=[expr.left, *expr.right.args])
+        else:
+            call = CallExpr(callee=expr.right, args=[expr.left], span=expr.span)
+        return self._lower_call(call)
 
     def _lower_range(self, expr: RangeExpr) -> Value:
         """Lower a range expression."""

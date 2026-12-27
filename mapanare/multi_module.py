@@ -18,26 +18,19 @@ from __future__ import annotations
 import copy
 import hashlib
 import os
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields
 from typing import Any
 
 from mapanare.ast_nodes import ImportDef, Program
 from mapanare.mir import (
-    AgentSpawn,
     Call,
     ClosureCreate,
     EnumInit,
-    EnumPayload,
-    EnumTag,
-    FieldGet,
-    FieldSet,
     Instruction,
-    ListPush,
     MIRModule,
     MIRType,
     SignalComputed,
     StreamOp,
-    StructInit,
     Value,
 )
 from mapanare.modules import ModuleResolver, ResolvedModule
@@ -155,14 +148,17 @@ def module_short_name(filepath: str) -> str:
 
 
 def _rename_type_name(type_info: TypeInfo, rename_map: dict[str, str]) -> TypeInfo:
-    """Return a new TypeInfo with renamed struct/enum name if applicable."""
+    """Rename a struct, enum or agent type, also inside `List<T>`, `Result<T, E>` and so on."""
+    name = type_info.name
     if type_info.kind in (TypeKind.STRUCT, TypeKind.ENUM, TypeKind.AGENT):
-        name = type_info.name
-        if name in rename_map:
-            new_ti = copy.copy(type_info)
-            new_ti.name = rename_map[name]
-            return new_ti
-    return type_info
+        name = rename_map.get(name, name)
+    args = [_rename_type_name(arg, rename_map) for arg in type_info.args]
+    if name == type_info.name and all(a is b for a, b in zip(args, type_info.args)):
+        return type_info
+    renamed = copy.copy(type_info)
+    renamed.name = name
+    renamed.args = args
+    return renamed
 
 
 def _rename_mir_type(mir_type: MIRType, rename_map: dict[str, str]) -> MIRType:
@@ -180,50 +176,37 @@ def _rename_value_type(val: Value, rename_map: dict[str, str]) -> None:
         val.ty = new_ty
 
 
+def _rename_types_in(item: object, type_map: dict[str, str]) -> object:
+    """Rename the types in one field of an instruction, whatever its shape."""
+    if isinstance(item, Value):
+        _rename_value_type(item, type_map)
+    elif isinstance(item, MIRType):
+        return _rename_mir_type(item, type_map)
+    elif isinstance(item, list):
+        item[:] = [_rename_types_in(entry, type_map) for entry in item]
+    elif isinstance(item, tuple):
+        return tuple(_rename_types_in(entry, type_map) for entry in item)
+    return item
+
+
+def _rename_instruction_types(inst: Instruction, type_map: dict[str, str]) -> None:
+    """Rename every type that an instruction mentions. Mutates in-place."""
+    for part in fields(inst):
+        value = getattr(inst, part.name)
+        renamed = _rename_types_in(value, type_map)
+        if renamed is not value:
+            setattr(inst, part.name, renamed)
+
+
 def _rename_instruction(
     inst: Instruction, fn_map: dict[str, str], type_map: dict[str, str]
 ) -> None:
     """Mutate an instruction's name references in-place."""
-    if isinstance(inst, Call):
-        if inst.fn_name in fn_map:
-            inst.fn_name = fn_map[inst.fn_name]
-        # Rename dest type
-        _rename_value_type(inst.dest, type_map)
-        for arg in inst.args:
-            _rename_value_type(arg, type_map)
-    elif isinstance(inst, StructInit):
-        inst.struct_type = _rename_mir_type(inst.struct_type, type_map)
-        _rename_value_type(inst.dest, type_map)
-    elif isinstance(inst, EnumInit):
-        inst.enum_type = _rename_mir_type(inst.enum_type, type_map)
-        _rename_value_type(inst.dest, type_map)
-    elif isinstance(inst, EnumTag):
-        _rename_value_type(inst.dest, type_map)
-        _rename_value_type(inst.enum_val, type_map)
-    elif isinstance(inst, EnumPayload):
-        _rename_value_type(inst.dest, type_map)
-        _rename_value_type(inst.enum_val, type_map)
-    elif isinstance(inst, ClosureCreate):
-        if inst.fn_name in fn_map:
-            inst.fn_name = fn_map[inst.fn_name]
-    elif isinstance(inst, StreamOp):
-        if inst.fn_name and inst.fn_name in fn_map:
-            inst.fn_name = fn_map[inst.fn_name]
+    if isinstance(inst, (Call, ClosureCreate, StreamOp)):
+        inst.fn_name = fn_map.get(inst.fn_name, inst.fn_name)
     elif isinstance(inst, SignalComputed):
-        if inst.compute_fn in fn_map:
-            inst.compute_fn = fn_map[inst.compute_fn]
-    elif isinstance(inst, FieldGet):
-        _rename_value_type(inst.dest, type_map)
-        _rename_value_type(inst.obj, type_map)
-    elif isinstance(inst, FieldSet):
-        _rename_value_type(inst.obj, type_map)
-        _rename_value_type(inst.val, type_map)
-    elif isinstance(inst, ListPush):
-        _rename_value_type(inst.dest, type_map)
-        _rename_value_type(inst.list_val, type_map)
-        _rename_value_type(inst.element, type_map)
-    elif isinstance(inst, AgentSpawn):
-        inst.agent_type = _rename_mir_type(inst.agent_type, type_map)
+        inst.compute_fn = fn_map.get(inst.compute_fn, inst.compute_fn)
+    _rename_instruction_types(inst, type_map)
 
 
 def rename_mir_module(
@@ -270,9 +253,9 @@ def rename_mir_module(
 
     # Rename struct definitions
     new_structs: dict[str, list[tuple[str, MIRType]]] = {}
-    for name, fields in mir.structs.items():
+    for name, members in mir.structs.items():
         new_name = type_map.get(name, name)
-        new_fields = [(fname, _rename_mir_type(ftype, type_map)) for fname, ftype in fields]
+        new_fields = [(fname, _rename_mir_type(ftype, type_map)) for fname, ftype in members]
         new_structs[new_name] = new_fields
     mir.structs = new_structs
 
@@ -517,28 +500,7 @@ def resolve_cross_dep_references(
                                 inst.dest.ty = enum_mir_type
                                 new_instructions.append(new_inst)
                                 continue
-                        # Remap dest/arg types
-                        _rename_value_type(inst.dest, global_type_map)
-                        for arg in inst.args:
-                            _rename_value_type(arg, global_type_map)
-                    elif isinstance(inst, StructInit):
-                        inst.struct_type = _rename_mir_type(inst.struct_type, global_type_map)
-                        _rename_value_type(inst.dest, global_type_map)
-                    elif isinstance(inst, FieldGet):
-                        _rename_value_type(inst.dest, global_type_map)
-                        _rename_value_type(inst.obj, global_type_map)
-                    elif isinstance(inst, FieldSet):
-                        _rename_value_type(inst.obj, global_type_map)
-                        _rename_value_type(inst.val, global_type_map)
-                    elif isinstance(inst, EnumInit):
-                        inst.enum_type = _rename_mir_type(inst.enum_type, global_type_map)
-                        _rename_value_type(inst.dest, global_type_map)
-                    elif isinstance(inst, EnumTag):
-                        _rename_value_type(inst.dest, global_type_map)
-                        _rename_value_type(inst.enum_val, global_type_map)
-                    elif isinstance(inst, EnumPayload):
-                        _rename_value_type(inst.dest, global_type_map)
-                        _rename_value_type(inst.enum_val, global_type_map)
+                    _rename_instruction_types(inst, global_type_map)
                     new_instructions.append(inst)
                 block.instructions = new_instructions
 
@@ -564,9 +526,9 @@ def merge_mir_modules(base: MIRModule, additions: list[MIRModule]) -> None:
             base.functions.append(fn)
 
         # Structs
-        for name, fields in add.structs.items():
+        for name, members in add.structs.items():
             if name not in base.structs:
-                base.structs[name] = fields
+                base.structs[name] = members
 
         # Enums
         for name, variants in add.enums.items():
@@ -626,7 +588,34 @@ def compile_multi_module_mir(
     *,
     root_program: Program | None = None,
 ) -> str:
-    """Compile a root .mn file and all its imports into a single LLVM IR string.
+    """Compile a root .mn file and all its imports into a single LLVM IR string."""
+    from mapanare.targets import get_target
+
+    module_name, mir_module = build_merged_mir(
+        root_source,
+        root_file,
+        opt_level=opt_level,
+        skip_check=skip_check,
+        no_verify=no_verify,
+        resolver=resolver,
+        root_program=root_program,
+    )
+    return _emit_with_backend(module_name, get_target(target_name), mir_module, debug)
+
+
+def build_merged_mir(
+    root_source: str,
+    root_file: str,
+    opt_level: int = 2,
+    skip_check: bool = False,
+    no_verify: bool = False,
+    resolver: ModuleResolver | None = None,
+    *,
+    root_program: Program | None = None,
+) -> tuple[str, MIRModule]:
+    """Turn a root .mn file and all its imports into one optimized MIR module.
+
+    Every backend emits from this module. Returns the root module's name with it.
 
     Pipeline:
         1. Parse + semantic check root file (resolver caches all imports)
@@ -636,14 +625,12 @@ def compile_multi_module_mir(
         5. Remap root module's references to imported symbols
         6. Merge all MIR modules
         7. Optimize merged MIR
-        8. Emit LLVM IR via LLVMMIREmitter
     """
     from mapanare.lower import lower as build_mir
     from mapanare.mir_opt import MIROptLevel
     from mapanare.mir_opt import optimize_module as mir_optimize
     from mapanare.parser import parse
     from mapanare.semantic import check_or_raise
-    from mapanare.targets import get_target
 
     # 1. Parse and semantic check (resolver resolves all imports).
     # ``resolver`` is optional for backward compatibility (legacy
@@ -689,8 +676,7 @@ def compile_multi_module_mir(
                 for err in verify_errors:
                     print(f"  {err}", file=_sys.stderr)
                 raise SystemExit(1)
-        target = get_target(target_name)
-        return _emit_with_backend(module_name, target, mir_module, debug)
+        return module_name, mir_module
 
     # 3. Lower each dependency, rename symbols.
     #   Dependencies are in topological order, so when we lower module B that
@@ -905,6 +891,4 @@ def compile_multi_module_mir(
                 print(f"  {err}", file=_sys.stderr)
             raise SystemExit(1)
 
-    # 8. Emit LLVM IR
-    target = get_target(target_name)
-    return _emit_with_backend(root_module_name, target, root_mir, debug)
+    return root_module_name, root_mir

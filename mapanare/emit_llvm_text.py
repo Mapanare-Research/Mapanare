@@ -7784,12 +7784,8 @@ runtime:
                 self._track_string(s)
                 parts.append((s, STR))
         cur = parts[0][0]
-        self._ensure("__mn_str_concat", STR, [STR, STR])
-        for pstr, _ in parts[1:]:
-            r = self._f("ic")
-            self._L(
-                f"{r} = call {{ptr, i64}} @__mn_str_concat({{ptr, i64}} {cur}, {{ptr, i64}} {pstr})"
-            )
+        for part in parts[1:]:
+            r = self._rt("__mn_str_concat", STR, [STR, STR], [(cur, STR), part], "ic")
             self._track_string(r)
             cur = r
         self._put(i.dest, cur, STR)

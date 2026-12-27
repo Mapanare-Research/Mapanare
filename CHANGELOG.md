@@ -11,6 +11,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - `mapanare login`, `install`, `search` and `publish` can reach the registry.
   Cloudflare refused them because they sent Python's default program name.
+- `mapanare run` works for programs that import modules. It compiled only the
+  main file, so every imported function was missing. With clang installed, it
+  now builds these programs as `mapanare build` does.
+- `mapanare build` links programs that use the clock, the network, a database or
+  other parts of the runtime in an installed copy, which left those files out.
+- `a |> f` gives a result of the right type in `mapanare`. Before, a `String` or
+  `Float` result did not compile with `mapanare run` and printed a meaningless
+  number after `mapanare build`. `a |> f(b)` now means `f(a, b)`; it was refused
+  for a missing argument. `a |> f` is refused when `f` takes more arguments.
+- On Windows, a program built by `mapanare build` crashed when it printed text
+  with a value in it, such as `"root ${x}"`.
 
 ## [5.63.1] - 2026-12-25
 

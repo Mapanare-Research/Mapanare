@@ -111,8 +111,7 @@ def test_unsupported_golden_program_is_refused(name: str) -> None:
     assert UNSUPPORTED[name] in str(error.value)
 
 
-# Things that no golden program covers. The native compiler prints the same,
-# except for the results of `|>`, whose type it does not know.
+# Things that no golden program covers. The native compiler prints the same.
 PROGRAMS = {
     "lists are values": (
         """

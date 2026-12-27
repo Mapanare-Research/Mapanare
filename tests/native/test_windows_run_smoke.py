@@ -60,6 +60,7 @@ with the by-value aggregate signature; reapply → passes.
 from __future__ import annotations
 
 import os
+import re
 import subprocess
 import sys
 import textwrap
@@ -215,6 +216,37 @@ def test_wn4_other_runtime_symbols_use_ptr_on_win64() -> None:
                 f"  {call.strip()}\n"
                 "All MnString-arg `__mn_*` symbols must use Win64 sarg shape."
             )
+
+
+def _strings_passed_by_value(ir: str) -> list[str]:
+    """Calls of C functions that pass or return a large struct in registers."""
+    own = set(re.findall(r"^define [^@]*@([\w.]+)\(", ir, re.MULTILINE))
+    # Takes the two halves of a string as two arguments, which is the same thing.
+    own.add("__mn_str_free")
+    found = []
+    for line in ir.splitlines():
+        call = re.search(r"\bcall (.*?)@([\w.]+)\((.*)", line)
+        if call is None or call[2] in own or call[2].startswith("llvm."):
+            continue
+        if "{" in call[1] or "{" in re.sub(r"sret\([^)]*\)", "", call[3]):
+            found.append(line.strip())
+    return found
+
+
+def test_text_with_values_is_built_the_win64_way() -> None:
+    """``print("${x}")`` crashed on Windows: it passed the strings by value."""
+    source = 'fn main():\n    let x = 3\n    print("a ${x} b ${2.5} c ${true}")\n'
+    ir = _emit_ir_for_triple(source, "x86_64-w64-windows-gnu")
+    assert len(_call_lines_for(ir, "__mn_str_concat")) == 5
+    assert _strings_passed_by_value(ir) == []
+
+
+@pytest.mark.parametrize(
+    "program", sorted((REPO_ROOT / "tests" / "golden").glob("*.mn")), ids=lambda path: path.stem
+)
+def test_golden_programs_call_the_runtime_the_win64_way(program: Path) -> None:
+    ir = _emit_ir_for_triple(program.read_text(encoding="utf-8"), "x86_64-w64-windows-gnu")
+    assert _strings_passed_by_value(ir) == []
 
 
 def test_wn4_decl_call_arity_agrees_under_win64() -> None:
