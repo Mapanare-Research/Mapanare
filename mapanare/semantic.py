@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from enum import StrEnum
 from typing import TYPE_CHECKING
 
@@ -1852,6 +1852,9 @@ class SemanticChecker:
     # -- Pipe expression ------------------------------------------------
 
     def _check_pipe_expr(self, expr: PipeExpr) -> TypeInfo:
+        if isinstance(expr.right, CallExpr):
+            # `a |> f(b)` is the call `f(a, b)`.
+            return self._check_call(replace(expr.right, args=[expr.left, *expr.right.args]))
         left_type = self._infer_expr(expr.left)
 
         # The right side of pipe is typically a function/callable
@@ -1864,6 +1867,11 @@ class SemanticChecker:
             if sym.kind == SymbolKind.FUNCTION and sym.type_info.is_function:
                 # Check that piped value type matches first param
                 if sym.type_info.param_types:
+                    count = len(sym.type_info.param_types)
+                    if count != 1:
+                        self._error(
+                            f"Function '{sym.name}' expects {count} argument(s), got 1", expr
+                        )
                     expected = sym.type_info.param_types[0]
                     if (
                         expected.kind != TypeKind.UNKNOWN
@@ -1883,8 +1891,6 @@ class SemanticChecker:
             if sym.kind == SymbolKind.AGENT:
                 return TypeInfo(kind=TypeKind.AGENT, name=sym.name)
             return UNKNOWN_TYPE
-        if isinstance(expr.right, CallExpr):
-            return self._check_call(expr.right)
         self._infer_expr(expr.right)
         return UNKNOWN_TYPE
 

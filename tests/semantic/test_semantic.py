@@ -596,6 +596,14 @@ class TestPipeCompatibility:
             "Pipe type mismatch",
         )
 
+    def test_pipe_adds_the_first_argument_of_a_call(self) -> None:
+        function = "fn add(a: Int, b: Int) -> Int { return a + b }\n"
+        _check_ok(function + "fn main() { let r = 1 |> add(2) }")
+        _check_err(
+            function + "fn main() { let r = 1 |> add(2, 3) }", "expects 2 argument(s), got 3"
+        )
+        _check_err(function + "fn main() { let r = 1 |> add }", "expects 2 argument(s), got 1")
+
     def test_pipe_undefined_stage(self) -> None:
         _check_err(
             """
