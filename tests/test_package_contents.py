@@ -5,7 +5,7 @@ from __future__ import annotations
 import tomllib
 from pathlib import Path
 
-from mapanare.cli import _runtime_link_inputs
+from mapanare.cli import _BASE_RUNTIME_SOURCES, _EXTRA_RUNTIME_SOURCES
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -24,8 +24,7 @@ def _packaged(package: str) -> set[str]:
 
 
 def test_package_has_the_runtime_sources_a_build_compiles() -> None:
-    names = {Path(i).name for i in _runtime_link_inputs("native", None) if i.endswith(".c")}
-    assert names
+    names = {*_BASE_RUNTIME_SOURCES, *_EXTRA_RUNTIME_SOURCES, "mapanare_metal.m"}
     assert {f"native/{name}" for name in names} <= _packaged("runtime")
 
 

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import re
 import stat
 import subprocess
 import sys
@@ -11,7 +12,7 @@ import tempfile
 from collections.abc import Callable
 from functools import lru_cache
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from mapanare.diagnostics import (
     Diagnostic,
@@ -37,6 +38,9 @@ from mapanare.pkg_discovery import (
 )
 from mapanare.semantic import SemanticErrors, check_or_raise
 from mapanare.targets import get_target, host_target_name, list_targets
+
+if TYPE_CHECKING:
+    from mapanare.toolchain import Toolchain
 
 _VERSION_FILE = Path(__file__).resolve().parent.parent / "VERSION"
 if _VERSION_FILE.exists():
@@ -619,8 +623,20 @@ def cmd_check(args: argparse.Namespace) -> None:
         sys.exit(1)
 
 
+def _has_imports(source: str, filename: str) -> bool:
+    from mapanare.ast_nodes import ImportDef
+
+    program = parse(source, filename=filename)
+    return any(isinstance(d, ImportDef) for d in program.definitions)
+
+
 def cmd_run(args: argparse.Namespace) -> None:
-    """Compile and run an .mn source file via the C backend (emit C → gcc → run)."""
+    """Compile and run an .mn source file.
+
+    A program that imports modules takes the path of ``mapanare build``: LLVM IR
+    through clang. Any other program, and every program on a machine without
+    clang, goes through the C backend.
+    """
     # Enable tracing if --trace is passed
     trace_mode = getattr(args, "trace", None)
     if trace_mode:
@@ -648,8 +664,14 @@ def cmd_run(args: argparse.Namespace) -> None:
     debug = _resolve_debug(args)
     resolver = _build_resolver_from_args(args, source_path=args.source)
 
+    from mapanare.toolchain import detect_toolchain
+
+    toolchain = detect_toolchain()
     try:
-        c_source = _compile_to_c(
+        has_imports = _has_imports(source, args.source)
+        use_llvm = has_imports and toolchain is not None and toolchain.clang is not None
+        compile_source = _compile_to_llvm_ir if use_llvm else _compile_to_c
+        code = compile_source(
             source, args.source, opt_level=opt_level, debug=debug, resolver=resolver
         )
     except ParseError as e:
@@ -663,7 +685,10 @@ def cmd_run(args: argparse.Namespace) -> None:
         sys.exit(1)
 
     _surface_install_diagnostics(args, resolver)
-    _run_c_source(c_source, args.source)
+    if use_llvm:
+        _run_llvm_ir(code, opt_level)
+    else:
+        _run_c_source(code, args.source, has_imports=has_imports)
 
 
 def cmd_fmt(args: argparse.Namespace) -> None:
@@ -1124,6 +1149,7 @@ def cmd_build(args: argparse.Namespace) -> None:
             print(f"error: {e}", file=sys.stderr)
             sys.exit(1)
 
+        code = llvm_ir
         with tempfile.NamedTemporaryFile(
             mode="w", suffix=".ll", delete=False, encoding="utf-8"
         ) as ll_file:
@@ -1180,6 +1206,7 @@ def cmd_build(args: argparse.Namespace) -> None:
             print(f"error: {e}", file=sys.stderr)
             sys.exit(1)
 
+        code = c_source
         with tempfile.NamedTemporaryFile(
             mode="w", suffix=".c", delete=False, encoding="utf-8"
         ) as c_file:
@@ -1208,6 +1235,8 @@ def cmd_build(args: argparse.Namespace) -> None:
                     f"error: {host_tc.name} compilation failed:\n{result.stderr}",
                     file=sys.stderr,
                 )
+                if _has_imports(source, args.source):
+                    print(_CLANG_NOTE, file=sys.stderr)
                 sys.exit(1)
         finally:
             os.unlink(c_path_tmp)
@@ -1305,7 +1334,7 @@ def cmd_build(args: argparse.Namespace) -> None:
         rt_flags_msvc: list[str] = []
 
         rt_flags_unix = _runtime_link_inputs(
-            _runtime_native_dir(), host_tc.rt_archive if host_tc else None
+            _runtime_native_dir(), host_tc.rt_archive if host_tc else None, code
         )
         if host_tc is None or host_tc.needs_libm_flag:
             rt_flags_unix.append("-lm")
@@ -1433,12 +1462,20 @@ def _compile_to_c(
     to ``check_or_raise`` so package imports resolve identically to
     every other entry point (Ps.3).
     """
+    from mapanare.ast_nodes import ImportDef
     from mapanare.emit_c import emit_c
     from mapanare.lower import lower as build_mir
     from mapanare.mir_opt import MIROptLevel
     from mapanare.mir_opt import optimize_module as mir_optimize
 
     ast = parse(source, filename=filename)
+    if any(isinstance(d, ImportDef) for d in ast.definitions):
+        from mapanare.multi_module import build_merged_mir
+
+        _, merged = build_merged_mir(
+            source, filename, opt_level=opt_level.value, resolver=resolver, root_program=ast
+        )
+        return emit_c(merged, debug=debug)
     check_or_raise(ast, filename=filename, resolver=resolver)
 
     module_name = os.path.splitext(os.path.basename(filename))[0]
@@ -1480,38 +1517,75 @@ def _runtime_native_dir() -> str:
     return os.path.join("runtime", "native")
 
 
-def _runtime_link_inputs(runtime_dir: str, archive: str | None) -> list[str]:
-    """Use the same native core and scheduler for both run and host build."""
+_CLANG_NOTE = (
+    "note: the C backend, used when clang is missing, cannot compile every imported module; "
+    "install clang to compile this program"
+)
+
+# Every program links these. The others are compiled only for programs that
+# use them. All are in the Makefile's RUNTIME_SOURCES.
+_BASE_RUNTIME_SOURCES = ("mapanare_core.c", "mapanare_runtime.c")
+_EXTRA_RUNTIME_SOURCES = (
+    "mapanare_io.c",
+    "mapanare_db.c",
+    "mapanare_html.c",
+    "mapanare_time.c",
+    "mapanare_node.c",
+    "mapanare_gpu.c",
+    "mapanare_gpu_builtins.c",
+)
+_RUNTIME_NAME = re.compile(r"\b(?:__)?(?:mn|mapanare)_\w+")
+_C_COMMENT = re.compile(r"/\*.*?\*/|//[^\n]*", re.DOTALL)
+
+
+def _needed_runtime_sources(runtime_dir: str, code: str) -> list[str]:
+    """The runtime's C files that a program needs, found by the functions it names."""
+
+    def names_in(source: str) -> set[str]:
+        try:
+            with open(os.path.join(runtime_dir, source), encoding="utf-8") as f:
+                return set(_RUNTIME_NAME.findall(_C_COMMENT.sub("", f.read())))
+        except OSError:
+            return set()
+
+    needed = list(_BASE_RUNTIME_SOURCES)
+    provided = set().union(*(names_in(source) for source in needed))
+    wanted = set(_RUNTIME_NAME.findall(code)) - provided
+    others = {source: names_in(source) for source in _EXTRA_RUNTIME_SOURCES} if wanted else {}
+    while found := [source for source, names in others.items() if names & wanted]:
+        for source in found:
+            # A runtime file can itself call functions of another one.
+            wanted |= others.pop(source) - provided
+            needed.append(source)
+    return needed
+
+
+def _runtime_link_inputs(runtime_dir: str, archive: str | None, code: str = "") -> list[str]:
+    """What a program links for the runtime; ``code`` is its LLVM IR or C source."""
     if not archive or not os.path.isfile(archive):
         # A Windows checkout can share an ELF archive with WSL. Only use
         # the archive selected by the Windows toolchain on that platform.
         local = os.path.join(runtime_dir, "libmapanare_rt.a")
         archive = local if os.name != "nt" and os.path.isfile(local) else None
+    metal = ["-framework", "Metal", "-framework", "Foundation", "-fobjc-arc"]
     if archive:
-        flags = [archive]
-        if sys.platform == "darwin":
-            # The archive includes the Objective-C Metal implementation.
-            flags += ["-framework", "Metal", "-framework", "Foundation", "-fobjc-arc"]
-        return flags
-    return [
-        f"-I{runtime_dir}",
-        os.path.join(runtime_dir, "mapanare_core.c"),
-        os.path.join(runtime_dir, "mapanare_runtime.c"),
-    ]
+        # On macOS the archive includes the Objective-C Metal implementation.
+        flags = [archive, *(metal if sys.platform == "darwin" else [])]
+    else:
+        sources = _needed_runtime_sources(runtime_dir, code)
+        flags = [f"-I{runtime_dir}", *(os.path.join(runtime_dir, name) for name in sources)]
+        if sys.platform == "darwin" and "mapanare_gpu.c" in sources:
+            flags += [os.path.join(runtime_dir, "mapanare_metal.m"), *metal]
+    if os.name == "nt":
+        flags.append("-lws2_32")
+    elif sys.platform == "linux":
+        flags.append("-ldl")
+    return flags
 
 
-def _run_c_source(c_source: str, source_file: str) -> None:
-    """Compile C source with a C compiler and run the resulting binary."""
-    import tempfile
-
-    from mapanare.toolchain import (
-        detect_toolchain,
-        install_instructions,
-        invocation_env,
-    )
-
-    # Find runtime headers + source
-    runtime_dir = _runtime_native_dir()
+def _toolchain_or_exit() -> Toolchain:
+    """The C compiler of this machine; without one, say how to get it and stop."""
+    from mapanare.toolchain import detect_toolchain, install_instructions
 
     tc = detect_toolchain()
     if tc is None:
@@ -1519,38 +1593,68 @@ def _run_c_source(c_source: str, source_file: str) -> None:
         print("", file=sys.stderr)
         print(install_instructions(), file=sys.stderr)
         sys.exit(1)
+    return tc
 
-    with tempfile.TemporaryDirectory() as tmpdir:
-        c_path = os.path.join(tmpdir, "program.c")
-        bin_ext = ".exe" if os.name == "nt" else ""
-        bin_path = os.path.join(tmpdir, "program" + bin_ext)
 
+def _link_and_run(tc: Toolchain, inputs: list[str], code: str, folder: str) -> str:
+    """Link ``inputs`` with the runtime and run the program.
+
+    Exits with the program's own status. Returns the compiler's messages if it
+    could not link.
+    """
+    from mapanare.toolchain import invocation_env
+
+    binary = os.path.join(folder, "program" + (".exe" if os.name == "nt" else ""))
+    cmd = [tc.compiler, *inputs]
+    cmd += _runtime_link_inputs(_runtime_native_dir(), tc.rt_archive, code)
+    cmd += ["-o", binary]
+    if tc.needs_libm_flag:
+        cmd.append("-lm")
+    if tc.needs_pthread_flag:
+        cmd.append("-lpthread")
+    result = subprocess.run(cmd, capture_output=True, text=True, env=invocation_env(tc))
+    if result.returncode != 0:
+        return result.stderr
+    sys.exit(subprocess.run([binary]).returncode)
+
+
+def _run_llvm_ir(llvm_ir: str, opt_level: OptLevel) -> None:
+    """Compile LLVM IR with clang and run the program."""
+    import tempfile
+
+    from mapanare.toolchain import invocation_env
+
+    tc = _toolchain_or_exit()
+    assert tc.clang is not None
+    with tempfile.TemporaryDirectory() as folder:
+        ir_path = os.path.join(folder, "program.ll")
+        obj_path = os.path.join(folder, "program.o")
+        with open(ir_path, "w", encoding="utf-8") as f:
+            f.write(llvm_ir)
+        cmd = [tc.clang, "-c", f"-O{opt_level.value}", ir_path, "-o", obj_path]
+        result = subprocess.run(cmd, capture_output=True, text=True, env=invocation_env(tc))
+        errors = result.stderr
+        if result.returncode == 0:
+            errors = _link_and_run(tc, [obj_path], llvm_ir, folder)
+        print(f"error: clang failed:\n{errors}", file=sys.stderr)
+        sys.exit(1)
+
+
+def _run_c_source(c_source: str, source_file: str, has_imports: bool = False) -> None:
+    """Compile C source with a C compiler and run the resulting binary."""
+    import tempfile
+
+    tc = _toolchain_or_exit()
+    with tempfile.TemporaryDirectory() as folder:
+        c_path = os.path.join(folder, "program.c")
         with open(c_path, "w", encoding="utf-8") as f:
             f.write(c_source)
-
-        cmd = [
-            tc.compiler,
-            "-O0",
-            "-Wall",
-            "-Wextra",
-            f"-I{runtime_dir}",
-            c_path,
-        ]
-        cmd.extend(_runtime_link_inputs(runtime_dir, tc.rt_archive))
-        cmd += ["-o", bin_path]
-        if tc.needs_libm_flag:
-            cmd.append("-lm")
-        if tc.needs_pthread_flag:
-            cmd.append("-lpthread")
-
-        result = subprocess.run(cmd, capture_output=True, text=True, env=invocation_env(tc))
-        if result.returncode != 0:
-            print(f"error: {tc.name} compilation failed:\n{result.stderr}", file=sys.stderr)
-            sys.exit(1)
-
-        # Run
-        run_result = subprocess.run([bin_path])
-        sys.exit(run_result.returncode)
+        flags = ["-O0", "-Wall", "-Wextra", f"-I{_runtime_native_dir()}", c_path]
+        errors = _link_and_run(tc, flags, c_source, folder)
+        print(f"error: {tc.name} compilation failed:\n{errors}", file=sys.stderr)
+        if has_imports:
+            print(_CLANG_NOTE, file=sys.stderr)
+        sys.exit(1)
 
 
 def cmd_emit_c(args: argparse.Namespace) -> None:
